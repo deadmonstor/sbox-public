@@ -383,12 +383,15 @@ internal sealed class BackendParameters : ShaderParameters
 	public override void SetData<T>( StringToken name, in T value )
 	{
 		var size = ConstantSize<T>.Marshalled;
+		var length = Math.Min( System.Runtime.CompilerServices.Unsafe.SizeOf<T>(), size );
+		var data = MemoryMarshal.AsBytes( new ReadOnlySpan<T>( in value ) );
+
+		// The same bytes again change nothing. Looked at without the lock first (the map reads safely beside a writer):
+		// recording threads set the same constants for each run of draws, and took the lock to find that out
+		if ( values.TryGet( name.Value, out var known ) && Holds( known, data, length, size ) ) return;
 		lock ( gate )
 		{
-			// The same bytes again change nothing
-			var length = Math.Min( System.Runtime.CompilerServices.Unsafe.SizeOf<T>(), size );
-			if ( values.TryGet( name.Value, out var old ) && old is byte[] current && current.Length == size
-				&& current.AsSpan( 0, length ).SequenceEqual( MemoryMarshal.AsBytes( new ReadOnlySpan<T>( in value ) ) ) && !current.AsSpan( length ).ContainsAnyExcept( (byte)0 ) ) return;
+			if ( values.TryGet( name.Value, out var old ) && Holds( old, data, length, size ) ) return;
 
 			var bytes = TakeBytes( name.Value, size );
 			bytes.AsSpan( length ).Clear();
@@ -398,11 +401,16 @@ internal sealed class BackendParameters : ShaderParameters
 		}
 	}
 
+	// Whether a value holds these bytes, zero-padded to size
+	static bool Holds( object value, ReadOnlySpan<byte> data, int length, int size ) => value is byte[] current && current.Length == size
+		&& current.AsSpan( 0, length ).SequenceEqual( data ) && !current.AsSpan( length ).ContainsAnyExcept( (byte)0 );
+
 	public override void SetData( StringToken name, ReadOnlySpan<byte> data )
 	{
+		// The same bytes again change nothing; looked at without the lock first, as in SetData<T>
+		if ( values.TryGet( name.Value, out var known ) && known is byte[] seen && seen.AsSpan().SequenceEqual( data ) ) return;
 		lock ( gate )
 		{
-			// The same bytes again change nothing
 			if ( values.TryGet( name.Value, out var old ) && old is byte[] current && current.AsSpan().SequenceEqual( data ) ) return;
 
 			var bytes = TakeBytes( name.Value, data.Length );
@@ -417,6 +425,8 @@ internal sealed class BackendParameters : ShaderParameters
 
 	public override void SetCombo( StringToken name, int value )
 	{
+		// The same value again changes nothing; looked at without the lock first, as in SetData<T>
+		if ( combos.TryGet( name.Value, out var known ) && known is int seen && seen == value ) return;
 		lock ( gate )
 		{
 			if ( combos.TryGet( name.Value, out var current ) && current is int same && same == value ) return;
