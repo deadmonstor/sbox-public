@@ -822,9 +822,11 @@ internal sealed class GpuDrivenTables : IDisposable
 	/// </summary>
 	public uint FragmentsOf<T>( object owner, uint geometry, uint vertexMaterial, uint pixelMaterial, uint flags, int count, T state, Action<T, Span<byte>> write, bool releasable = false, int indexPage = -1 )
 	{
-		// Found without a lock: the views recording on other workers draw the same owners
+		// Found without a lock: the views recording on other workers draw the same owners. Written rarely (under the lock
+		// below, and when runs are released), so one lock and room for the few keys an owner has: the default's lock per
+		// processor and 31 buckets, for each owner a changed overlay group or new mesh made, were most of what recording allocated
 		var key = new OwnerRecordKey( geometry, vertexMaterial, pixelMaterial, flags, indexPage );
-		var byKey = ownerFragments.GetValue( owner, static _ => new() );
+		var byKey = ownerFragments.GetValue( owner, static _ => new( concurrencyLevel: 1, capacity: 4 ) );
 		if ( byKey.TryGetValue( key, out var known ) ) return known;
 
 		// Written outside the lock: writing makes draw records, under the draw table's lock
