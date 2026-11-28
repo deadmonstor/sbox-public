@@ -229,6 +229,29 @@ public class MaterialServiceTests : GpuTest
 	}
 
 	/// <summary>
+	/// A frame keeping more constants than one page of the material buffer holds (a scene setting an attribute constant on
+	/// tens of thousands of objects) gets another page, rather than failing the frame, and each offset reads back its own.
+	/// </summary>
+	[TestMethod]
+	public void KeptConstantsGrowPastAPage()
+	{
+		using var cache = new MaterialObjectCache( Device, defaults );
+		Device.BeginFrame();
+		cache.NextEpoch();
+
+		var data = new byte[64 << 10];
+		var offsets = new long[1024];
+		for ( int i = 0; i < offsets.Length; i++ )
+		{
+			BitConverter.TryWriteBytes( data, i + 1 );
+			offsets[i] = cache.KeepPassConstants( data, data.Length );
+		}
+
+		Assert.IsTrue( cache.ConstantBytes >= 64L << 20, $"{cache.ConstantBytes} bytes kept" );
+		for ( int i = 0; i < offsets.Length; i++ ) Assert.AreEqual( i + 1, BitConverter.ToInt32( cache.MaterialConstantsAt( offsets[i], 4 ) ), $"constants {i} at {offsets[i]}" );
+	}
+
+	/// <summary>
 	/// A frame's sweep of material objects (the first pass state of each frame, evicting every eighth) allocates nothing: it
 	/// made a closure every frame and a copy of every object every eighth, the steady scene's largest frames.
 	/// </summary>

@@ -62,7 +62,7 @@ internal sealed partial class BackendContext
 						}
 						else
 						{
-							binding = Binding.Uniform( resource.Binding, cache.MaterialBuffer, offset, size );
+							binding = cache.MaterialConstants( resource.Binding, offset, size );
 						}
 
 						return true;
@@ -108,7 +108,7 @@ internal sealed partial class BackendContext
 							Span<byte> padded = stackalloc byte[size];
 							padded.Clear();
 							data?.CopyTo( padded );
-							return Binding.Uniform( resource.Binding, device.MaterialCache.MaterialBuffer, device.MaterialCache.KeepPassConstants( padded, size ), size );
+							return device.MaterialCache.MaterialConstants( resource.Binding, device.MaterialCache.KeepPassConstants( padded, size ), size );
 						}
 
 						var key = (input.Token.Value, size);

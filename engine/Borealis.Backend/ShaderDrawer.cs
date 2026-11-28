@@ -2059,7 +2059,7 @@ public sealed partial class ShaderDrawer : IDisposable
 		{
 			var cache = drawer.cache;
 			if ( dynamic ) return new Binding { Slot = resource.Binding, Type = BindingType.UniformBufferDynamic, Buffer = cache.PassBuffer, Size = size };
-			return Binding.Uniform( resource.Binding, cache.MaterialBuffer, cache.KeepPassConstants( data, size ), size );
+			return cache.MaterialConstants( resource.Binding, cache.KeepPassConstants( data, size ), size );
 		}
 	}
 }

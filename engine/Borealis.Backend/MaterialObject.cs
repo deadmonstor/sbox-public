@@ -676,10 +676,11 @@ internal sealed class MaterialObject
 
 				switch ( resource.Kind )
 				{
-					case ShaderResourceKind.MaterialConstants:
+					// A depth-only object never binds its fragment set (Resolve skips it), so it keeps no constants for it
+					case ShaderResourceKind.MaterialConstants when !(depthOnly && set == ShaderAbi.FragmentSet):
 						materialSlot[set] = i;
 						constantSize[set] = layout.StageOf( set ).MaterialBuffer.Size;
-						bindings[i] = Binding.Uniform( resource.Binding, cache.MaterialBuffer, 0, constantSize[set] );
+						bindings[i] = cache.MaterialConstants( resource.Binding, 0, constantSize[set] );
 						break;
 
 					case ShaderResourceKind.Texture when resource.Variable.Source == VariableSource.Material:
@@ -842,7 +843,12 @@ internal sealed class MaterialObject
 					template[set].CopyTo( bindings );
 					var slots = Layout.PassSlots[set];
 					for ( int k = 0; k < slots.Length; k++ ) bindings[slots[k]] = pass.Bindings[set][k];
-					if ( materialSlot[set] >= 0 && constants is not null ) bindings[materialSlot[set]].Offset = constants.Offsets[set];
+					if ( materialSlot[set] >= 0 && constants is not null )
+					{
+						ref var binding = ref bindings[materialSlot[set]];
+						var placed = cache.MaterialConstants( binding.Slot, constants.Offsets[set], binding.Size );
+						(binding.Buffer, binding.Offset) = (placed.Buffer, placed.Offset);
+					}
 
 					entry = new SetEntry( cache.Gpu.CreateBindingSet( Layout.Sets[set], bindings ) );
 					sets[(set, identity)] = entry;
@@ -1034,9 +1040,14 @@ internal sealed class MaterialObjectCache : IDisposable
 	/// <summary>Frames a set or constant buffer stays after the last frame that bound it.</summary>
 	public const int EvictAfterFrames = 32;
 
-	/// <summary>Material constants, written once per object and attribute value; bound with dynamic offsets.</summary>
-	public readonly BufferHandle MaterialBuffer;
-	const long MaterialBufferSize = 32 << 20;
+	/// <summary>
+	/// Material constants, written once per object and attribute value, in pages made as they fill: a scene whose objects
+	/// each set an attribute constant (tens of thousands of them) outgrows one. Offsets span the pages;
+	/// <see cref="MaterialConstants"/> binds the one an offset is in.
+	/// </summary>
+	readonly BufferHandle[] materialPages = new BufferHandle[MaxMaterialPages];
+	const long MaterialPageSize = 32 << 20;
+	const int MaxMaterialPages = 32;
 	readonly ConstantHeap materialHeap;
 
 	/// <summary>Pass constants (view, lighting...), copied in once per pass state, a region per frame in flight.</summary>
@@ -1157,9 +1168,9 @@ internal sealed class MaterialObjectCache : IDisposable
 		Gpu = gpu;
 		Defaults = defaults;
 		alignment = Math.Max( gpu.Capabilities.UniformAlignment, 16 );
-		MaterialBuffer = gpu.CreateBuffer( new BufferInfo { Size = MaterialBufferSize, Usage = BufferUsage.Uniform, Memory = MemoryLocation.Upload, Name = "Material constants" } );
+		materialPages[0] = MaterialPage( 0 );
 		PassBuffer = gpu.CreateBuffer( new BufferInfo { Size = PassRegionSize * gpu.FramesInFlight, Usage = BufferUsage.Uniform, Memory = MemoryLocation.Upload, Name = "Pass constants" } );
-		materialHeap = new ConstantHeap( MaterialBufferSize, alignment );
+		materialHeap = new ConstantHeap( MaterialPageSize * MaxMaterialPages, alignment );
 	}
 
 	/// <summary>
@@ -1364,14 +1375,26 @@ internal sealed class MaterialObjectCache : IDisposable
 	readonly HashSet<MaterialObject> allObjects = new( ReferenceEqualityComparer.Instance );
 	readonly List<MaterialObject> sweeping = new();
 
+	BufferHandle MaterialPage( int page ) => Gpu.CreateBuffer( new BufferInfo { Size = MaterialPageSize, Usage = BufferUsage.Uniform, Memory = MemoryLocation.Upload, Name = page == 0 ? "Material constants" : $"Material constants {page}" } );
+
+	/// <summary>A constant buffer binding of the material constants at <paramref name="offset"/>, in the page they're in.</summary>
+	public Binding MaterialConstants( int slot, long offset, long size ) => Binding.Uniform( slot, materialPages[offset / MaterialPageSize], offset % MaterialPageSize, size );
+
 	/// <summary>A material constant buffer's space, written again (a reused <see cref="ConstantVariant"/>).</summary>
-	public Span<byte> MaterialConstantsAt( long offset, int size ) => Gpu.Map( MaterialBuffer ).Slice( (int)offset, size );
+	public Span<byte> MaterialConstantsAt( long offset, int size ) => Gpu.Map( materialPages[offset / MaterialPageSize] ).Slice( (int)(offset % MaterialPageSize), size );
 
 	/// <summary>Space for one material constant buffer, until it's evicted.</summary>
 	public long AllocateMaterialConstants( int size, out Span<byte> data )
 	{
+		// Blocks are powers of two aligned to their size, so none straddles a page
 		var offset = materialHeap.Allocate( size );
-		data = Gpu.Map( MaterialBuffer ).Slice( (int)offset, size );
+		var page = (int)(offset / MaterialPageSize);
+		lock ( materialPages )
+		{
+			if ( !materialPages[page].IsValid ) materialPages[page] = MaterialPage( page );
+		}
+
+		data = MaterialConstantsAt( offset, size );
 		return offset;
 	}
 
@@ -1505,7 +1528,11 @@ internal sealed class MaterialObjectCache : IDisposable
 			layouts.Clear();
 		}
 
-		Gpu.Destroy( MaterialBuffer );
+		foreach ( var page in materialPages )
+		{
+			if ( page.IsValid ) Gpu.Destroy( page );
+		}
+
 		Gpu.Destroy( PassBuffer );
 	}
 }
