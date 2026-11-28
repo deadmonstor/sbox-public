@@ -2282,6 +2282,9 @@ internal sealed partial class BackendContext
 		return offset;
 	}
 
+	// An array, not a constant span: the span (RuntimeHelpers.CreateSpan) allocated a field info stub on every view
+	static readonly uint[] EmptyDirtyList = [0u, 1u, 1u, 0u];
+
 	/// <summary>
 	/// Before the frame's segments: clear <paramref name="view"/>'s triangle mask (the bits aggregates keep, and those the
 	/// last frame's mesh draws took; stale bits beyond only draw a triangle more) and, the first time, its stamps, so every
@@ -2316,7 +2319,7 @@ internal sealed partial class BackendContext
 		// The list empty for this frame's marks: no groups yet (of 1 by 1), no words
 		if ( visibility.Dirty.IsValid )
 		{
-			r.List.UpdateBuffer<uint>( visibility.Dirty, [0u, 1u, 1u, 0u] );
+			r.List.UpdateBuffer<uint>( visibility.Dirty, EmptyDirtyList );
 			(visibility.DirtyFrame, visibility.DirtyKept) = (frame, true);
 		}
 
