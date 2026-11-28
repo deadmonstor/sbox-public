@@ -28,7 +28,9 @@ internal struct BufferRecord
 /// </summary>
 internal sealed class AttachmentViews
 {
-	public readonly Dictionary<int, ulong> Views = new();
+	// Read without a lock: every rendering scope asks, from the frame thread and every recording worker, and a texture's
+	// few views are made once. A new view replaces the whole dictionary, under a lock on this object
+	public volatile Dictionary<int, ulong> Views = new();
 }
 
 internal struct TextureRecord
@@ -554,11 +556,12 @@ public sealed unsafe partial class Device
 		var key = mip | (layer << 8) | (srgb ? 1 << 24 : 0);
 		// Made with the first: most textures are only sampled
 		var attachments = record.Attachments ?? Interlocked.CompareExchange( ref record.Attachments, new AttachmentViews(), null ) ?? record.Attachments;
-		var views = attachments.Views;
+		if ( attachments.Views.TryGetValue( key, out var view ) ) return view;
 
-		lock ( views )
+		lock ( attachments )
 		{
-			if ( views.TryGetValue( key, out var view ) ) return view;
+			var views = attachments.Views;
+			if ( views.TryGetValue( key, out view ) ) return view;
 
 			var format = record.External ? record.Format : srgb ? record.Info.Format.Srgb().ToVk() : record.Info.Format.Linear().ToVk();
 			if ( !record.External && record.Info.Format.IsDepth() ) format = record.Format;
@@ -570,7 +573,7 @@ public sealed unsafe partial class Device
 			}
 
 			view = MakeView( record.Image, Vulkan.Vk.ViewType2D, format, record.Aspect, (uint)mip, 1, (uint)layer, 1, usage );
-			views[key] = view;
+			attachments.Views = new Dictionary<int, ulong>( views ) { [key] = view };
 			return view;
 		}
 	}
