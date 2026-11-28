@@ -1231,6 +1231,51 @@ public class SurfaceTests : GpuTest
 	}
 
 	/// <summary>
+	/// A compile keeps each file it loaded as Slang compiles it, its annotations with it: another module including the same
+	/// file finds the include's sampler state without reading it again, and an edit the watcher reports
+	/// (<see cref="SlangCompiler.SourceChanged"/>) is read and rewritten again (hotload).
+	/// </summary>
+	[TestMethod]
+	[TestCategory( "Slow" )]
+	[DoNotParallelize]
+	public void LoadedIncludesKeepTheirAnnotationsUntilEdited()
+	{
+		Compiler();
+		var folder = Path.Combine( Path.GetTempPath(), "borealis-loaded-include-test-" + Guid.NewGuid().ToString( "N" ) );
+		Directory.CreateDirectory( folder );
+		try
+		{
+			var include = Path.Combine( folder, "probe.slangh" );
+			File.WriteAllText( include, "SamplerState g_sProbe < Filter( POINT ); AddressU( CLAMP ); >;\n" );
+			var raw = File.ReadAllText( Path.Combine( Surfaces, "rock_raw.shader" ) )
+				.Replace( "#include \"sbox/engine.slangh\"", "#include \"sbox/engine.slangh\"\n#include \"probe.slangh\"", StringComparison.Ordinal )
+				.Replace( "rock.Color.Sample( g_sAniso, uv )", "rock.Color.Sample( g_sProbe, uv )", StringComparison.Ordinal );
+			var first = Path.Combine( folder, "first_raw.shader" );
+			var second = Path.Combine( folder, "second_raw.shader" );
+			File.WriteAllText( first, raw.Replace( "struct RockRaw", "struct FirstRaw", StringComparison.Ordinal ).Replace( "<RockRaw>", "<FirstRaw>", StringComparison.Ordinal ).Replace( "RockRaw rock", "FirstRaw rock", StringComparison.Ordinal ) );
+			File.WriteAllText( second, raw.Replace( "struct RockRaw", "struct SecondRaw", StringComparison.Ordinal ).Replace( "<RockRaw>", "<SecondRaw>", StringComparison.Ordinal ).Replace( "RockRaw rock", "SecondRaw rock", StringComparison.Ordinal ) );
+			var bin = EngineFolders.NativeIn( Path.GetDirectoryName( Core ) );
+			var compiler = new SlangCompiler( bin, [folder, Path.Combine( Core, "shaders" )] ) { CacheFolder = Path.Combine( folder, "cache" ) };
+			static Annotations Probe( CompiledShader shader ) => shader.Pass( ShaderPasses.Forward ).Pixel.Bindings.Single( b => b.Kind == BindingKind.Sampler && b.Variable == "g_sProbe" ).Annotations;
+
+			Assert.AreEqual( "POINT", Probe( compiler.CompileRaw( first ) ).Filter );
+			var kept = Probe( compiler.CompileRaw( second ) );
+			Assert.AreEqual( "POINT", kept.Filter, "the kept include's annotations come with it" );
+			Assert.AreEqual( "CLAMP", kept.AddressU );
+
+			File.WriteAllText( include, "SamplerState g_sProbe < Filter( BILINEAR ); AddressU( MIRROR ); >;\n" );
+			SlangCompiler.SourceChanged();
+			var edited = Probe( compiler.CompileRaw( second ) );
+			Assert.AreEqual( "BILINEAR", edited.Filter, "the edited include is read again" );
+			Assert.AreEqual( "MIRROR", edited.AddressU );
+		}
+		finally
+		{
+			Directory.Delete( folder, true );
+		}
+	}
+
+	/// <summary>
 	/// Pass modules compiled in the background: a standalone module has no programs to fall back to, and a skipped compute
 	/// dispatch would leave its outputs unwritten, so its variant is waited for (with its offline compile, as shipped, nothing
 	/// compiles in game at all). A converted module's would draw its shader's compiled programs meanwhile; none is left in

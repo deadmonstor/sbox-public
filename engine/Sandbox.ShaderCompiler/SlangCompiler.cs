@@ -454,6 +454,30 @@ public sealed partial class SlangCompiler
 		return VfxIncludes.Rewrite( text, annotations );
 	}
 
+	/// <summary>
+	/// A file as Slang compiles it, with the annotations its rewrite found (only ever read once parsed), kept while
+	/// <see cref="PassCache.FileHash"/> says it's unchanged: every compile loads the same includes, and reading and rewriting
+	/// each again was most of what a runtime compile allocated. A hotload's edit shows at once: <see cref="SourceChanged"/>
+	/// makes the next look read the file's time again.
+	/// </summary>
+	static SourceFile Source( string path )
+	{
+		var hash = PassCache.FileHash( path );
+		lock ( sources )
+		{
+			if ( hash is not null && sources.TryGetValue( path, out var known ) && known.Hash == hash ) return known;
+		}
+
+		var text = File.ReadAllText( path );
+		var annotations = new Dictionary<string, Annotations>( StringComparer.Ordinal );
+		var made = new SourceFile( hash, text, Rewrite( path, text, annotations ), [.. annotations] );
+		lock ( sources ) sources[path] = made;
+		return made;
+	}
+
+	sealed record SourceFile( string Hash, string Text, string Rewritten, KeyValuePair<string, Annotations>[] Annotations );
+	static readonly Dictionary<string, SourceFile> sources = new( StringComparer.OrdinalIgnoreCase );
+
 	SlangRequest Request( StageKind stage, IReadOnlyList<string> extraSearchPaths, ReadFiles read, IReadOnlyDictionary<string, string> extraDefines = null, bool legacy = false, bool validateUniformity = true )
 	{
 		Dictionary<string, Annotations> annotations = null;
@@ -462,10 +486,13 @@ public sealed partial class SlangCompiler
 		// Legacy source finds the legacy include set after everything else; the engine's own Slang doesn't see it
 		List<string> paths = [.. extraSearchPaths, .. searchPaths];
 		if ( legacy && legacyFolder is not null ) paths.Add( legacyFolder );
-		var request = new SlangRequest( slangDirectory, paths, defines, stage == StageKind.Vertex, SpirvOptimizer.Available( slangDirectory ), ( path, text ) =>
+		var request = new SlangRequest( slangDirectory, paths, defines, stage == StageKind.Vertex, SpirvOptimizer.Available( slangDirectory ), path =>
 		{
-			read?.Add( Path.GetFullPath( path ), text );
-			return Rewrite( path, text, annotations );
+			var file = Source( path );
+			read?.Add( path, file.Text );
+			// In load order, as the rewrite added them: a later file's global of the same name wins
+			foreach ( var (name, annotation) in file.Annotations ) annotations[name] = annotation;
+			return file.Rewritten;
 		}, validateUniformity );
 		annotations = request.Annotations;
 		if ( Warning is not null )

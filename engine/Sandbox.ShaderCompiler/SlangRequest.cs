@@ -17,7 +17,7 @@ internal sealed unsafe class SlangRequest : IDisposable
 	readonly IntPtr session;
 	readonly IntPtr handle;
 	readonly SlangFileSystem files;
-	readonly Func<string, string, string> rewrite;
+	readonly Func<string, string> load;
 	int unit = -1;
 
 	/// <summary>Annotations of every global the included files declared, by name.</summary>
@@ -25,12 +25,12 @@ internal sealed unsafe class SlangRequest : IDisposable
 
 	/// <summary>
 	/// A request on a session of the Slang in <paramref name="slangDirectory"/>, its own until disposed (<see cref="SlangApi.Rent"/>),
-	/// searching <paramref name="searchPaths"/>. <paramref name="rewrite"/> gets each file's path and text and returns what
-	/// Slang compiles.
+	/// searching <paramref name="searchPaths"/>. <paramref name="load"/> gets each file's full path and returns what Slang
+	/// compiles of it.
 	/// </summary>
-	public SlangRequest( string slangDirectory, IReadOnlyList<string> searchPaths, IReadOnlyDictionary<string, string> defines, bool vertex, bool optimizeAfter, Func<string, string, string> rewrite, bool validateUniformity = true )
+	public SlangRequest( string slangDirectory, IReadOnlyList<string> searchPaths, IReadOnlyDictionary<string, string> defines, bool vertex, bool optimizeAfter, Func<string, string> load, bool validateUniformity = true )
 	{
-		this.rewrite = rewrite;
+		this.load = load;
 		using ( SlangCompiler.Zone( CompilePhase.Session ) ) session = SlangApi.Rent( slangDirectory );
 		handle = SlangApi.CreateCompileRequest( session );
 		files = new SlangFileSystem( Load );
@@ -105,7 +105,7 @@ internal sealed unsafe class SlangRequest : IDisposable
 			if ( !ShaderFormat.IsSlangSourceFile( full ) ) return null;
 		}
 
-		return rewrite( full, File.ReadAllText( full ) );
+		return load( full );
 	}
 
 	/// <summary>Compile <paramref name="source"/> as the translation unit, reported as <paramref name="path"/>.</summary>
