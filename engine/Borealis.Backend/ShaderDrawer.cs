@@ -1401,6 +1401,10 @@ public sealed partial class ShaderDrawer : IDisposable
 	}
 
 	readonly Dictionary<int, StructureKey> structures = new();
+
+	// Keys of forgotten structures, given to the next ones: a warm copy allocates nothing (CopyValuesFrom), and a cache that
+	// fills while views' handles change made a new key, attribute set and copies array for each
+	readonly Stack<StructureKey> spareStructures = new();
 	(ShaderAttributes Source, int Revision, long Id) lastStructure;
 
 	long StructureOf( ShaderAttributes attributes )
@@ -1438,11 +1442,18 @@ public sealed partial class ShaderDrawer : IDisposable
 		// Past the limit: forget them all; ids stay unique, so what was resolved under them is only resolved again
 		if ( structures.Count >= StructuresKept )
 		{
+			foreach ( var kept in structures.Values )
+			{
+				for ( var key = kept; key is not null; key = key.Next ) spareStructures.Push( key );
+			}
+
 			structures.Clear();
 			first = null;
 		}
 
-		var made = new StructureKey { Next = first, Id = cache.NextEpoch() };
+		if ( !spareStructures.TryPop( out var made ) ) made = new StructureKey();
+		made.Next = first;
+		made.Id = cache.NextEpoch();
 		made.Reference.CopyValuesFrom( attributes );
 		structures[hash] = made;
 		return made.Id;
