@@ -665,8 +665,12 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		{
 			var drawnModel = sceneObject.Model ?? sceneObject.BufferObjectModel;
 			var drawn = sceneObject.RenderingEnabled ? VariantFor( sceneObject, ModelFor( drawnModel ) ) : null;
-			if ( drawn is null && drawnModel is not null && sceneObject.RenderingEnabled ) WaitFor( drawnModel, sceneObject );
-			if ( drawn != mesh.Mesh )
+			var waiting = drawn is null && drawnModel is not null && sceneObject.RenderingEnabled;
+			if ( waiting ) WaitFor( drawnModel, sceneObject );
+
+			// A new model still being made keeps the mesh it replaces drawn until it's ready (CheckLoaded applies it then): a
+			// game rebuilding a voxel chunk's model every few frames left a hole where the chunk was in the meantime
+			if ( drawn != mesh.Mesh && !(waiting && mesh.Mesh is not null && loading.Contains( drawnModel )) )
 			{
 				Release( mesh.Mesh );
 				Hold( drawn );
@@ -838,8 +842,11 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		{
 			var drawnModel = sceneObject.Model;
 			var drawn = sceneObject.RenderingEnabled ? VariantFor( sceneObject, ModelFor( drawnModel ) ) : null;
-			if ( drawn is null && drawnModel is not null && sceneObject.RenderingEnabled ) WaitFor( drawnModel, sceneObject );
-			if ( drawn != instances.Mesh )
+			var waiting = drawn is null && drawnModel is not null && sceneObject.RenderingEnabled;
+			if ( waiting ) WaitFor( drawnModel, sceneObject );
+
+			// A new model still being made keeps the mesh it replaces drawn until it's ready, as a mesh object does
+			if ( drawn != instances.Mesh && !(waiting && instances.Mesh is not null && loading.Contains( drawnModel )) )
 			{
 				Release( instances.Mesh );
 				Hold( drawn );

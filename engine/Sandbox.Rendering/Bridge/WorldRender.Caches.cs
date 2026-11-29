@@ -347,13 +347,14 @@ internal sealed partial class WorldRender
 	}
 
 	/// <summary>
-	/// Apply again an object that drew nothing while it waited for a model: a mesh asked for its model again, one that made no
-	/// render object (an aggregate, or a model's object made of one) made again.
+	/// Apply again an object that waited for a model: a mesh asked for its model again, whether it drew nothing meanwhile or
+	/// kept the mesh its model replaced (<c>ApplyMesh</c>), one that made no render object (an aggregate, or a model's object
+	/// made of one) made again.
 	/// </summary>
 	void ApplyAgain( SceneObject sceneObject )
 	{
 		if ( !sceneObject.IsValid() || !Added( sceneObject, out var obj ) ) return;
-		if ( obj is MeshObject { Mesh: null } or InstancedMeshObject { Mesh: null } ) Later( sceneObject, SceneObjectChange.Model );
+		if ( obj is MeshObject or InstancedMeshObject ) Later( sceneObject, SceneObjectChange.Model );
 		else if ( obj is null && sceneObject.OwnsRenderObject ) remake.Add( sceneObject );
 	}
 
