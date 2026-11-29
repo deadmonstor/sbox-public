@@ -807,10 +807,20 @@ internal sealed partial class BackendContext
 
 	/// <summary>
 	/// The words of a mesh draw's model box (centre, extents, each padded to four) before its instances' slots, under a receiver
-	/// mask. The centre's fourth word is 1 for a deforming draw (skinned, or from the vertex cache), whose pose can leave the
-	/// box: the mask doesn't test it.
+	/// mask. A skinned draw has one per instance instead, in world space, flagged by word 3 (<see cref="WriteInstanceBox"/>).
 	/// </summary>
 	const int InstanceBoxWords = 8;
+
+	/// <summary>
+	/// A box before a mesh draw's instance slots: <paramref name="world"/> 1 for an instance's own world box, 0 for the model's;
+	/// <paramref name="keep"/> 1 for an instance with no box, which the mask keeps.
+	/// </summary>
+	static void WriteInstanceBox( Span<uint> box, Vector3 center, Vector3 extents, uint world, uint keep = 0 )
+	{
+		(box[0], box[1], box[2], box[3]) = (BitConverter.SingleToUInt32Bits( center.x ), BitConverter.SingleToUInt32Bits( center.y ), BitConverter.SingleToUInt32Bits( center.z ), world);
+		(box[4], box[5], box[6], box[7]) = (BitConverter.SingleToUInt32Bits( extents.x ), BitConverter.SingleToUInt32Bits( extents.y ), BitConverter.SingleToUInt32Bits( extents.z ), keep);
+	}
+
 	const int CullBatchBytes = BatchRecord.Size;
 
 	/// <summary>
@@ -863,7 +873,7 @@ internal sealed partial class BackendContext
 			batchCount += gpuDrivenBuckets[b].Batches.Count;
 			foreach ( var (_, index) in gpuDrivenBuckets[b].Batches )
 			{
-				if ( batches[index].Instances ) instanceFragments += batches[index].Count + (masked ? InstanceBoxWords : 0);
+				if ( batches[index].Instances ) instanceFragments += batches[index].Count + (masked ? (batches[index].Skinned ? batches[index].Count : 1) * InstanceBoxWords : 0);
 			}
 		}
 
@@ -1087,15 +1097,21 @@ internal sealed partial class BackendContext
 						var (vertexMaterial, pixelMaterial) = Records( tables, bucket, material, geometry.UncompressedTangentFrame, vertexAttributes, pixelAttributes );
 						fragmentCount = batch.Count;
 						cullBatch.First = tables.Draw( pooled.GeometryRecord, vertexMaterial, pixelMaterial, flags, pooled.FirstIndex + (uint)batch.Draw.StartIndex, (uint)batch.Draw.IndexCount, geometry.BaseVertex, pooled.IndexPageSlot );
-						if ( masked )
+						if ( masked && batch.Skinned )
+						{
+							// A skinned draw's instances are base entries (TransformBuffer.AddSkinned), which hold no transform to place
+							// the model box by: each instance's object's world box instead, in instance order
+							for ( int k = 0; k < fragmentCount; k++ )
+							{
+								var known = transforms.TrySkinBounds( transforms.InstanceSlot( batch.FirstInstance + k ), out var center, out var extents );
+								WriteInstanceBox( transformSlots.Slice( slotsWritten, InstanceBoxWords ), center, extents, 1, known ? 0u : 1u );
+								slotsWritten += InstanceBoxWords;
+							}
+						}
+						else if ( masked )
 						{
 							var bounds = batch.Mesh.Bounds;
-							var center = bounds.Center;
-							var extents = bounds.Size * 0.5f;
-							var box = transformSlots.Slice( slotsWritten, InstanceBoxWords );
-							var deforms = batch.Skinned || batch.VertexCache;
-							(box[0], box[1], box[2], box[3]) = (BitConverter.SingleToUInt32Bits( center.x ), BitConverter.SingleToUInt32Bits( center.y ), BitConverter.SingleToUInt32Bits( center.z ), deforms ? 1u : 0u);
-							(box[4], box[5], box[6], box[7]) = (BitConverter.SingleToUInt32Bits( extents.x ), BitConverter.SingleToUInt32Bits( extents.y ), BitConverter.SingleToUInt32Bits( extents.z ), 0);
+							WriteInstanceBox( transformSlots.Slice( slotsWritten, InstanceBoxWords ), bounds.Center, bounds.Size * 0.5f, 0 );
 							slotsWritten += InstanceBoxWords;
 						}
 

@@ -246,25 +246,41 @@ uint TakeSlot( uint nRun )
 			bool bMaskCulled = false;
 
 			// A caster whose shadow reaches no receiver of the view's map (sbox/receiver_mask.slangh). A mesh draw's instance's box is
-			// its draw's model box, written before the batch's transform slots, moved by its transform; a deforming draw's (skinned)
-			// box, which its pose can leave, says so in its fourth word and isn't tested
-			if ( bVisible && vReceivers.x != None && ( !bInstances || ( g_nCullTransforms != None && g_Frame.Load( vBatch.z - 20 ) == 0 ) ) )
+			// its draw's model box, written before the batch's transform slots, moved by its transform. A skinned draw's instances
+			// (base entries, with no transform) have their own world boxes there instead, in instance order, the last's w set; one
+			// whose extents' w is set has no box and is kept
+			if ( bVisible && vReceivers.x != None && ( !bInstances || g_nCullTransforms != None ) )
 			{
+				bool bTested = true;
 				if ( bInstances )
 				{
-					float3 vModelCenter = asfloat( g_Frame.Load3( vBatch.z - 32 ) );
-					float3 vModelExtents = asfloat( g_Frame.Load3( vBatch.z - 16 ) );
-					ByteAddressBuffer transforms = g_bindless_VertexBuffers[ g_nCullTransforms ];
-					uint nEntry = ( nTransform & 0xffffffu ) * 64;
-					float4 vRow0 = asfloat( transforms.Load4( nEntry ) );
-					float4 vRow1 = asfloat( transforms.Load4( nEntry + 16 ) );
-					float4 vRow2 = asfloat( transforms.Load4( nEntry + 32 ) );
-					float3x3 mRotation = float3x3( vRow0.xyz, vRow1.xyz, vRow2.xyz );
-					vBoxCenter = mul( mRotation, vModelCenter ) + float3( vRow0.w, vRow1.w, vRow2.w );
-					vBoxExtents = mul( abs( mRotation ), vModelExtents );
+					if ( g_Frame.Load( vBatch.z - 20 ) != 0 )
+					{
+						uint nBoxAt = vBatch.z - ( vBatch.y - i ) * 32;
+						uint4 vExtentsWords = g_Frame.Load4( nBoxAt + 16 );
+						vBoxCenter = asfloat( g_Frame.Load3( nBoxAt ) );
+						vBoxExtents = asfloat( vExtentsWords.xyz );
+						bTested = vExtentsWords.w == 0;
+					}
+					else
+					{
+						float3 vModelCenter = asfloat( g_Frame.Load3( vBatch.z - 32 ) );
+						float3 vModelExtents = asfloat( g_Frame.Load3( vBatch.z - 16 ) );
+						ByteAddressBuffer transforms = g_bindless_VertexBuffers[ g_nCullTransforms ];
+						uint nEntry = ( nTransform & 0xffffffu ) * 64;
+						float4 vRow0 = asfloat( transforms.Load4( nEntry ) );
+						float4 vRow1 = asfloat( transforms.Load4( nEntry + 16 ) );
+						float4 vRow2 = asfloat( transforms.Load4( nEntry + 32 ) );
+						float3x3 mRotation = float3x3( vRow0.xyz, vRow1.xyz, vRow2.xyz );
+						vBoxCenter = mul( mRotation, vModelCenter ) + float3( vRow0.w, vRow1.w, vRow2.w );
+						vBoxExtents = mul( abs( mRotation ), vModelExtents );
+					}
 				}
-				bVisible = ReceiverMaskKeeps( g_bindless_VertexBuffers[ vReceivers.x ], vReceivers.y, vBoxCenter, vBoxExtents );
-				bMaskCulled = !bVisible;
+				if ( bTested )
+				{
+					bVisible = ReceiverMaskKeeps( g_bindless_VertexBuffers[ vReceivers.x ], vReceivers.y, vBoxCenter, vBoxExtents );
+					bMaskCulled = !bVisible;
+				}
 			}
 
 			// The draw record's first index, index count, base vertex and index page

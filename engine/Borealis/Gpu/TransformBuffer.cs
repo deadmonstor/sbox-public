@@ -657,6 +657,39 @@ internal sealed class TransformBuffer : IDisposable
 		return FrameBase + local;
 	}
 
+	// The world boxes of skinned meshes' objects, by the frame slot each of their meshes reads, with the generation that kept
+	// them (SetSkinBounds)
+	(Vector3 Center, Vector3 Extents, int Generation)[] skinBounds = new (Vector3, Vector3, int)[256];
+
+	/// <summary>
+	/// Keep the world box of the object whose skinned mesh's instances read frame slot <paramref name="slot"/>. A skinned
+	/// draw's instances are base entries (<see cref="AddSkinned"/>), which hold no transform to place a box by, so a receiver
+	/// mask tests them by this (<see cref="TrySkinBounds"/>).
+	/// </summary>
+	internal void SetSkinBounds( int slot, Vector3 center, Vector3 extents )
+	{
+		var local = slot - FrameBase;
+		if ( local >= skinBounds.Length ) Array.Resize( ref skinBounds, Math.Max( local + 1, entries.Length ) );
+		skinBounds[local] = (center, extents, Generation);
+	}
+
+	/// <summary>
+	/// The world box kept this frame for frame slot <paramref name="slot"/> (<see cref="SetSkinBounds"/>); false for a slot
+	/// none was kept for (an object another buffer's prepare reset the slots of meanwhile), which a mask must keep.
+	/// </summary>
+	internal bool TrySkinBounds( int slot, out Vector3 center, out Vector3 extents )
+	{
+		var local = slot - FrameBase;
+		if ( (uint)local < (uint)skinBounds.Length && skinBounds[local].Generation == Generation )
+		{
+			(center, extents, _) = skinBounds[local];
+			return true;
+		}
+
+		(center, extents) = (default, default);
+		return false;
+	}
+
 	/// <summary>
 	/// A rigid mesh that can morph (no skeleton): its object's entry, as <see cref="Add(in Matrix, Color)"/> writes it and as
 	/// skinning with no weights reads it, then its morph entry (<see cref="SetMorphSubrect"/>), as native keeps a rigid

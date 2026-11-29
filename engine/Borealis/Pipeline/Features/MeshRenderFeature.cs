@@ -1224,7 +1224,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 			var obj = Unsafe.As<MeshObject>( objects[index] );
 			if ( bin.Skinned )
 			{
-				WriteBones( obj, bin.Lod, matrices[index], keep ? obj.Tint : TintFor( obj, bin.Lod, index ), transforms );
+				WriteBones( obj, bin.Lod, matrices[index], centers[index], extents[index], keep ? obj.Tint : TintFor( obj, bin.Lod, index ), transforms );
 				skinMembers.Add( obj );
 			}
 			else if ( bin.Tinted )

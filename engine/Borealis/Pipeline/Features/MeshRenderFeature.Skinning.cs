@@ -65,9 +65,11 @@ internal sealed partial class MeshRenderFeature
 
 	/// <summary>
 	/// Write bones once per mesh per frame: world pose after inverse bind pose (<c>SetupBones</c>).
-	/// Skeleton-free meshes stay rigid. CPU-only; cache allocation waits until <see cref="BeforeUpload"/>.
+	/// Skeleton-free meshes stay rigid. CPU-only; cache allocation waits until <see cref="BeforeUpload"/>. The object's world box
+	/// (<paramref name="boundsCenter"/>, <paramref name="boundsExtents"/>, as the CPU culls it) is kept with each mesh's slot: a
+	/// receiver mask tests the instances by it, as their base entries can't place their bounds (<see cref="TransformBuffer.SetSkinBounds"/>).
 	/// </summary>
-	void WriteBones( MeshObject obj, int lod, in Matrix objectToWorld, Color tint, TransformBuffer transforms )
+	void WriteBones( MeshObject obj, int lod, in Matrix objectToWorld, Vector3 boundsCenter, Vector3 boundsExtents, Color tint, TransformBuffer transforms )
 	{
 		if ( skinJobsGeneration != transforms.Generation )
 		{
@@ -95,7 +97,8 @@ internal sealed partial class MeshRenderFeature
 			var skin = mesh.SkinFor( m );
 			if ( skin is null )
 			{
-				obj.SkinSlots[m] = transforms.Add( objectToWorld, tint );
+				var plain = obj.SkinSlots[m] = transforms.Add( objectToWorld, tint );
+				transforms.SetSkinBounds( plain, boundsCenter, boundsExtents );
 				continue;
 			}
 
@@ -103,6 +106,7 @@ internal sealed partial class MeshRenderFeature
 			if ( skin.BoneCount == 0 )
 			{
 				var rigid = obj.SkinSlots[m] = transforms.AddMorphable( objectToWorld, tint );
+				transforms.SetSkinBounds( rigid, boundsCenter, boundsExtents );
 				if ( obj.IsDeformed || (skin.Morphs && obj.MorphSource is not null) ) skinJobs.Add( new SkinJob( obj, m, rigid, -1 ) { Morph = -1 } );
 				continue;
 			}
@@ -119,6 +123,7 @@ internal sealed partial class MeshRenderFeature
 
 			var slot = transforms.AddSkinned( obj, m, tint, skin.BlendWeightCount, skinScratch.AsSpan( 0, skin.BoneCount ) );
 			obj.SkinSlots[m] = slot;
+			transforms.SetSkinBounds( slot, boundsCenter, boundsExtents );
 
 			// Deformation and morphs require compute skinning even with one weight.
 			if ( skin.UsesVertexCache || obj.IsDeformed || (skin.Morphs && obj.MorphSource is not null) ) skinJobs.Add( new SkinJob( obj, m, slot, -1 ) { Morph = -1 } );
