@@ -552,15 +552,19 @@ internal class ConsoleWidget : Widget
 			}
 		}
 
-		// The last line has repeats its text doesn't show yet (FlushRepeats)
+		// The last line has repeats its text doesn't show yet (FlushRepeats), and when it was last rewritten
 		bool repeatPending;
+		RealTimeSince sinceRepeatsShown;
+
+		// How often a repeating line's count is redrawn: each rewrite lays the line out again and repaints the console
+		const float RepeatsShownEvery = 0.25f;
 
 		public void AddEvent( LogEvent e )
 		{
 			ThreadSafe.AssertIsMainThread();
 
 			// A repeat of the last line only counts here. Rewriting the line for each (a native assert logged dozens of times a
-			// frame) laid the document out again every time; it's rewritten once a frame instead
+			// frame) laid the document out and repainted the console every time; its count is redrawn a few times a second
 			if ( Events.Count > 0 && Events[^1] is var lastEvent && lastEvent.Message == e.Message && lastEvent.Logger == e.Logger && lastEvent.Stack == e.Stack )
 			{
 				e.Repeats = lastEvent.Repeats + 1;
@@ -572,14 +576,20 @@ internal class ConsoleWidget : Widget
 			AddEvent( LineHtml( e ), e );
 		}
 
+		[EditorEvent.Frame]
+		protected void ShowRepeats()
+		{
+			if ( repeatPending && sinceRepeatsShown >= RepeatsShownEvery ) FlushRepeats();
+		}
+
 		/// <summary>
 		/// Rewrite the last line with the repeats counted since it was written.
 		/// </summary>
-		[EditorEvent.Frame]
-		protected void FlushRepeats()
+		void FlushRepeats()
 		{
 			if ( !repeatPending ) return;
 			repeatPending = false;
+			sinceRepeatsShown = 0;
 
 			var e = Events[^1];
 			var cursor = GetCursorAtBlock( Events.Count - 1 );
