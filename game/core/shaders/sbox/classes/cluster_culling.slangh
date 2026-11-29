@@ -17,6 +17,15 @@ StructuredBuffer<uint> ClusterItemIndices     EXTERNAL_DESC_SET( t, g_viewSet, 7
 // The view's cluster grid: ClusteredLightingConstants' block of its environment
 #include "sbox/view_environment.slangh"
 
+// A vertex stage on a device without wave operations there (Metal: BOREALIS_NO_VERTEX_WAVES) can't use them: its pipeline
+// fails and the draw is skipped. Each lane then walks its own items, which is what the wave ops return for one lane.
+#if PROGRAM == VFX_PROGRAM_VS && defined( BOREALIS_NO_VERTEX_WAVES ) && BOREALIS_NO_VERTEX_WAVES
+    #define ClusterWaveBitOr( x ) ( x )
+    #define ClusterWaveMin( x ) ( x )
+#else
+    #define ClusterWaveBitOr( x ) WaveActiveBitOr( x )
+    #define ClusterWaveMin( x ) WaveActiveMin( x )
+#endif
 enum ClusterItemType
 {
     ClusterItemType_Light,
@@ -175,7 +184,7 @@ struct Cluster
     // where per-lane features would run both loops in a wave that straddles clusters.
     static uint WaveFeatures( ClusterRange range )
     {
-        return WaveActiveBitOr( range.Features );
+        return ClusterWaveBitOr( range.Features );
     }
 
     static uint LoadItem( ClusterRange range, uint index )
@@ -194,7 +203,7 @@ struct Cluster
     // Wave steps to the lowest item any lane still has pending, false once none do
     static bool Next( inout ClusterRange range )
     {
-        range.Item = WaveActiveMin( range.Pending );
+        range.Item = ClusterWaveMin( range.Pending );
         return range.Item != 0xFFFFFFFF;
     }
 
