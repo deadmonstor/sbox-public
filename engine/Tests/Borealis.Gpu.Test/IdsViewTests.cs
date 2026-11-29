@@ -56,6 +56,7 @@ public class IdsViewTests : RenderGpuTest
 
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true, IdsNormals = twoWords };
 		GpuDrivenTests.RequireGpuDrivenDepth( backend );
+		GpuDrivenTests.RequireCountedDraws( backend );
 		if ( backend.IdsViewShader is null ) Assert.Inconclusive( "borealis_ids_view_cs isn't built, or pass modules are off" );
 
 		var previousHost = RenderHost.Current;

@@ -470,6 +470,7 @@ public class ObjectAttributeTests : RenderGpuTest
 	{
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true };
 		GpuDrivenTests.RequireGpuDrivenDepth( backend );
+		GpuDrivenTests.RequireCountedDraws( backend );
 
 		var previousHost = RenderHost.Current;
 		RenderHost.Current = new BackendRenderHost( backend );
@@ -572,6 +573,7 @@ public class ObjectAttributeTests : RenderGpuTest
 	{
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true, GpuDrivenResidentMeshes = true };
 		GpuDrivenTests.RequireGpuDrivenDepth( backend );
+		GpuDrivenTests.RequireCountedDraws( backend );
 
 		var previousHost = RenderHost.Current;
 		RenderHost.Current = new BackendRenderHost( backend );
@@ -642,6 +644,7 @@ public class ObjectAttributeTests : RenderGpuTest
 	{
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true, GpuDrivenResidentMeshes = true };
 		GpuDrivenTests.RequireGpuDrivenDepth( backend );
+		GpuDrivenTests.RequireCountedDraws( backend );
 
 		var previousHost = RenderHost.Current;
 		RenderHost.Current = new BackendRenderHost( backend );

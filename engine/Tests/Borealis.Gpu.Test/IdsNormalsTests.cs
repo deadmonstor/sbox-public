@@ -34,6 +34,7 @@ public class IdsNormalsTests : RenderGpuTest
 
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true, Meshlets = true, IdsNormals = true };
 		GpuDrivenTests.RequireGpuDrivenDepth( backend );
+		GpuDrivenTests.RequireCountedDraws( backend );
 
 		if ( backend.IdsNormalsShader is null ) Assert.Inconclusive( "borealis_ids_normals_cs isn't built, or pass modules are off" );
 		if ( backend.MeshletStore is null ) Missing.Content( "meshopt isn't built" );
@@ -307,6 +308,7 @@ public class IdsNormalsTests : RenderGpuTest
 		{
 			using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true, Meshlets = true, IdsNormals = idsNormals };
 			GpuDrivenTests.RequireGpuDrivenDepth( backend );
+			GpuDrivenTests.RequireCountedDraws( backend );
 			if ( backend.IdsNormalsShader is null ) Assert.Inconclusive( "borealis_ids_normals_cs isn't built, or pass modules are off" );
 
 			var previousHost = RenderHost.Current;
@@ -757,6 +759,7 @@ public class IdsNormalsTests : RenderGpuTest
 		// Without -ids-normals: the view reading motion is what turns the ids' resolve on
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenMeshes = true, GpuDrivenSkinned = true, GpuDrivenVisibility = true, Meshlets = true };
 		GpuDrivenTests.RequireGpuDrivenDepth( backend );
+		GpuDrivenTests.RequireCountedDraws( backend );
 		if ( backend.IdsNormalsShader is null ) Assert.Inconclusive( "borealis_ids_normals_cs isn't built, or pass modules are off" );
 
 		var previousHost = RenderHost.Current;
