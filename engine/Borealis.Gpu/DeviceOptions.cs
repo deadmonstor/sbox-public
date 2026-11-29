@@ -285,6 +285,12 @@ public sealed class DeviceCapabilities
 	/// <summary>Whether indirect draws can take their count from a buffer (always, on Vulkan 1.3 devices that report it).</summary>
 	public bool DrawIndirectCount { get; init; }
 
+	/// <summary>
+	/// Whether the driver records a counted indirect draw as its maximum count of separate draws, so it costs what the most
+	/// it could draw would, not what the count draws (KosmicKrisp, <see cref="Device"/>'s <c>UnrollsCountedDraws</c>).
+	/// </summary>
+	public bool CountedDrawsUnrolled { get; init; }
+
 	/// <summary>Whether BC compressed textures can be sampled.</summary>
 	public bool TextureCompressionBC { get; init; }
 

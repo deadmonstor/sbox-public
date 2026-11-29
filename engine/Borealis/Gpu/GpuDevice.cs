@@ -276,7 +276,10 @@ public abstract class GpuDevice
 	/// <summary>Whether the device has an async compute queue.</summary>
 	public abstract bool SupportsAsyncCompute { get; }
 
-	/// <summary>Whether the device can take an indirect draw count from a buffer.</summary>
+	/// <summary>
+	/// Whether the device can take an indirect draw count from a buffer, and pays for what the count draws rather than for the
+	/// most it could. Compacted multi-draws and resident lists need it.
+	/// </summary>
 	public abstract bool SupportsDrawIndirectCount { get; }
 
 	/// <summary>Allocate vertex-cache space this frame and return its first vertex, or -1 when the frame has none left.</summary>

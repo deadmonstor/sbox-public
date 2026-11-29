@@ -5,6 +5,18 @@ public sealed partial class Device
 	// VK_DRIVER_ID_MESA_LLVMPIPE: Lavapipe
 	const uint MesaLlvmpipe = 13;
 
+	// VK_DRIVER_ID_MESA_KOSMICKRISP: Mesa's Vulkan on Metal, the macOS driver s&box ships (bin/osxarm64)
+	const uint MesaKosmicKrisp = 28;
+
+	/// <summary>
+	/// Whether the driver issues a counted indirect draw as its maximum count of separate draws on the CPU. KosmicKrisp has
+	/// no Metal equivalent of vkCmdDrawIndexedIndirectCount: kk_CmdDrawIndexedIndirectCount2KHR encodes one Metal
+	/// drawIndexedPrimitives:indirectBuffer: per possible draw while recording, the ones past the count left empty by a compute
+	/// pass, so its cost on the CPU and the GPU follows maxDrawCount, not the count. A multi-draw of tens of thousands of
+	/// slots (a resident list's) then costs milliseconds to record and to run, however few it draws.
+	/// </summary>
+	static bool UnrollsCountedDraws( uint driverId ) => OperatingSystem.IsMacOS() && driverId == MesaKosmicKrisp;
+
 	/// <summary>The counts in <see cref="IndirectCounts"/>: 0 to this less one.</summary>
 	internal const int IndirectCountWords = 1 << 16;
 
