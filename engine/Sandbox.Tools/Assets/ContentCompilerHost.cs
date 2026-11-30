@@ -235,6 +235,8 @@ internal static class ContentCompilerHost
 				while ( !thread.Join( ThreadSafe.IsMainThread ? 0 : Timeout.Infinite ) ) Pump( MainThreadWorkPoll );
 			}
 
+			if ( !job.Special.IsEmpty ) ReportSpecial( report, job );
+
 			if ( job.Log.Length > 0 )
 				System.IO.File.WriteAllText( $"{report}.log", job.Log.ToString() );
 		}
@@ -391,6 +393,13 @@ internal static class ContentCompilerHost
 	{
 		public readonly string Name = name;
 		public readonly StringBuilder Log = new();
+
+		/// <summary>
+		/// The special dependencies its managed compiles registered (<see cref="AddSpecialDependency"/>): each report line,
+		/// with the input it stands for.
+		/// </summary>
+		public readonly ConcurrentQueue<(string Covers, string Line)> Special = new();
+
 		public readonly BlockingCollection<Action> Work = new();
 
 		/// <summary>
@@ -419,6 +428,30 @@ internal static class ContentCompilerHost
 			} );
 			return compiled.Task;
 		}
+	}
+
+	/// <summary>
+	/// A special dependency of the build job this thread compiles for, which its report gets in place of the input
+	/// <paramref name="covers"/>: the build then checks the source against the fingerprint
+	/// (<see cref="Fingerprint(string)"/>), not the file's bytes. Nothing outside a build job, where the input stays.
+	/// </summary>
+	internal static void AddSpecialDependency( string covers, string compiler, uint data, string name, uint fingerprint )
+		=> CurrentJob?.Special.Enqueue( (covers, $"special\t{compiler}\t{data}\t{fingerprint:x8}\t{name}") );
+
+	/// <summary>
+	/// A job's report with its special dependencies before its result, and without the inputs they stand for.
+	/// </summary>
+	static void ReportSpecial( string report, BuildJob job )
+	{
+		if ( !System.IO.File.Exists( report ) ) return;
+		var lines = System.IO.File.ReadAllLines( report ).ToList();
+		var result = lines.FindLastIndex( x => x.StartsWith( "result\t", StringComparison.Ordinal ) );
+		if ( result < 0 ) return;
+
+		static bool Same( string a, string b ) => string.Equals( System.IO.Path.GetFullPath( a ), System.IO.Path.GetFullPath( b ), StringComparison.OrdinalIgnoreCase );
+		lines.InsertRange( result, job.Special.Select( x => x.Line ).Distinct() );
+		lines.RemoveAll( x => x.Split( '\t' ) is ["input", _, _, var path] && job.Special.Any( s => Same( s.Covers, path ) ) );
+		System.IO.File.WriteAllLines( report, lines );
 	}
 
 	/// <summary>
@@ -564,7 +597,10 @@ internal static class ContentCompilerHost
 	static string Fingerprint( string line )
 	{
 		var parts = line.Split( '\t' );
-		var fingerprint = parts.Length == 3 && uint.TryParse( parts[1], out var data ) ? IResourceCompilerSystem.SpecialDependencyFingerprint( parts[0], parts[2], data ) : -1;
+		if ( parts.Length != 3 || !uint.TryParse( parts[1], out var data ) ) return "-";
+		if ( parts[0] == SlangMaterialCompiler.ShaderSpecial ) return SlangMaterialCompiler.ShaderFingerprint( data, parts[2] )?.ToString( "x8" ) ?? "-";
+
+		var fingerprint = IResourceCompilerSystem.SpecialDependencyFingerprint( parts[0], parts[2], data );
 		return fingerprint < 0 ? "-" : ((uint)fingerprint).ToString( "x8" );
 	}
 

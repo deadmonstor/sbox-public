@@ -4,9 +4,14 @@ using Sandbox.Resources;
 using Sandbox.ShaderCompiler;
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO;
+using System.IO.Hashing;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Editor;
 
@@ -52,8 +57,14 @@ internal class SlangMaterialCompiler : ResourceCompiler
 		var relative = Context.RelativePath.Replace( '\\', '/' );
 		Context.AddCompileReference( shader );
 
-		var module = Module( modulePath, roots );
+		var (module, checksum) = Module( modulePath, roots );
 		var inputs = Inputs( module, material.Features );
+
+		// The build compiles the material again when what it reads of the shader changes, not whenever the shader's bytes
+		// do: an edit to its code alone makes the shader again, not every material using it (ShaderFingerprint)
+		var fingerprint = Fingerprint( inputs );
+		ContentCompilerHost.AddSpecialDependency( modulePath, ShaderSpecial, checksum, string.Join( '|', [modulePath, fingerprint.ToString( "x8" ), FeatureKey( material.Features ), .. roots] ), fingerprint );
+
 		var compiled = MaterialCompile.Compile( material, relative, shader, inputs, file => roots.Exists( r => File.Exists( Path.Combine( r, file ) ) ), file => ImageSize( file, roots ) );
 
 		foreach ( var prerequisite in compiled.Prerequisites ) Context.AddCompiledReference( prerequisite );
@@ -183,18 +194,19 @@ internal class SlangMaterialCompiler : ResourceCompiler
 		return null;
 	}
 
-	static readonly Dictionary<string, (DateTime Written, PassModule Module)> modules = new( StringComparer.OrdinalIgnoreCase );
+	static readonly Dictionary<string, (DateTime Written, PassModule Module, uint Checksum)> modules = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>
 	/// A module read once while its file is unchanged (many materials share a shader), its includes found beside it and in
-	/// the roots' shaders. A VFX <c>.shader</c> is read as the standalone module it converts to.
+	/// the roots' shaders, with the checksum of the text it was read from (<see cref="TextChecksum"/>). A VFX <c>.shader</c>
+	/// is read as the standalone module it converts to.
 	/// </summary>
-	static PassModule Module( string path, List<string> roots )
+	static (PassModule Module, uint Checksum) Module( string path, List<string> roots )
 	{
 		var written = File.GetLastWriteTimeUtc( path );
 		lock ( modules )
 		{
-			if ( modules.TryGetValue( path, out var known ) && known.Written == written ) return known.Module;
+			if ( modules.TryGetValue( path, out var known ) && known.Written == written ) return (known.Module, known.Checksum);
 			var folders = roots.SelectMany( r => new[] { Path.Combine( r, "shaders" ), r } ).Where( Directory.Exists ).ToList();
 			var text = File.ReadAllText( path );
 			PassModule module;
@@ -205,11 +217,52 @@ internal class SlangMaterialCompiler : ResourceCompiler
 			}
 			else
 			{
-				module = PassModule.Read( path, folders );
+				module = PassModule.FromText( Path.GetFullPath( path ), text, folders );
 			}
 
-			modules[path] = (written, module);
-			return module;
+			modules[path] = (written, module, TextChecksum( text ));
+			return (module, TextChecksum( text ));
+		}
+	}
+
+	static uint TextChecksum( string text ) => (uint)XxHash3.HashToUInt64( Encoding.UTF8.GetBytes( text ) );
+
+	/// <summary>
+	/// The compiler of the special dependency a material has on its shader (<see cref="ShaderFingerprint"/>).
+	/// </summary>
+	internal const string ShaderSpecial = "SlangMaterialCompiler";
+
+	static readonly JsonSerializerOptions fingerprintJson = new() { IncludeFields = true, NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals };
+
+	/// <summary>
+	/// Everything a material reads of its shader, hashed: its inputs serialized, every collection of them in the order it
+	/// was read in.
+	/// </summary>
+	static uint Fingerprint( MaterialInputs inputs ) => (uint)XxHash3.HashToUInt64( JsonSerializer.SerializeToUtf8Bytes( inputs, fingerprintJson ) );
+
+	/// <summary>
+	/// The current fingerprint of a material's special dependency on its shader, named <c>module|fingerprint|features|roots...</c>
+	/// with the checksum of the shader text it compiled from: the fingerprint it recorded while the text is still that,
+	/// otherwise that of what the material would read of the shader now. Null when it can't be read, which compiles the
+	/// material again.
+	/// </summary>
+	internal static uint? ShaderFingerprint( uint checksum, string name )
+	{
+		var parts = name.Split( '|' );
+		if ( parts.Length < 4 || !uint.TryParse( parts[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var recorded ) ) return null;
+
+		try
+		{
+			// Most builds see the shader as it was: hashing its text answers without reading the module
+			if ( TextChecksum( File.ReadAllText( parts[0] ) ) == checksum ) return recorded;
+
+			var features = parts[2].Split( ';', StringSplitOptions.RemoveEmptyEntries ).Select( f => f.Split( '=' ) ).ToDictionary( f => f[0], f => int.Parse( f[1], CultureInfo.InvariantCulture ) );
+			return Fingerprint( Inputs( Module( parts[0], [.. parts[3..]] ).Module, features ) );
+		}
+		// Gone or unreadable: the compile says why
+		catch ( Exception )
+		{
+			return null;
 		}
 	}
 
@@ -221,9 +274,10 @@ internal class SlangMaterialCompiler : ResourceCompiler
 	/// </summary>
 	static MaterialInputs Inputs( PassModule module, IReadOnlyDictionary<string, int> features )
 	{
-		var key = string.Join( ";", features.OrderBy( f => f.Key, StringComparer.Ordinal ).Select( f => $"{f.Key}={f.Value}" ) );
-		return inputsByFeatures.GetOrCreateValue( module ).GetOrAdd( key, _ => MaterialInputs.Read( module, features ) );
+		return inputsByFeatures.GetOrCreateValue( module ).GetOrAdd( FeatureKey( features ), _ => MaterialInputs.Read( module, features ) );
 	}
+
+	static string FeatureKey( IReadOnlyDictionary<string, int> features ) => string.Join( ";", features.OrderBy( f => f.Key, StringComparer.Ordinal ).Select( f => $"{f.Key}={f.Value.ToString( CultureInfo.InvariantCulture )}" ) );
 
 	/// <summary>KV3 text as the binary KV3 native resources keep in their data block.</summary>
 	static byte[] Kv3Binary( string text )
