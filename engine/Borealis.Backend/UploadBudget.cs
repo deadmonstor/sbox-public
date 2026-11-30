@@ -48,6 +48,8 @@ public sealed class UploadBudget
 	readonly long[] staging = new long[StagingFrames];
 	int stagingAt;
 	long frameLimit;
+	readonly long[] exceptionalSince = new long[Uses];
+	int exceptionalTurn = -1;
 	long waitTicksAtFrame;
 
 	/// <summary>A budget for what <paramref name="gpu"/>'s content uploads.</summary>
@@ -184,6 +186,15 @@ public sealed class UploadBudget
 	public void BeginFrame()
 	{
 		Frames++;
+		exceptionalTurn = -1;
+		for ( int i = 0; i < Uses; i++ )
+		{
+			if ( exceptionalSince[i] == 0 || shares[i] == 0 ) continue;
+			if ( exceptionalTurn < 0 || exceptionalSince[i] < exceptionalSince[exceptionalTurn] ) exceptionalTurn = i;
+		}
+
+		// If its queue has gone away, do not leave the frame permanently reserved. A queued unit renews its request.
+		if ( exceptionalTurn >= 0 ) exceptionalSince[exceptionalTurn] = 0;
 		for ( int i = 0; i < Uses; i++ )
 		{
 			var was = Interlocked.Read( ref spent[i] );
@@ -222,6 +233,7 @@ public sealed class UploadBudget
 	/// <summary>Bytes <paramref name="use"/> may still upload this frame: what's left of its share and of the frame's bytes, the less.</summary>
 	public long Room( UploadUse use )
 	{
+		if ( !Allows( use ) ) return 0;
 		long all = 0;
 		for ( int i = 0; i < Uses; i++ ) all += Interlocked.Read( ref spent[i] );
 		return Math.Max( Math.Min( shares[(int)use] - Interlocked.Read( ref spent[(int)use] ), frameLimit - all ), 0 );
@@ -241,14 +253,36 @@ public sealed class UploadBudget
 	/// <summary>
 	/// Whether <paramref name="use"/> may upload a unit of <paramref name="bytes"/> that can't be split (a meshlet range, a LOD
 	/// chain) after <paramref name="pending"/> bytes of its own this frame not charged yet: when it fits what's left of the
-	/// frame (<see cref="Room"/>), or when it's bigger than the use's whole share, so it would never fit, and nothing has
-	/// uploaded in the frame yet. Such a unit then goes alone in its frame; <see cref="FramesOverShare"/> counts them.
+	/// frame (<see cref="Room"/>), or when it's larger than the lesser of the share and frame cap and nothing has uploaded
+	/// yet. An exceptional unit that must wait gets the start of a later frame before ordinary uploads can use it.
 	/// </summary>
 	public bool Admits( UploadUse use, long pending, long bytes )
 	{
-		if ( pending + bytes <= Room( use ) ) return true;
-		return pending == 0 && FrameSpent == 0 && bytes > shares[(int)use];
+		var index = (int)use;
+		var share = shares[index];
+		if ( bytes <= 0 ) return true;
+		if ( share == 0 ) return false;
+		if ( Allows( use ) && pending + bytes <= Room( use ) )
+		{
+			exceptionalSince[index] = 0;
+			if ( exceptionalTurn == index ) exceptionalTurn = -1;
+			return true;
+		}
+
+		if ( bytes <= Math.Min( share, frameLimit ) ) return false;
+		if ( Allows( use ) && pending == 0 && FrameSpent == 0 )
+		{
+			exceptionalSince[index] = 0;
+			if ( exceptionalTurn == index ) exceptionalTurn = -1;
+			return true;
+		}
+
+		if ( exceptionalSince[index] == 0 ) exceptionalSince[index] = Math.Max( Frames, 1 );
+		return false;
 	}
+
+	/// <summary>Whether another upload category has the next indivisible transfer reserved in this frame.</summary>
+	internal bool Allows( UploadUse use ) => exceptionalTurn < 0 || exceptionalTurn == (int)use;
 
 	/// <summary>Frames <paramref name="use"/> uploaded more than its share in: a unit too big to fit it, gone alone.</summary>
 	public long FramesOverShare( UploadUse use ) => framesOverShare[(int)use];

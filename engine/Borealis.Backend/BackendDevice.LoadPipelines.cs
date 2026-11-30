@@ -65,13 +65,13 @@ public sealed partial class BackendDevice
 		("shaders/screen_space_reflections_cs.shader", [("D_PASS", 2), ("D_MSAA_NORMALS", 0)]),
 	];
 
-	// GPU-driven visibility's compute (BackendContext.GpuDriven: the cull, the ids' mark at either sample count and the
-	// mask's clear, the compaction's five kinds, the meshlet cull), each dispatched through a material object
+	// GPU-driven visibility's compute (BackendContext.GpuDriven): mark, clear, compaction and meshlet cull.
 	static readonly (string Shader, (string Name, int Value)[] Combos)[] gpuDrivenDispatches =
 	[
-		("shaders/borealis_gpu_driven_cull_cs.shader", []),
 		("shaders/borealis_gpu_driven_mark_cs.shader", [("D_MSAA", 0)]),
 		("shaders/borealis_gpu_driven_mark_cs.shader", [("D_MSAA", 1)]),
+		("shaders/borealis_gpu_driven_mark_cs.shader", [("D_MSAA", 0), ("D_MARK_OWNER", 1)]),
+		("shaders/borealis_gpu_driven_mark_cs.shader", [("D_MSAA", 1), ("D_MARK_OWNER", 1)]),
 		("shaders/borealis_gpu_driven_mark_cs.shader", [("D_MASK_CLEAR", 1)]),
 		("shaders/borealis_gpu_driven_compact_cs.shader", [("D_PARTS", 0)]),
 		("shaders/borealis_gpu_driven_compact_cs.shader", [("D_PARTS", 1)]),
@@ -108,12 +108,14 @@ public sealed partial class BackendDevice
 	internal void QueueLoadPipelines()
 	{
 		if ( !QueuesLoadPipelines || loadPipelines is { IsCompleted: false } ) return;
-		var cull = GpuDrivenResidentCull ? ResidentCullShader : null;
+		var gpuCull = CullsAggregatesGpuDriven;
+		var cull = gpuCull && GpuDrivenResidentCull ? ResidentCullShader : null;
 		var library = Shaders;
 		var gpu = Gpu;
 		var objects = MaterialCache;
 		var info = Passes.Info;
-		var gpuDriven = GpuDriven;
+		var visibility = gpuCull && gpu.Capabilities.ComputeGroup256;
+		var depthSort = visibility && gpu.Capabilities.MeshletDepthSort;
 		loadPipelines = Task.Run( () =>
 		{
 			loadPipelinesSaid.Clear();
@@ -123,9 +125,19 @@ public sealed partial class BackendDevice
 				foreach ( var combos in cubeFilterCombos ) Queue( gpu, library, filter, combos, null );
 			}
 
-			foreach ( var (path, combos) in gpuDriven ? objectDispatches.Concat( gpuDrivenDispatches ) : objectDispatches )
+			foreach ( var (path, combos) in objectDispatches )
 			{
 				if ( !stopLoadPipelines && library.Load( path ) is { } shader ) Queue( gpu, library, shader, combos, objects );
+			}
+			if ( gpuCull && !stopLoadPipelines && library.Load( "shaders/borealis_gpu_driven_cull_cs.shader" ) is { } localCull )
+				Queue( gpu, library, localCull, [], objects );
+			if ( visibility )
+			{
+				foreach ( var (path, combos) in gpuDrivenDispatches )
+				{
+					if ( !depthSort && combos is [("D_SORT", 1 )] ) continue;
+					if ( !stopLoadPipelines && library.Load( path ) is { } shader ) Queue( gpu, library, shader, combos, objects );
+				}
 			}
 
 			foreach ( var (path, combos, color, layout) in objectDraws )
@@ -168,7 +180,7 @@ public sealed partial class BackendDevice
 	}
 
 	/// <summary>Whether the load's queued pipelines (<see cref="QueueLoadPipelines"/>) are still being made.</summary>
-	internal bool LoadPipelinesPending => loadPipelines is { IsCompleted: false } || Gpu.ComputePipelinesQueued > 0;
+	internal bool LoadPipelinesPending => loadPipelines is { IsCompleted: false } || startupPipelines is { IsCompleted: false } || Gpu.ComputePipelinesQueued > 0;
 
 	/// <summary>At dispose: the worker making the load's variants stops, and is waited for, before the device goes.</summary>
 	void StopLoadPipelines()
@@ -176,12 +188,12 @@ public sealed partial class BackendDevice
 		stopLoadPipelines = true;
 		try
 		{
-			loadPipelines?.Wait();
-			startupPipelines?.Wait();
+			Task.WhenAll( loadPipelines ?? Task.CompletedTask, startupPipelines ?? Task.CompletedTask ).GetAwaiter().GetResult();
 		}
-		catch ( AggregateException )
+		catch ( Exception e )
 		{
-			// Its failures are the dispatches' to report
+			// Both producers have stopped even when one failed before it reached the per-pipeline diagnostics.
+			Console.Error.WriteLine( e );
 		}
 	}
 
@@ -242,7 +254,7 @@ public sealed partial class BackendDevice
 				if ( !pending )
 				{
 					var info = ShaderDrawer.GraphicsInfo( variant, color, Format.Unknown, 1, layout, PrimitiveTopology.TriangleList, objects.LayoutOf( variant, immediate: true ).Sets, false, OverlayStencil.None );
-					gpu.WarmGraphicsPipeline( info );
+					gpu.PrepareGraphicsWarmup( info );
 					said?.Add( $"{System.IO.Path.GetFileNameWithoutExtension( shader.Name )} {string.Join( ' ', combos.Select( c => $"{c.Name}={c.Value}" ) )} (ahead)" );
 					return;
 				}

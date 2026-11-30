@@ -13,9 +13,10 @@ namespace Borealis.Backend;
 /// </summary>
 internal sealed class BackendTexture : GpuTexture
 {
-	readonly BackendDevice device;
+	internal BackendDevice Device { get; }
 	readonly TextureDesc desc;
-	bool disposed;
+	readonly int bindlessIndex;
+	volatile bool disposed;
 
 	/// <summary>
 	/// Times a recorded scope or region cleared it as a depth target: a Hi-Z built from it before a clear no longer bounds
@@ -25,7 +26,8 @@ internal sealed class BackendTexture : GpuTexture
 
 	public BackendTexture( BackendDevice device, TextureHandle handle, in TextureDesc desc, string name )
 	{
-		this.device = device;
+		Device = device;
+		bindlessIndex = Math.Max( device.Gpu.BindlessIndex( handle ), 0 );
 		this.desc = desc;
 		Handle = handle;
 		Name = name;
@@ -48,16 +50,19 @@ internal sealed class BackendTexture : GpuTexture
 	/// <remarks>With <paramref name="publish"/>, swapped in only while it says so when the swap is due (<see cref="Device.ReplaceWhile"/>).</remarks>
 	public void Swap( TextureHandle image, Func<bool> publish = null )
 	{
-		if ( disposed )
+		lock ( viewGate )
 		{
-			device.Gpu.Destroy( image );
-			return;
-		}
+			if ( disposed )
+			{
+				Device.Gpu.Destroy( image );
+				return;
+			}
 
-		Layout = ImageLayout.ShaderRead;
-		FrameBufferMipShader = null;
-		BackendContext.ForgetMipViews( this, device.Gpu );
-		device.Gpu.ReplaceWhile( Handle, image, publish );
+			BackendContext.ForgetMipViews( this, Device.Gpu );
+			Device.Gpu.ReplaceWhile( Handle, image, publish );
+			Layout = ImageLayout.ShaderRead;
+			FrameBufferMipShader = null;
+		}
 	}
 
 	/// <summary>The layout the last recorded use left it in.</summary>
@@ -69,6 +74,9 @@ internal sealed class BackendTexture : GpuTexture
 	/// this texture (its array view, compute's mip views) are the lease's, which retires them with it.
 	/// </summary>
 	internal ITextureLease Lease { get; init; }
+
+	// Assigned by the file cache before publication; non-file textures never acquire a path hold.
+	internal string ContentPath { get; set; }
 
 	/// <summary>Set when the device lets go of it by path (<see cref="BackendDevice.ReleaseTextures"/>), before it's disposed: no new hold is taken on it.</summary>
 	internal volatile bool Freeing;
@@ -84,60 +92,87 @@ internal sealed class BackendTexture : GpuTexture
 	public override int Mips => Math.Max( desc.Mips, 1 );
 	public override TextureFormat Format => desc.Format;
 	public override int Samples => Math.Max( desc.Samples, 1 );
-	public override bool IsCube => desc.Cube;
-	// What its image is, which a bindless read has to sample it as: a cube loaded from an array file is a cube array
-	public override bool IsArray => !disposed && device.Gpu.InfoOf( Handle ).Dimension is TextureDimension.TextureCubeArray or TextureDimension.Texture2DArray;
+	public override bool IsCube => Dimension is TextureDimension.TextureCube or TextureDimension.TextureCubeArray;
+	public override bool IsArray => !disposed && Dimension is TextureDimension.TextureCubeArray or TextureDimension.Texture2DArray;
 	public override bool IsValid => !disposed;
-	public override int BindlessIndex => disposed ? device.MissingTextureViewIndex( false ) : Math.Max( device.Gpu.BindlessIndex( Handle ), 0 );
+	public override int BindlessIndex => disposed ? Device.MissingTextureViewIndex( false ) : bindlessIndex;
 	public override Vector4 SheetData => default;
 
 	public override int ViewIndex( bool srgb, TextureViewDimension dimension )
 	{
 		// A plain 2D texture read as an array (a baked lightmap) needs a view of that shape: a descriptor of another shape in
 		// its slot is an invalid read
-		if ( dimension == TextureViewDimension.Texture2DArray && !disposed && Dimension == TextureDimension.Texture2D && Samples == 1 && !IsArray ) return ArrayViewIndex();
+		if ( dimension == TextureViewDimension.Texture2DArray && Dimension == TextureDimension.Texture2D && Samples == 1 ) return ArrayViewIndex( srgb );
 		return BindlessIndex + (srgb ? 1 : 0);
 	}
 
 	// A one-layer 2D array view of its image, made the first time it's asked for and made again over a new image by the device
 	// (Device.Replace, relocation), so its slot stays
-	TextureViewHandle arrayView;
-	readonly Lock arrayViewLock = new();
+	TextureViewHandle arrayView, srgbArrayView;
+	readonly Lock viewGate = new();
 
-	int ArrayViewIndex()
+	int ArrayViewIndex( bool srgb )
 	{
-		lock ( arrayViewLock )
+		lock ( viewGate )
 		{
-			if ( !arrayView.IsValid )
+			if ( disposed ) return Device.MissingTextureViewIndex( srgb );
+			var gpu = Device.Gpu;
+			var format = gpu.InfoOf( Handle ).Format;
+			srgb &= format.HasSrgb();
+			ref var view = ref (srgb ? ref srgbArrayView : ref arrayView);
+			if ( !view.IsValid )
 			{
-				arrayView = device.Gpu.CreateView( Handle, new TextureViewInfo { Dimension = TextureDimension.Texture2DArray, LayerCount = 1 }, bindless: true );
-				Lease?.Adopt( arrayView );
+				var made = gpu.CreateBindlessView( Handle, new TextureViewInfo
+				{
+					Dimension = TextureDimension.Texture2DArray,
+					LayerCount = 1,
+					Format = srgb ? format.Srgb() : Borealis.Gpu.Format.Unknown,
+				}, storage: false );
+				try
+				{
+					Lease?.Adopt( made );
+					view = made;
+				}
+				catch
+				{
+					gpu.Destroy( made );
+					throw;
+				}
 			}
 
-			return Math.Max( device.Gpu.BindlessIndex( arrayView ), 0 );
+			return Math.Max( gpu.BindlessIndex( view ), 0 );
 		}
 	}
 
 	public override void KeepResident() { }
 
-	public override void Dispose()
+	public override void Dispose() => DisposeCore( null );
+
+	internal override void DisposeAfterRetirement( Action retired ) => DisposeCore( retired );
+
+	void DisposeCore( Action retired )
 	{
-		if ( disposed ) return;
-		disposed = true;
-		Interlocked.Increment( ref device.TexturesDisposed );
+		lock ( viewGate )
+		{
+			if ( disposed ) return;
+			disposed = true;
+		}
+		Interlocked.Increment( ref Device.TexturesDisposed );
 
 		// A leased view's own views are the lease's, retired with it
 		if ( Lease is { } lease )
 		{
 			BackendContext.DropMipViews( this );
-			arrayView = default;
+			arrayView = srgbArrayView = default;
 			lease.Dispose();
+			retired?.Invoke();
 			return;
 		}
 
-		BackendContext.ForgetMipViews( this, device.Gpu );
-		if ( arrayView.IsValid ) device.Gpu.Destroy( arrayView );
-		device.Gpu.Destroy( Handle );
+		BackendContext.ForgetMipViews( this, Device.Gpu );
+		if ( arrayView.IsValid ) Device.Gpu.Destroy( arrayView );
+		if ( srgbArrayView.IsValid ) Device.Gpu.Destroy( srgbArrayView );
+		Device.Gpu.Destroy( Handle, retired );
 	}
 
 	public override string ToString() => Name;
@@ -189,7 +224,7 @@ internal sealed class BackendBuffer( BackendDevice device, BufferHandle handle, 
 /// </summary>
 internal sealed class BackendParameters : ShaderParameters
 {
-	// Read without a lock by every recording thread (a frame's parameters are every segment's parent); written under gate
+	// Writers and first reads of changed scalars take the gate. Readers of published snapshots don't.
 	readonly object gate = new();
 	readonly AttributeMap values;
 	readonly AttributeMap combos;
@@ -210,7 +245,7 @@ internal sealed class BackendParameters : ShaderParameters
 	long state = (uint)NextStamp();
 
 	/// <summary>Something here changed: a new stamp, keeping the parent's Version it's up to date with.</summary>
-	void Changed()
+	void Changed( bool lightingOnly = false )
 	{
 		long seen, next;
 		do
@@ -219,6 +254,8 @@ internal sealed class BackendParameters : ShaderParameters
 			next = (seen & ~0xFFFFFFFFL) | (uint)NextStamp();
 		}
 		while ( Interlocked.CompareExchange( ref state, next, seen ) != seen );
+		if ( !lightingOnly ) Volatile.Write( ref lightingVersion, (int)next );
+		RefreshResidentBindings();
 	}
 
 	public BackendParameters()
@@ -227,7 +264,38 @@ internal sealed class BackendParameters : ShaderParameters
 		combos = new AttributeMap( gate );
 	}
 
-	public BackendParameters Parent { get; set; }
+	public BackendParameters Parent
+	{
+		get => Volatile.Read( ref field );
+		set
+		{
+			if ( ReferenceEquals( Parent, value ) ) return;
+			Volatile.Write( ref field, value );
+			if ( Volatile.Read( ref residentObserved ) )
+			{
+				lock ( gate ) RefreshResidentBindings();
+			}
+		}
+	}
+
+	bool residentObserved, residentHasBindings;
+	bool HasResidentBindings => pooled || Parent is not null || values.Count != 0 || combos.Count != 0;
+
+	internal override bool WatchResidentBindings()
+	{
+		lock ( gate )
+		{
+			Volatile.Write( ref residentObserved, true );
+			return residentHasBindings = HasResidentBindings;
+		}
+	}
+
+	void RefreshResidentBindings()
+	{
+		if ( !residentObserved || residentHasBindings == HasResidentBindings ) return;
+		residentHasBindings = !residentHasBindings;
+		ResidentBindingsChanged();
+	}
 
 	/// <summary>
 	/// Changes when this or a parent changes, or it takes another parent: a stamp from a counter every parameter set shares,
@@ -253,7 +321,7 @@ internal sealed class BackendParameters : ShaderParameters
 	{
 		for ( var p = this; p is not null; p = p.Parent )
 		{
-			if ( p.values.TryGet( name.Value, out var value ) ) return value;
+			if ( p.values.TryGet( name.Value, out var value ) ) return ResolveTexture( Snapshot( value, p.gate ) );
 		}
 
 		return null;
@@ -276,7 +344,7 @@ internal sealed class BackendParameters : ShaderParameters
 			// The same texture or buffer again changes nothing
 			if ( value is not byte[] && values.TryGet( name.Value, out var old ) && ReferenceEquals( old, value ) ) return;
 			Replace( name.Value, value );
-			Changed();
+			Changed( IsLighting( name.Value ) );
 		}
 	}
 
@@ -286,25 +354,71 @@ internal sealed class BackendParameters : ShaderParameters
 	{
 		lock ( gate )
 		{
-			if ( values.TryGet( name.Value, out var old ) && old is T same && EqualityComparer<T>.Default.Equals( same, value ) ) return;
-
-			// Small numbers and bools boxed once and shared: never written in place
-			if ( SharedBox( value ) is { } shared ) Replace( name.Value, shared );
-
-			// A pooled set's box, written again: only its user reads it, and draws take what they read as they're recorded
-			else if ( pooled && old is T && !IsShared( old ) ) System.Runtime.CompilerServices.Unsafe.Unbox<T>( old ) = value;
-
-			// Otherwise the box the name held before the current one (Replace keeps it), written again, as constant buffers'
-			// bytes are: the current box is never written, so a reader that took it still reads its value
-			else if ( TakeBox<T>( name.Value ) is { } spare )
-			{
-				System.Runtime.CompilerServices.Unsafe.Unbox<T>( spare ) = value;
-				Replace( name.Value, spare );
-			}
-			else Replace( name.Value, value );
-
-			Changed();
+			if ( SetScalar( name.Value, value ) ) Changed( IsLighting( name.Value ) );
 		}
+	}
+
+	// Hold gate. Shared sets keep the typed value in a reusable slot; only a reader needs an immutable box.
+	bool SetScalar<T>( uint name, T value ) where T : struct
+	{
+		values.TryGet( name, out var old );
+		var scalar = old as SharedScalar<T>;
+		if ( scalar is not null ? EqualityComparer<T>.Default.Equals( scalar.Value, value )
+			: old is T same && EqualityComparer<T>.Default.Equals( same, value ) ) return false;
+
+		if ( SharedBox( value ) is { } shared ) Replace( name, shared );
+		else if ( !pooled )
+		{
+			if ( scalar is not null ) scalar.Write( value );
+			else
+			{
+				scalar = TakeBox<SharedScalar<T>>( name ) as SharedScalar<T> ?? new();
+				scalar.Write( value );
+				Replace( name, scalar );
+			}
+		}
+		else if ( old is T && !IsShared( old ) ) System.Runtime.CompilerServices.Unsafe.Unbox<T>( old ) = value;
+		else if ( TakeBox<T>( name ) is { } spare )
+		{
+			System.Runtime.CompilerServices.Unsafe.Unbox<T>( spare ) = value;
+			Replace( name, spare );
+		}
+		else Replace( name, value );
+		return true;
+	}
+
+	static object Snapshot( object value, object gate ) => value is SharedScalar scalar ? scalar.Read( gate ) : value;
+
+	abstract class SharedScalar
+	{
+		public abstract object Read( object gate );
+		public abstract void CopyTo( BackendParameters target, uint name );
+	}
+
+	sealed class SharedScalar<T> : SharedScalar where T : struct
+	{
+		public T Value { get; private set; }
+		object snapshot;
+
+		public void Write( T value )
+		{
+			Value = value;
+			Volatile.Write( ref snapshot, null );
+		}
+
+		public override object Read( object gate )
+		{
+			if ( Volatile.Read( ref snapshot ) is { } published ) return published;
+			lock ( gate )
+			{
+				if ( snapshot is not null ) return snapshot;
+				object boxed = Value;
+				Volatile.Write( ref snapshot, boxed );
+				return boxed;
+			}
+		}
+
+		public override void CopyTo( BackendParameters target, uint name ) => target.SetScalar( name, Value );
 	}
 
 	static readonly object BoxedTrue = true, BoxedFalse = false;
@@ -331,7 +445,7 @@ internal sealed class BackendParameters : ShaderParameters
 		{
 			if ( values.TryGet( name.Value, out var old ) && old is TextureMip same && ReferenceEquals( same.Texture, texture ) && same.Mip == mip ) return;
 			Replace( name.Value, MipOf( texture, mip ) );
-			Changed();
+			Changed( IsLighting( name.Value ) );
 		}
 	}
 
@@ -357,15 +471,13 @@ internal sealed class BackendParameters : ShaderParameters
 		return Volatile.Read( ref mips[mip] ) ?? Interlocked.CompareExchange( ref mips[mip], new TextureMip( texture, mip ), null ) ?? mips[mip];
 	}
 
-	// Each constant buffer's previous bytes by name, written the next time it's set, so setting one allocates nothing: a
-	// reader on another thread that took the current bytes still reads them whole. Every byte array set here is this
-	// set's own (SetData's, or MergeTo's copy). Under gate
-	// A name's two spare arrays: a clear keeps the current one too, so a set cleared every frame (a segment's) still has both
+	// Privately rented sets can reuse constants once replaced. Shared sets publish immutable snapshots.
+	// Under gate, up to two reusable arrays per name.
 	readonly Dictionary<uint, (byte[] First, byte[] Second)> spareBytes = new();
 
 	byte[] TakeBytes( uint name, int size )
 	{
-		if ( !spareBytes.TryGetValue( name, out var spare ) ) return new byte[size];
+		if ( !pooled || !spareBytes.TryGetValue( name, out var spare ) ) return new byte[size];
 		if ( spare.First?.Length == size )
 		{
 			if ( spare.Second is null ) spareBytes.Remove( name );
@@ -390,16 +502,22 @@ internal sealed class BackendParameters : ShaderParameters
 		spare = spare.First is null ? (bytes, spare.Second) : (bytes, spare.First);
 	}
 
-	// Set a value, keeping the bytes it replaces to write next time. Hold gate
+	// Set a value, keeping reusable storage for the same name. Hold gate.
 	void Replace( uint name, object value )
 	{
-		if ( values.TryGet( name, out var old ) && !ReferenceEquals( old, value ) )
-		{
-			if ( old is byte[] previous ) KeepBytes( name, previous );
-			else if ( old is ValueType && !IsShared( old ) ) KeepBox( name, old );
-		}
+		if ( values.TryGet( name, out var old ) && !ReferenceEquals( old, value ) ) Keep( name, old );
 
 		values.Set( name, value );
+	}
+
+	void Keep( uint name, object value )
+	{
+		if ( value is SharedScalar ) KeepBox( name, value );
+		else if ( pooled )
+		{
+			if ( value is byte[] bytes ) KeepBytes( name, bytes );
+			else if ( value is ValueType && !IsShared( value ) ) KeepBox( name, value );
+		}
 	}
 
 	public override void Set( StringToken name, int value ) => Store( name, value );
@@ -415,6 +533,26 @@ internal sealed class BackendParameters : ShaderParameters
 	{
 		if ( mip >= 0 && value is not null ) StoreMip( name, value, mip );
 		else Store( name, value );
+	}
+
+	sealed record LiveTexture( Func<GpuTexture> Resolve, int Mip );
+
+	// The bridge captures the source, not the frame-scoped view of it. Merges keep the source too.
+	internal void SetLiveTexture( StringToken name, Func<GpuTexture> resolve, int mip = -1 )
+	{
+		lock ( gate )
+		{
+			if ( values.TryGet( name.Value, out var old ) && old is LiveTexture live && live.Resolve == resolve && live.Mip == mip ) return;
+			Replace( name.Value, new LiveTexture( resolve, mip ) );
+			Changed( IsLighting( name.Value ) );
+		}
+	}
+
+	static object ResolveTexture( object value )
+	{
+		if ( value is not LiveTexture live ) return value;
+		var texture = live.Resolve();
+		return texture is not null && live.Mip >= 0 ? MipOf( texture, live.Mip ) : texture;
 	}
 
 	public override void Set( StringToken name, GpuBuffer value ) => Store( name, value );
@@ -442,7 +580,7 @@ internal sealed class BackendParameters : ShaderParameters
 			bytes.AsSpan( length ).Clear();
 			MemoryMarshal.Write( bytes, in value );
 			Replace( name.Value, bytes );
-			Changed();
+			Changed( IsLighting( name.Value ) );
 		}
 	}
 
@@ -461,7 +599,7 @@ internal sealed class BackendParameters : ShaderParameters
 			var bytes = TakeBytes( name.Value, data.Length );
 			data.CopyTo( bytes );
 			Replace( name.Value, bytes );
-			Changed();
+			Changed( IsLighting( name.Value ) );
 		}
 	}
 
@@ -482,10 +620,145 @@ internal sealed class BackendParameters : ShaderParameters
 
 	public override bool GetBool( StringToken name, bool fallback = false ) => Get( name ) is bool value ? value : fallback;
 
+	// Object layers cache GPU bindings. Canonical snapshots can share a layer only within the same device.
+	static readonly System.Runtime.CompilerServices.ConditionalWeakTable<BackendDevice, Dictionary<int, WeakReference<BackendParameters>>> batchSnapshots = new();
+	int batchSequence, batchVersion;
+	Dictionary<int, WeakReference<BackendParameters>> batchOwner;
+	BackendParameters batchSnapshot;
+
+	internal override ShaderParameters CanonicalForBatching()
+	{
+		// Pooled maps reuse boxes and byte arrays; layered pass parameters aren't eligible object snapshots.
+		if ( pooled || Parent is not null || RenderHost.Current?.DeviceIfAny is not BackendDevice device ) return this;
+		var snapshots = batchSnapshots.GetValue( device, static _ => new() );
+		var version = Version;
+		var before = Volatile.Read( ref batchSequence );
+		if ( (before & 1) == 0 && Volatile.Read( ref batchVersion ) == version && ReferenceEquals( Volatile.Read( ref batchOwner ), snapshots ) )
+		{
+			var cached = Volatile.Read( ref batchSnapshot );
+			if ( Volatile.Read( ref batchSequence ) == before ) return cached;
+		}
+
+		lock ( gate )
+		{
+			if ( pooled || Parent is not null ) return this;
+			version = Version;
+			if ( batchVersion == version && ReferenceEquals( batchOwner, snapshots ) ) return batchSnapshot;
+			var canonical = values.Count + combos.Count == 0 ? null : InternBatchSnapshot( snapshots );
+			Interlocked.Increment( ref batchSequence );
+			Volatile.Write( ref batchSnapshot, canonical );
+			Volatile.Write( ref batchOwner, snapshots );
+			Volatile.Write( ref batchVersion, version );
+			Interlocked.Increment( ref batchSequence );
+			return canonical;
+		}
+	}
+
+	BackendParameters InternBatchSnapshot( Dictionary<int, WeakReference<BackendParameters>> snapshots )
+	{
+		var hash = HashCode.Combine( MapHash( values ), MapHash( combos ) );
+		lock ( snapshots )
+		{
+			if ( snapshots.TryGetValue( hash, out var weak ) && weak.TryGetTarget( out var existing )
+				&& MapEquals( values, existing.values ) && MapEquals( combos, existing.combos ) ) return existing;
+
+			var snapshot = new BackendParameters();
+			CopyMap( values, snapshot.values );
+			CopyMap( combos, snapshot.combos );
+			if ( snapshots.Count >= 4096 ) snapshots.Clear();
+			snapshots[hash] = new WeakReference<BackendParameters>( snapshot );
+			return snapshot;
+		}
+	}
+
+	static int MapHash( AttributeMap map )
+	{
+		var hash = 0;
+		for ( int i = 0; i < map.Slots; ++i )
+		{
+			if ( !map.At( i, out var key, out var value ) ) continue;
+			var entry = Snapshot( value, map.Gate ) switch
+			{
+				byte[] bytes => ByteHash( bytes ),
+				ValueType scalar => scalar.GetHashCode(),
+				_ => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode( value )
+			};
+			// Addition deliberately disregards insertion/slot order; exact comparison below resolves any collisions.
+			hash = unchecked(hash + HashCode.Combine( key, entry ));
+		}
+		return HashCode.Combine( map.Count, hash );
+	}
+
+	static int ByteHash( ReadOnlySpan<byte> bytes )
+	{
+		var hash = new HashCode();
+		hash.AddBytes( bytes );
+		return hash.ToHashCode();
+	}
+
+	static bool MapEquals( AttributeMap left, AttributeMap right )
+	{
+		if ( left.Count != right.Count ) return false;
+		for ( int i = 0; i < left.Slots; ++i )
+		{
+			if ( !left.At( i, out var key, out var value ) ) continue;
+			if ( !right.TryGet( key, out var other ) || !SameBatchValue( Snapshot( value, left.Gate ), Snapshot( other, right.Gate ) ) ) return false;
+		}
+		return true;
+	}
+
+	static bool SameBatchValue( object value, object other )
+	{
+		if ( ReferenceEquals( value, other ) ) return true;
+		return value switch
+		{
+			byte[] a when other is byte[] b => a.AsSpan().SequenceEqual( b ),
+			float a when other is float b => SameBits( a, b ),
+			Vector2 a when other is Vector2 b => SameBits( a, b ),
+			Vector3 a when other is Vector3 b => SameBits( a, b ),
+			Vector4 a when other is Vector4 b => SameBits( a, b ),
+			Matrix a when other is Matrix b => SameBits( a, b ),
+			int or uint or bool or Vector2Int => value.Equals( other ),
+			_ => false
+		};
+	}
+
+	static bool SameBits<T>( in T a, in T b ) where T : unmanaged
+		=> System.Runtime.InteropServices.MemoryMarshal.AsBytes( new ReadOnlySpan<T>( in a ) )
+			.SequenceEqual( System.Runtime.InteropServices.MemoryMarshal.AsBytes( new ReadOnlySpan<T>( in b ) ) );
+
+	static void CopyMap( AttributeMap source, AttributeMap snapshot )
+	{
+		for ( int i = 0; i < source.Slots; ++i )
+		{
+			if ( !source.At( i, out var key, out var value ) ) continue;
+			// A source later returned to the parameter pool can rewrite its boxes and bytes.
+			var copy = value switch
+			{
+				SharedScalar scalar => scalar.Read( source.Gate ),
+				byte[] a => a.ToArray(),
+				int a => (object)a,
+				uint a => a,
+				float a => a,
+				Vector2 a => a,
+				Vector3 a => a,
+				Vector4 a => a,
+				Vector2Int a => a,
+				Matrix a => a,
+				_ => value
+			};
+			snapshot.Set( key, copy );
+		}
+	}
+
 	static readonly uint BakedLightingName = new StringToken( "BakedLightingConstantBuffer_t" ).Value;
 	static readonly uint ProbeVolumeName = new StringToken( "PerBatchLightProbeVolumeConstantBuffer_t" ).Value;
+	static bool IsLighting( uint name ) => name == BakedLightingName || name == ProbeVolumeName;
+	int lightingVersion = NextStamp();
 	int lightingFreeVersion = -1;
 	long lightingFreeKey;
+	long lightingFreeParent;
+	bool lightingFreeInherited;
 
 	// Odd while the two above are written: read without the lock when even and the same before and after (every recording
 	// thread asks for it per run of draws, and the lock kept them waiting on each other)
@@ -500,60 +773,55 @@ internal sealed class BackendParameters : ShaderParameters
 	{
 		get
 		{
-			var current = Version;
+			// Visit the parent before taking the local gate; its lighting-only edits keep the same key.
+			var inherited = Parent?.LightingFreeKey;
+			var current = Volatile.Read( ref lightingVersion );
 			var before = Volatile.Read( ref lightingFreeSequence );
 			if ( (before & 1) == 0 )
 			{
-				var (version, key) = (Volatile.Read( ref lightingFreeVersion ), Volatile.Read( ref lightingFreeKey ));
-				if ( version == current && Volatile.Read( ref lightingFreeSequence ) == before ) return key;
+				var version = Volatile.Read( ref lightingFreeVersion );
+				var key = Volatile.Read( ref lightingFreeKey );
+				if ( version == current && SameLightingParent( inherited ) && Volatile.Read( ref lightingFreeSequence ) == before ) return key;
 			}
 
-			// The parent's first, so this lock is never held while taking another
-			var parentKey = Parent?.LightingFreeKey;
 			lock ( gate )
 			{
-				if ( lightingFreeVersion == current ) return lightingFreeKey;
+				current = lightingVersion;
+				if ( lightingFreeVersion == current && SameLightingParent( inherited ) ) return lightingFreeKey;
 
-				var hash = new HashCode();
-				var count = 0;
-				foreach ( var (name, value) in Sorted( values ) )
-				{
-					if ( name == ProbeVolumeName || name == BakedLightingName ) continue;
-					hash.Add( name );
-					if ( value is byte[] bytes ) hash.AddBytes( bytes );
-					else hash.Add( value );
-					count++;
-				}
-
-				foreach ( var (name, value) in Sorted( combos ) )
-				{
-					hash.Add( name ^ 0x9E3779B9u );
-					hash.Add( (int)value );
-					count++;
-				}
-
-				if ( parentKey is { } inherited ) hash.Add( inherited );
-				var made = (long)count << 32 | (uint)hash.ToHashCode();
+				var valuesHash = LightingMapHash( values, filter: true, out int valueCount );
+				var combosHash = LightingMapHash( combos, filter: false, out int comboCount );
+				var hash = HashCode.Combine( valuesHash, combosHash, inherited );
+				var made = (long)(valueCount + comboCount) << 32 | (uint)hash;
 				Interlocked.Increment( ref lightingFreeSequence );
 				lightingFreeKey = made;
 				lightingFreeVersion = current;
+				lightingFreeParent = inherited.GetValueOrDefault();
+				lightingFreeInherited = inherited.HasValue;
 				Interlocked.Increment( ref lightingFreeSequence );
 				return made;
 			}
 		}
 	}
 
-	/// <summary>A map's entries by key, so the same values hash the same whatever order they were set in. Hold the gate.</summary>
-	static List<(uint Key, object Value)> Sorted( AttributeMap map )
+	bool SameLightingParent( long? inherited )
+		=> Volatile.Read( ref lightingFreeInherited ) == inherited.HasValue && Volatile.Read( ref lightingFreeParent ) == inherited.GetValueOrDefault();
+
+	// Fold completed entry hashes commutatively so insertion order is irrelevant, without sorting or retaining references.
+	static int LightingMapHash( AttributeMap map, bool filter, out int count )
 	{
-		var entries = new List<(uint, object)>( map.Count );
+		uint sum = 0, mixed = 0;
+		count = 0;
 		for ( int i = 0; i < map.Slots; i++ )
 		{
-			if ( map.At( i, out var key, out var value ) ) entries.Add( (key, value) );
+			if ( !map.At( i, out var name, out var value ) || (filter && IsLighting( name )) ) continue;
+			value = Snapshot( value, map.Gate );
+			var hash = unchecked((uint)HashCode.Combine( name, value is byte[] bytes ? ByteHash( bytes ) : value?.GetHashCode() ?? 0 ));
+			sum = unchecked(sum + hash);
+			mixed ^= System.Numerics.BitOperations.RotateLeft( hash, (int)(hash & 31) );
+			count++;
 		}
-
-		entries.Sort( static ( a, b ) => a.Item1.CompareTo( b.Item1 ) );
-		return entries;
+		return HashCode.Combine( sum, mixed, count );
 	}
 
 	/// <summary>What material objects keep of these as an object's attributes (<see cref="ObjectLayer"/>), made when first set.</summary>
@@ -585,7 +853,8 @@ internal sealed class BackendParameters : ShaderParameters
 		{
 			for ( int i = 0; i < values.Slots; i++ )
 			{
-				if ( values.At( i, out _, out var value ) && value is BackendTexture texture ) into.Add( texture );
+				if ( !values.At( i, out _, out var value ) ) continue;
+				if ( ResolveTexture( value ) is BackendTexture texture ) into.Add( texture );
 			}
 		}
 	}
@@ -601,9 +870,11 @@ internal sealed class BackendParameters : ShaderParameters
 		{
 			lock ( second.gate )
 			{
+				var affectsLightingKey = combos.Count != 0;
 				for ( int i = 0; i < values.Slots; i++ )
 				{
 					if ( !values.At( i, out var key, out var value ) ) continue;
+					affectsLightingKey |= !IsLighting( key );
 					switch ( value )
 					{
 						case byte[] bytes:
@@ -611,14 +882,15 @@ internal sealed class BackendParameters : ShaderParameters
 							bytes.CopyTo( copy, 0 );
 							into.Replace( key, copy );
 							break;
-						case int n when !IsShared( value ): into.CopyBox( key, n ); break;
-						case uint n: into.CopyBox( key, n ); break;
-						case float n: into.CopyBox( key, n ); break;
-						case Vector2 v: into.CopyBox( key, v ); break;
-						case Vector3 v: into.CopyBox( key, v ); break;
-						case Vector4 v: into.CopyBox( key, v ); break;
-						case Vector2Int v: into.CopyBox( key, v ); break;
-						case Matrix m: into.CopyBox( key, m ); break;
+						case SharedScalar scalar: scalar.CopyTo( into, key ); break;
+						case int n when !IsShared( value ): into.SetScalar( key, n ); break;
+						case uint n: into.SetScalar( key, n ); break;
+						case float n: into.SetScalar( key, n ); break;
+						case Vector2 v: into.SetScalar( key, v ); break;
+						case Vector3 v: into.SetScalar( key, v ); break;
+						case Vector4 v: into.SetScalar( key, v ); break;
+						case Vector2Int v: into.SetScalar( key, v ); break;
+						case Matrix m: into.SetScalar( key, m ); break;
 						default: into.Replace( key, value ); break;
 					}
 				}
@@ -627,28 +899,16 @@ internal sealed class BackendParameters : ShaderParameters
 				{
 					if ( combos.At( i, out var key, out var value ) ) into.combos.Set( key, value );
 				}
-				into.Changed();
+				into.Changed( lightingOnly: !affectsLightingKey );
 			}
 		}
 	}
 
-	void CopyBox<T>( uint key, T value ) where T : struct
-	{
-		if ( values.TryGet( key, out var old ) && old is T same && EqualityComparer<T>.Default.Equals( same, value ) ) return;
-		if ( TakeBox<T>( key ) is { } spare )
-		{
-			System.Runtime.CompilerServices.Unsafe.Unbox<T>( spare ) = value;
-			Replace( key, spare );
-		}
-		else Replace( key, value );
-	}
-
-	// Boxed numbers by name that no value holds now (replaced, cleared or recycled), to hold the same names' next values: two
-	// a name, as bytes keep two, so a set cleared every frame keeps the box it cleared as well as the one replaced before
+	// Keep up to two detached scalar slots (or private boxes) per name for later writes of the same type.
 	readonly Dictionary<uint, (object First, object Second)> spareBoxes = new();
 
-	// A spare box of the name's that holds a T, taken. Hold gate
-	object TakeBox<T>( uint name ) where T : struct
+	// A spare of the name's that holds the requested type, taken. Hold gate.
+	object TakeBox<T>( uint name )
 	{
 		if ( !spareBoxes.TryGetValue( name, out var spare ) ) return null;
 		if ( spare.First is T )
@@ -692,15 +952,11 @@ internal sealed class BackendParameters : ShaderParameters
 		lock ( gate ) ClearKeeping();
 	}
 
-	// Bytes and boxed numbers stay for the next time their names are set (a set cleared every frame, a segment's). Hold gate
+	// Retain reusable storage for names set again after clearing. Hold gate.
 	void ClearKeeping()
 	{
 		for ( int i = 0; i < values.Slots; i++ )
-		{
-			if ( !values.At( i, out var key, out var value ) ) continue;
-			if ( value is byte[] bytes ) KeepBytes( key, bytes );
-			else if ( value is ValueType && !IsShared( value ) ) KeepBox( key, value );
-		}
+			if ( values.At( i, out var key, out var value ) ) Keep( key, value );
 
 		values.Clear();
 		combos.Clear();
@@ -719,6 +975,51 @@ internal sealed class BackendMaterial : GpuMaterial, IStreamDependent
 	// Variants by key, read without a lock by every recording thread: replaced whole under variantsGate when one is added
 	Dictionary<string, ShaderVariant> variants = new();
 	readonly object variantsGate = new();
+	long sourceRevision;
+	internal Action<ShaderVariant> RetireVariant { get; set; }
+
+	internal void RefreshShaderRevision( ShaderLibrary library )
+	{
+		while ( Shader is { } shader && library.Modules is { } modules )
+		{
+			var revision = modules.RevisionOf( shader );
+			if ( revision == Volatile.Read( ref sourceRevision ) ) return;
+
+			// A standalone shader's modes and combo declarations come from the module, too.
+			var replacement = shader.ModuleOnly ? modules.Describe( shader.Name ) : shader;
+			Dictionary<string, ShaderVariant> classic;
+			Dictionary<string, PulledVariant> pulled;
+			lock ( variantsGate )
+			{
+				if ( !ReferenceEquals( Shader, shader ) || modules.RevisionOf( shader ) != revision ) continue;
+				if ( revision == sourceRevision ) return;
+				if ( replacement is not null && !ReferenceEquals( replacement, shader ) )
+				{
+					Inputs = shaderInputs.GetValue( replacement, static s => new ShaderInputs( s ) );
+					Features = FeatureValues( replacement, File, featuresSetInCode );
+					drawsTwoSided = TwoSidedValue( replacement, File, featuresSetInCode, Features );
+				}
+				(classic, pulled) = (variants, gpuDrivenVariants);
+				Volatile.Write( ref variants, new() );
+				ClearPulledVariants();
+				Volatile.Write( ref needsStencil, -1 );
+				loads++;
+				Interlocked.Increment( ref layoutVersion );
+				Interlocked.Increment( ref version );
+				Volatile.Write( ref sourceRevision, revision );
+			}
+
+			if ( RetireVariant is { } retire )
+			{
+				foreach ( var variant in classic.Values )
+					if ( variant is not null ) retire( variant );
+				foreach ( var entry in pulled.Values )
+					if ( entry.Variant is { } variant ) retire( variant );
+			}
+			Restamp();
+			return;
+		}
+	}
 	// Read without a lock by every recording thread (each material record asks for every constant): replaced whole, under valuesGate, when a value is set
 	Dictionary<string, float[]> values;
 	readonly object valuesGate = new();
@@ -893,7 +1194,7 @@ internal sealed class BackendMaterial : GpuMaterial, IStreamDependent
 		lock ( variantsGate )
 		{
 			Volatile.Write( ref variants, new() );
-			Volatile.Write( ref gpuDrivenVariants, new() );
+			ClearPulledVariants();
 			Load( shader, file, textures );
 			needsLightProbe = 0;
 			Volatile.Write( ref needsStencil, -1 );
@@ -930,7 +1231,7 @@ internal sealed class BackendMaterial : GpuMaterial, IStreamDependent
 			if ( Features is { } current && current.AsSpan().SequenceEqual( next ) && !sidesChanged ) return;
 
 			Volatile.Write( ref variants, new() );
-			Volatile.Write( ref gpuDrivenVariants, new() );
+			ClearPulledVariants();
 			Features = next;
 			drawsTwoSided = twoSided;
 			needsLightProbe = 0;
@@ -1053,13 +1354,15 @@ internal sealed class BackendMaterial : GpuMaterial, IStreamDependent
 	{
 		get
 		{
+			if ( Library is not { } library || Shader is null ) return false;
+			RefreshShaderRevision( library );
 			var known = Volatile.Read( ref needsStencil );
 			if ( known >= 0 ) return known != 0;
-			if ( Library is not { } library || Shader is null ) return false;
 
 			ShaderFile shader;
 			int[] features;
-			lock ( variantsGate ) (shader, features) = (Shader, Features);
+			int loaded;
+			lock ( variantsGate ) (shader, features, loaded) = (Shader, Features, loads);
 
 			var needs = false;
 			var pending = false;
@@ -1083,7 +1386,9 @@ internal sealed class BackendMaterial : GpuMaterial, IStreamDependent
 				}
 			}
 
-			if ( !pending ) Volatile.Write( ref needsStencil, needs ? 1 : 0 );
+			if ( !pending )
+				lock ( variantsGate )
+					if ( loaded == loads ) Volatile.Write( ref needsStencil, needs ? 1 : 0 );
 			return needs;
 		}
 	}
@@ -1104,6 +1409,7 @@ internal sealed class BackendMaterial : GpuMaterial, IStreamDependent
 	internal ShaderVariant Variant( ShaderLibrary library, string mode, string key, ShaderInputs keyed, Func<string, int?> combos, Func<string, int?> attributes, out bool pending, out bool stale )
 	{
 		pending = false;
+		RefreshShaderRevision( library );
 		stale = keyed is not null && !ReferenceEquals( keyed, Inputs );
 		if ( stale ) return null;
 		if ( Volatile.Read( ref variants ).TryGetValue( key, out var known ) ) return known;
@@ -1171,7 +1477,7 @@ internal sealed class BackendMaterial : GpuMaterial, IStreamDependent
 
 			Inputs = widened;
 			Volatile.Write( ref variants, new() );
-			Volatile.Write( ref gpuDrivenVariants, new() );
+			ClearPulledVariants();
 			Volatile.Write( ref needsStencil, -1 );
 			loads++;
 		}
@@ -1196,10 +1502,64 @@ internal sealed class BackendMaterial : GpuMaterial, IStreamDependent
 		return was;
 	}
 
-	Dictionary<string, ShaderVariant> gpuDrivenVariants = new();
+	readonly record struct PulledSource( ShaderFile Owner, ShaderFile Form, long Revision );
+	sealed class PulledMode( PulledSource source, long generation )
+	{
+		public readonly PulledSource Source = source;
+		public long Generation = generation;
+	}
+	readonly record struct PulledVariant( ShaderVariant Variant, PulledMode Mode );
+
+	Dictionary<string, PulledVariant> gpuDrivenVariants = new();
+	readonly Dictionary<string, PulledMode> gpuDrivenModes = new( StringComparer.OrdinalIgnoreCase );
+
+	// Hold variantsGate. Keep old snapshots readable for the recording threads that already took them.
+	void ClearPulledVariants()
+	{
+		Volatile.Write( ref gpuDrivenVariants, new() );
+		gpuDrivenModes.Clear();
+	}
+
+	static PulledSource ResolvePulledSource( ShaderLibrary library, ShaderFile shader, string mode )
+	{
+		try
+		{
+			var owner = library.GpuDrivenOwner( shader, mode );
+			var revision = owner is { ModuleOnly: true } ? library.Modules?.RevisionOf( owner ) ?? 0 : 0;
+			return new( owner, library.GpuDriven( owner ), revision );
+		}
+		catch ( System.IO.InvalidDataException )
+		{
+			return default;
+		}
+	}
+
+	// Hold variantsGate. A rewritten sibling invalidates every key using that generation, but a mode which now resolves
+	// to a different owner need only drop its own keys.
+	List<ShaderVariant> ReplacePulledSource( PulledMode previous, PulledSource next )
+	{
+		bool Replaced( PulledMode mode ) => ReferenceEquals( mode, previous )
+			|| (next.Owner is not null && ReferenceEquals( previous.Source.Owner, next.Owner ) && mode.Source == previous.Source);
+
+		foreach ( var entry in gpuDrivenModes )
+			if ( Replaced( entry.Value ) ) gpuDrivenModes.Remove( entry.Key );
+
+		List<ShaderVariant> retired = null;
+		Dictionary<string, PulledVariant> kept = null;
+		foreach ( var (key, entry) in gpuDrivenVariants )
+		{
+			if ( !Replaced( entry.Mode ) ) continue;
+			(kept ??= new( gpuDrivenVariants )).Remove( key );
+			if ( entry.Variant is { } variant ) (retired ??= []).Add( variant );
+		}
+		if ( kept is not null ) Volatile.Write( ref gpuDrivenVariants, kept );
+		return retired;
+	}
 
 	/// <summary>Whether a variant is kept under <paramref name="key"/> (<paramref name="gpuDriven"/>: a GPU-driven one), for tests.</summary>
-	internal bool Keeps( string key, bool gpuDriven = false ) => Volatile.Read( ref gpuDriven ? ref gpuDrivenVariants : ref variants ).ContainsKey( key );
+	internal bool Keeps( string key, bool gpuDriven = false ) => gpuDriven
+		? Volatile.Read( ref gpuDrivenVariants ).ContainsKey( key )
+		: Volatile.Read( ref variants ).ContainsKey( key );
 
 	/// <summary>Add a variant made from load <paramref name="loaded"/> to a map, unless another got there first: the one kept.</summary>
 	ShaderVariant Keep( ref Dictionary<string, ShaderVariant> map, string key, ShaderVariant variant, int loaded )
@@ -1227,36 +1587,86 @@ internal sealed class BackendMaterial : GpuMaterial, IStreamDependent
 	internal ShaderVariant GpuDrivenVariant( ShaderLibrary library, string mode, string key, ShaderInputs keyed, Func<string, int?> combos, Func<string, int?> attributes, out bool pending, out bool stale )
 	{
 		pending = false;
-		stale = keyed is not null && !ReferenceEquals( keyed, Inputs );
-		if ( stale ) return null;
-		if ( Volatile.Read( ref gpuDrivenVariants ).TryGetValue( key, out var known ) ) return known;
-
-		ShaderFile shader;
-		int[] features;
-		int loaded;
-		bool twoSided;
-		ShaderInputs inputs;
-		lock ( variantsGate ) (shader, features, loaded, twoSided, inputs) = (Shader, Features, loads, drawsTwoSided, Inputs);
-		stale = keyed is not null && !ReferenceEquals( keyed, inputs );
-		if ( stale ) return null;
-
-		// Made outside the lock, as Variant's are; two-sided as they are
-		ShaderVariant variant;
-		var asked = new AskedAttributes( inputs, attributes );
-		try
+		while ( true )
 		{
-			variant = library.Variant( shader, mode, features, combos, attributes is null ? null : asked.Lookup, gpuDriven: true, out pending );
-			if ( twoSided ) variant = variant?.TwoSided;
-			if ( pending ) return variant;
-		}
-		catch ( System.IO.InvalidDataException )
-		{
-			pending = false;
-			variant = null;
-		}
+			RefreshShaderRevision( library );
+			stale = keyed is not null && !ReferenceEquals( keyed, Inputs );
+			if ( stale ) return null;
+			if ( Volatile.Read( ref gpuDrivenVariants ).TryGetValue( key, out var known )
+				&& Volatile.Read( ref known.Mode.Generation ) == library.FilesGeneration )
+				return known.Variant;
 
-		if ( Widen( inputs, asked.Missing ) ) return variant;
-		return Keep( ref gpuDrivenVariants, key, variant, loaded );
+			ShaderFile shader;
+			int[] features;
+			int loaded;
+			bool twoSided;
+			ShaderInputs inputs;
+			PulledMode checkedMode;
+			var generation = library.FilesGeneration;
+			lock ( variantsGate )
+			{
+				(shader, features, loaded, twoSided, inputs) = (Shader, Features, loads, drawsTwoSided, Inputs);
+				checkedMode = gpuDrivenModes.GetValueOrDefault( mode );
+			}
+			stale = keyed is not null && !ReferenceEquals( keyed, inputs );
+			if ( stale ) return null;
+
+			if ( checkedMode is null || Volatile.Read( ref checkedMode.Generation ) != generation )
+			{
+				var source = ResolvePulledSource( library, shader, mode );
+				List<ShaderVariant> retired = null;
+				lock ( variantsGate )
+				{
+					if ( loaded != loads || generation != library.FilesGeneration ) continue;
+					if ( !gpuDrivenModes.TryGetValue( mode, out checkedMode ) )
+						gpuDrivenModes.Add( mode, checkedMode = new( source, generation ) );
+					else if ( checkedMode.Generation != generation )
+					{
+						if ( checkedMode.Source == source )
+							Volatile.Write( ref checkedMode.Generation, generation );
+						else
+						{
+							retired = ReplacePulledSource( checkedMode, source );
+							gpuDrivenModes.Add( mode, checkedMode = new( source, generation ) );
+						}
+					}
+				}
+
+				if ( retired is not null && RetireVariant is { } retire )
+					foreach ( var prior in retired ) retire( prior );
+			}
+
+			if ( Volatile.Read( ref gpuDrivenVariants ).TryGetValue( key, out known ) && ReferenceEquals( known.Mode, checkedMode ) )
+				return known.Variant;
+
+			ShaderVariant variant = null;
+			if ( checkedMode.Source.Form is not null )
+			{
+				// Made outside the lock, as Variant's are; two-sided as they are.
+				var asked = new AskedAttributes( inputs, attributes );
+				try
+				{
+					variant = library.Variant( shader, mode, features, combos, attributes is null ? null : asked.Lookup, gpuDriven: true, out pending );
+					if ( twoSided ) variant = variant?.TwoSided;
+					if ( pending ) return variant;
+				}
+				catch ( System.IO.InvalidDataException )
+				{
+					pending = false;
+					variant = null;
+				}
+
+				if ( Widen( inputs, asked.Missing ) ) return variant;
+			}
+
+			lock ( variantsGate )
+			{
+				if ( loaded != loads || generation != library.FilesGeneration || !ReferenceEquals( gpuDrivenModes.GetValueOrDefault( mode ), checkedMode ) ) return variant;
+				if ( gpuDrivenVariants.TryGetValue( key, out known ) ) return known.Variant;
+				Volatile.Write( ref gpuDrivenVariants, new Dictionary<string, PulledVariant>( gpuDrivenVariants ) { [key] = new( variant, checkedMode ) } );
+				return variant;
+			}
+		}
 	}
 
 	bool Feature( string name ) => Shader?.FeatureIndex( name ) is int index && index >= 0 && Features[index] != 0;
@@ -1521,7 +1931,7 @@ public sealed class BackendMesh : GpuMesh, IBackendGeometry
 		ComputeTangents( data, indices );
 
 		var gpu = device.Gpu;
-		var vertexBuffer = gpu.CreateBuffer( new BufferInfo { Size = data.Length * Marshal.SizeOf<MeshVertex>(), Usage = BufferUsage.Vertex, Name = $"{name} vertices" } );
+		var vertexBuffer = gpu.CreateBuffer( new BufferInfo { Size = data.Length * (long)Marshal.SizeOf<MeshVertex>(), Usage = BufferUsage.Vertex, Name = $"{name} vertices" } );
 		var indexBuffer = gpu.CreateBuffer( new BufferInfo { Size = indices.Length * 4L, Usage = BufferUsage.Index, Name = $"{name} indices" } );
 		gpu.WriteBuffer<MeshVertex>( vertexBuffer, data );
 		gpu.WriteBuffer( indexBuffer, indices );
@@ -1536,22 +1946,32 @@ public sealed class BackendMesh : GpuMesh, IBackendGeometry
 
 		// In the GPU-driven pages too, when the device keeps them
 		PooledGeometry? inPages = null;
-		if ( pooled && device.GpuDrivenTables is { } tables )
+		if ( pooled && device.GpuDrivenTables is { } tables && tables.FitsVertexPage( data.Length * (long)Marshal.SizeOf<MeshVertex>() )
+			&& tables.FitsVertexPage( data.Length * (long)BackendModel.PositionStride ) && tables.FitsIndexPage( indices.Length * (long)sizeof( uint ) ) )
 		{
 			var (slot, offset) = tables.AddVertices( MemoryMarshal.AsBytes( data.AsSpan() ) );
 			var (page, pageSlot, first) = tables.AddIndices( MemoryMarshal.AsBytes( indices ), IndexFormat.UInt32 );
-			// And its positions alone, for depth-only draws
-			var positions = new float[data.Length * 3];
-			for ( int i = 0; i < data.Length; i++ )
+			var geometryRecord = tables.Geometry( slot, offset, device.Layout( Layout ), data.Length );
+			if ( geometryRecord != 0 )
 			{
-				positions[i * 3] = data[i].Position.x;
-				positions[i * 3 + 1] = data[i].Position.y;
-				positions[i * 3 + 2] = data[i].Position.z;
-			}
+				// Positions alone for depth-only draws.
+				var positions = new float[data.Length * 3];
+				for ( int i = 0; i < data.Length; i++ )
+				{
+					positions[i * 3] = data[i].Position.x;
+					positions[i * 3 + 1] = data[i].Position.y;
+					positions[i * 3 + 2] = data[i].Position.z;
+				}
 
-			var (_, positionOffset, positionSlot) = tables.AddVertexStream( MemoryMarshal.AsBytes( positions.AsSpan() ) );
-			var positionsRecord = tables.Geometry( positionSlot, positionOffset, device.Layout( BackendModel.PositionLayout ), data.Length );
-			inPages = new PooledGeometry( tables.Geometry( slot, offset, device.Layout( Layout ), data.Length ), page, pageSlot, first, IndexFormat.UInt32, positionsRecord, data.Length );
+				var (_, positionOffset, positionSlot) = tables.AddVertexStream( MemoryMarshal.AsBytes( positions.AsSpan() ) );
+				var positionsRecord = tables.Geometry( positionSlot, positionOffset, device.Layout( BackendModel.PositionLayout ), data.Length );
+				inPages = new PooledGeometry( geometryRecord, page, pageSlot, first, IndexFormat.UInt32, positionsRecord, data.Length );
+			}
+			else
+			{
+				tables.ReleaseRange( slot, data.Length * Marshal.SizeOf<MeshVertex>() );
+				tables.ReleaseRange( pageSlot, indices.Length * sizeof( uint ) );
+			}
 		}
 
 		var geometry = new BackendMesh( vertexBuffer, indexBuffer, IndexFormat.UInt32, name, inPages );

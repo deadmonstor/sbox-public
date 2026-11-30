@@ -14,20 +14,32 @@ namespace Borealis.Backend;
 /// </summary>
 internal sealed class StreamedTexture
 {
+	readonly (Format Format, TextureDimension Dimension, int Width, int Height, int Depth, int Slices, int Mips, int TailTop) shape;
+
 	public StreamedTexture( BackendTexture texture, string path, TextureFile file )
 	{
 		Texture = texture;
 		Path = path;
+		shape = ShapeOf( file );
 		Mips = file.Mips;
 		TailTop = file.TailTop;
 		MaxSide = Math.Max( file.Width, file.Height );
 		ResidentTop = file.TopMip;
 		ResidentBytes = TextureStreamer.Bytes( file, file.TopMip );
 		ResidentHash = file.ContentHash( file.TopMip );
-		MipBytes = new long[file.Mips];
-		Source = file.Source;
-		for ( int mip = 0; mip < file.Mips; mip++ ) MipBytes[mip] = file.MipBytes( mip );
+		ResidentStored = file.StoredState;
+		mipLengths = new long[file.Mips * 2 + 1];
+		for ( int mip = file.Mips - 1; mip >= 0; mip-- )
+		{
+			mipLengths[mip] = file.MipBytes( mip );
+			mipLengths[Mips + mip] = mipLengths[Mips + mip + 1] + mipLengths[mip];
+		}
 	}
+
+	static (Format, TextureDimension, int, int, int, int, int, int) ShapeOf( TextureFile file )
+		=> (file.Format, file.Dimension, file.Width, file.Height, file.Depth, file.Slices, file.Mips, file.TailTop);
+
+	internal bool Matches( TextureFile file ) => shape == ShapeOf( file );
 
 	public BackendTexture Texture { get; }
 
@@ -40,13 +52,10 @@ internal sealed class StreamedTexture
 	public int Mips { get; }
 	public int TailTop { get; }
 	public int MaxSide { get; }
-	public long[] MipBytes { get; }
+	readonly long[] mipLengths;
+	public ReadOnlySpan<long> MipBytes => mipLengths.AsSpan( 0, Mips );
 
-	/// <summary>
-	/// The file its mips are read from, as its tail's read found it (null for a package's, or not found yet): its finer mips'
-	/// reads go straight there. Set by the workers reading its builds.
-	/// </summary>
-	public string Source;
+	internal TextureFile.StoredMipState ResidentStored;
 
 	/// <summary>The finest mip its image holds.</summary>
 	public int ResidentTop { get; set; }
@@ -109,19 +118,26 @@ internal sealed class StreamedTexture
 	/// <summary>A build in flight for it, or null.</summary>
 	public TextureStreamer.Build Building { get; set; }
 
+	// Reserved before growing above the tail, so severe pressure can reclaim the larger image without allocating.
+	internal TextureHandle EmergencyTail;
+	internal long EmergencyHash;
+	internal uint DemotionRetryFrame;
+	internal void ReleaseTail( Device gpu )
+	{
+		if ( !EmergencyTail.IsValid ) return;
+		gpu.Destroy( EmergencyTail );
+		EmergencyTail = default;
+		EmergencyHash = 0;
+	}
+
 	/// <summary>
 	/// The coarsest mip a build couldn't read, or -1.
 	/// </summary>
 	public int Unreadable { get; set; } = -1;
 
-	/// <summary>
-	/// The file the build that set <see cref="Unreadable"/> read (null for a package's), and its length then (-1 for none):
-	/// once its path is found elsewhere or that file's length changes (a download went on), its finer mips are tried again.
-	/// </summary>
-	internal string UnreadableFile;
-
-	/// <inheritdoc cref="UnreadableFile"/>
-	internal long UnreadableLength = -1;
+	/// <summary>The opened source revision when the read failed; a newly published download makes it retryable.</summary>
+	internal ContentFiles.ReadRevision UnreadableRevision;
+	internal long RetryAt;
 
 	/// <summary>The finest mip a build may start from: what it wants, coarser than any it couldn't read.</summary>
 	public int Reachable => Math.Max( Wanted, Unreadable + 1 );
@@ -142,12 +158,7 @@ internal sealed class StreamedTexture
 	}
 
 	/// <summary>Bytes of an image of mips <paramref name="top"/> to the last.</summary>
-	public long BytesFrom( int top )
-	{
-		long bytes = 0;
-		for ( int mip = top; mip < Mips; mip++ ) bytes += MipBytes[mip];
-		return bytes;
-	}
+	public long BytesFrom( int top ) => mipLengths[Mips + top];
 
 	/// <summary>The coarsest mip a draw asking for <paramref name="size"/> texels needs (native's required texture size).</summary>
 	public int TopFor( int size )
@@ -172,7 +183,7 @@ internal interface IStreamDependent
 /// </summary>
 internal sealed class MaterialAsks
 {
-	long packed;
+	int pendingSize = -1;
 	StreamedTexture[] textures = [];
 
 	/// <summary>The material's streamed textures.</summary>
@@ -182,25 +193,21 @@ internal sealed class MaterialAsks
 		set => Volatile.Write( ref textures, value ?? [] );
 	}
 
-	/// <summary>The size asked for in the last frame asked in.</summary>
-	public int Size => (int)(uint)Volatile.Read( ref packed );
+	/// <summary>Take the largest queued ask, opening the next batch in the same atomic operation.</summary>
+	internal int Take() => Interlocked.Exchange( ref pendingSize, -1 );
 
-	/// <summary>Ask for <paramref name="size"/> texels this frame; the first ask of a frame queues it.</summary>
+	/// <summary>Ask for <paramref name="size"/> texels; the first outstanding ask queues the batch.</summary>
 	public void Ask( TextureStreamer streamer, int size )
 	{
 		if ( Volatile.Read( ref textures ).Length == 0 ) return;
 
-		var frame = streamer.Frame;
+		size = Math.Max( size, 0 );
 		while ( true )
 		{
-			var old = Volatile.Read( ref packed );
-			var oldFrame = (uint)(old >> 32);
-			var oldSize = (int)(uint)old;
-			if ( oldFrame == frame && oldSize >= size ) return;
-
-			var next = ((long)frame << 32) | (uint)Math.Max( size, oldFrame == frame ? oldSize : 0 );
-			if ( Interlocked.CompareExchange( ref packed, next, old ) != old ) continue;
-			if ( oldFrame != frame ) streamer.Queue( this );
+			var old = Volatile.Read( ref pendingSize );
+			if ( old >= size ) return;
+			if ( Interlocked.CompareExchange( ref pendingSize, size, old ) != old ) continue;
+			if ( old < 0 ) streamer.Queue( this );
 			return;
 		}
 	}
@@ -221,6 +228,10 @@ internal sealed class TextureStreamer
 	readonly List<ITextureSizeSource> sources = new();
 	readonly Action<GpuMaterial, int> ask;
 	readonly List<Build> builds = new();
+	readonly ConcurrentQueue<StreamedTexture> pendingRefresh = new();
+	readonly HashSet<StreamedTexture> refreshes = new();
+
+	internal void Refresh( StreamedTexture stream ) => pendingRefresh.Enqueue( stream );
 	readonly List<StreamedTexture> candidates = new();
 
 	// Textures that may want finer mips than they hold, kept across frames so a frame doesn't look at every texture. A
@@ -345,6 +356,11 @@ internal sealed class TextureStreamer
 	/// <summary>Textures that want mips they don't hold and there's room for: what deterministic runs wait on.</summary>
 	public int Waiting { get; private set; }
 
+	int pendingPublishes;
+
+	/// <summary>Builds whose writes were recorded but whose images have not been published yet.</summary>
+	internal int PendingPublishes => Volatile.Read( ref pendingPublishes );
+
 	/// <summary>Mips given back for room so far.</summary>
 	public int GivenBack { get; private set; }
 
@@ -448,9 +464,12 @@ internal sealed class TextureStreamer
 			foreach ( var texture in textures ) (texture.AskedBefore, texture.Asked) = (texture.Asked, int.MaxValue);
 		}
 
-		while ( asked.TryDequeue( out var asks ) )
+		// Work queued during this drain goes behind the marker. An ask racing Take is included in its
+		// maximum or queues itself for the next update, without overwriting an earlier maximum.
+		asked.Enqueue( null );
+		while ( asked.TryDequeue( out var asks ) && asks is not null )
 		{
-			var size = asks.Size;
+			var size = asks.Take();
 			foreach ( var texture in asks.Textures )
 			{
 				var top = texture.TopFor( size );
@@ -466,18 +485,22 @@ internal sealed class TextureStreamer
 		}
 
 		Volatile.Write( ref frame, now + 1 );
+		CopyBytes = 0;
 
 		Forget();
-		if ( capping || now % IdleCheckFrames == 0 ) WithdrawCapped( capping );
+		WithdrawCapped( capping );
 		Upload();
 		RecheckUnreadable( now );
 		Measure();
 		GiveBack();
 		GiveBackIdle( now, updateTime );
 		GiveBackCapped();
+		RefreshTextures();
 		MoveOutOfSparseBlocks();
 		MoveOutOfDrainingBlocks();
 		Start();
+		Volatile.Write( ref pendingPublishes, unpublished.Count );
+		if ( Loading && Waiting == 0 && unpublished.Count != 0 ) device.Gpu.ReplaceSoon();
 	}
 
 	/// <summary>Frames between looks for textures idle for <see cref="IdleSeconds"/>: a look walks every streamed texture.</summary>
@@ -499,22 +522,20 @@ internal sealed class TextureStreamer
 				// to the unasked rule below
 				var wanted = texture.Wanted;
 				if ( now - texture.LastNeededTime < idle || Math.Min( texture.Asked, texture.AskedBefore ) == int.MaxValue || wanted <= texture.ResidentTop
-					|| builds.Count >= BuildsAtOnce || texture.Building is not null ) continue;
-				StartBuild( texture, wanted, texture.BytesFrom( wanted ) );
-				FinerGivenBack++;
+					|| builds.Count >= BuildsAtOnce ) continue;
+				if ( StartBuild( texture, wanted, texture.BytesFrom( wanted ) ) ) FinerGivenBack++;
 				continue;
 			}
 
 			// The wall-clock idle timeout can expire before both frame-based ask windows roll over.
 			texture.Asked = texture.AskedBefore = int.MaxValue;
-			if ( builds.Count >= BuildsAtOnce || texture.Building is not null || texture.ResidentTop >= texture.TailTop ) continue;
-			StartBuild( texture, texture.TailTop, texture.BytesFrom( texture.TailTop ) );
-			IdleGivenBack++;
+			if ( builds.Count >= BuildsAtOnce || texture.ResidentTop >= texture.TailTop ) continue;
+			if ( StartBuild( texture, texture.TailTop, texture.BytesFrom( texture.TailTop ) ) ) IdleGivenBack++;
 		}
 	}
 
-	// Textures whose new images wait to be swapped in (Device.Replace), with the mips, bytes and hash they held before
-	readonly Dictionary<StreamedTexture, (int Top, long Bytes, long Hash)> unpublished = new();
+	// Residency to restore if a queued image replacement is withdrawn.
+	readonly Dictionary<StreamedTexture, (int Top, long Bytes, long Hash, TextureFile.StoredMipState Stored)> unpublished = new();
 	readonly List<StreamedTexture> published = new();
 
 	/// <summary>Replacements finer than a new cap taken back before they were swapped in (<see cref="WithdrawCapped"/>), for tests.</summary>
@@ -543,7 +564,7 @@ internal sealed class TextureStreamer
 
 			if ( !capped || texture.Pinned || texture.ResidentTop >= texture.Coarsest || !gpu.Withdraw( handle ) ) continue;
 			ResidentBytes += before.Bytes - texture.ResidentBytes;
-			(texture.ResidentTop, texture.ResidentBytes, texture.ResidentHash) = before;
+			(texture.ResidentTop, texture.ResidentBytes, texture.ResidentHash, texture.ResidentStored) = before;
 			touched.Add( texture );
 			published.Add( texture );
 			CappedWithdrawn++;
@@ -557,15 +578,16 @@ internal sealed class TextureStreamer
 	void GiveBackCapped()
 	{
 		if ( !capping ) return;
+		var pending = false;
 		foreach ( var texture in textures )
 		{
 			if ( texture.Pinned || texture.ResidentTop >= texture.Coarsest ) continue;
-			if ( builds.Count >= BuildsAtOnce || texture.Building is not null ) return;
-			StartBuild( texture, texture.Coarsest, texture.BytesFrom( texture.Coarsest ) );
-			CappedBack++;
+			if ( builds.Count >= BuildsAtOnce ) return;
+			if ( StartBuild( texture, texture.Coarsest, texture.BytesFrom( texture.Coarsest ) ) ) CappedBack++;
+			else pending = true;
 		}
 
-		capping = false;
+		capping = pending;
 	}
 
 	/// <summary>
@@ -596,11 +618,16 @@ internal sealed class TextureStreamer
 	{
 		if ( !compacting || System.Diagnostics.Stopwatch.GetTimestamp() < compactAfter ) return;
 		var gpu = device.Gpu;
-		for ( ; compactAt < textures.Count && builds.Count < MaxBuilds; compactAt++ )
+		var remaining = MoveChecksPerFrame;
+		for ( ; compactAt < textures.Count && remaining-- > 0; compactAt++ )
 		{
-			var texture = textures[compactAt];
-			if ( texture.Building is not null || !texture.Texture.IsValid || !gpu.InSparseBlock( texture.Texture.Handle, SparseBlock ) ) continue;
-			StartBuild( texture, texture.ResidentTop, texture.ResidentBytes );
+			var streamed = textures[compactAt];
+			var texture = streamed.Texture;
+			if ( streamed.Building is not null || !texture.IsValid || gpu.IsReplacing( texture.Handle )
+				|| !gpu.InSparseBlock( texture.Handle, SparseBlock ) ) continue;
+			var bytes = gpu.MemorySizeOf( texture.Handle );
+			if ( !AdmitCopy( bytes ) ) break;
+			if ( Relocate( texture ) == 0 ) continue;
 			Compacted++;
 		}
 
@@ -609,6 +636,14 @@ internal sealed class TextureStreamer
 
 	/// <summary>Bytes of textures copied out of blocks being emptied each frame, at most (<see cref="Device.InDrainingBlock"/>).</summary>
 	public long MoveBytesPerFrame { get; set; } = 32 << 20;
+
+	/// <summary>GPU-only copies admitted by streaming service per update, separate from bytes staged by the CPU.</summary>
+	public long CopyBytesPerFrame { get; set; } = 32 << 20;
+
+	/// <summary>GPU-only copy bytes admitted during the last update. A single indivisible copy can exceed the limit.</summary>
+	public long CopyBytes { get; private set; }
+
+	bool AdmitCopy( long bytes ) => CopyBytes == 0 || bytes <= CopyBytesPerFrame - CopyBytes;
 
 	/// <summary>Textures looked at each frame for being in a block that's being emptied, while one is.</summary>
 	public int MoveChecksPerFrame { get; set; } = 256;
@@ -648,26 +683,35 @@ internal sealed class TextureStreamer
 			var texture = streamed?.Texture ?? kept[index - textures.Count];
 			if ( streamed?.Building is not null || !texture.IsValid || gpu.IsReplacing( texture.Handle ) || !gpu.InDrainingBlock( texture.Handle ) ) continue;
 
-			TextureHandle copy;
-			try
-			{
-				copy = gpu.Relocate( texture.Handle, texture.Layout );
-			}
-			catch ( GpuException e ) when ( e.Result == OutOfDeviceMemory )
-			{
-				OutOfMemory( streamed?.ResidentTop ?? 0 );
-				return;
-			}
-
-			if ( !copy.IsValid ) continue;
-			// Swapped in with the next replacements (Device.ReplaceAfterSeconds, or once their bytes are due), not at the next
-			// frame: each swap is a wait for the GPU, and a block drains over many frames anyway
-			var bytes = gpu.MemorySizeOf( copy );
-			texture.Swap( copy );
-			moved += bytes;
-			Moved++;
-			MovedBytes += bytes;
+			var bytes = gpu.MemorySizeOf( texture.Handle );
+			if ( !AdmitCopy( bytes ) || (moved != 0 && bytes > MoveBytesPerFrame - moved) ) continue;
+			moved += Relocate( texture );
 		}
+	}
+
+	long Relocate( BackendTexture texture )
+	{
+		var gpu = device.Gpu;
+		var bytes = gpu.MemorySizeOf( texture.Handle );
+		try
+		{
+			var copy = gpu.RelocateReplacement( texture.Handle, texture.Layout );
+			if ( !copy.IsValid ) return 0;
+			try { texture.Swap( copy ); }
+			catch
+			{
+				gpu.Destroy( copy );
+				throw;
+			}
+		}
+		catch ( GpuException e ) when ( IsMemoryExhausted( e ) )
+		{
+			return 0;
+		}
+		CopyBytes += bytes;
+		Moved++;
+		MovedBytes += bytes;
+		return bytes;
 	}
 
 	// One of keptImages out of a block being emptied, swapped in under its handle; the bytes copied. A destroyed one is
@@ -684,19 +728,22 @@ internal sealed class TextureStreamer
 
 		if ( gpu.IsReplacing( image ) || !gpu.InDrainingBlock( image ) ) return 0;
 
+		var bytes = gpu.MemorySizeOf( image );
+		if ( !AdmitCopy( bytes ) ) return 0;
+
 		TextureHandle copy;
 		try
 		{
-			copy = gpu.Relocate( image, ImageLayout.ShaderRead );
+			copy = gpu.RelocateReplacement( image, ImageLayout.ShaderRead );
 		}
-		catch ( GpuException e ) when ( e.Result == OutOfDeviceMemory )
+		catch ( GpuException e ) when ( IsMemoryExhausted( e ) )
 		{
 			return 0;
 		}
 
 		if ( !copy.IsValid ) return 0;
 		gpu.Replace( image, copy );
-		var bytes = gpu.MemorySizeOf( copy );
+		CopyBytes += bytes;
 		Moved++;
 		MovedBytes += bytes;
 		return bytes;
@@ -740,6 +787,7 @@ internal sealed class TextureStreamer
 		{
 			var texture = textures[i];
 			if ( texture.Texture.IsValid ) continue;
+			texture.ReleaseTail( device.Gpu );
 			ResidentBytes -= texture.ResidentBytes;
 			texture.Forgotten = true;
 			textures.RemoveAt( i );
@@ -754,6 +802,8 @@ internal sealed class TextureStreamer
 		public long Bytes;
 		public ContentFiles Content;
 		public Task<TextureFile> Read;
+		public bool ResidentCopy;
+		public bool Refresh;
 		public TextureHandle Image;
 		public int NextMip = -1;
 
@@ -765,6 +815,8 @@ internal sealed class TextureStreamer
 		/// (<see cref="CopyResidentMips"/>); decoded on the frame's thread only if the copy can't be made after all.
 		/// </summary>
 		public int UndecodedFrom = int.MaxValue;
+		public long ResidentHash;
+		public TextureFile.StoredMipState ResidentStored;
 
 		/// <summary>The device its image is made on, on the worker that reads it.</summary>
 		public Device Gpu;
@@ -805,74 +857,80 @@ internal sealed class TextureStreamer
 		/// <summary>Its image couldn't be made: video memory is full.</summary>
 		public bool OutOfMemory;
 
-		/// <summary>When its read didn't give its mips: the file it read and its length then (<see cref="StreamedTexture.UnreadableFile"/>).</summary>
-		public string ReadFrom;
-
-		/// <inheritdoc cref="ReadFrom"/>
-		public long ReadLength = -1;
+		/// <summary>The revision of the source that was actually opened, even for a failed read.</summary>
+		public ContentFiles.ReadRevision ReadRevision;
+		public volatile bool Cancelled;
 
 		/// <summary>
 		/// On a worker: the texture's mips from <see cref="Top"/>, pooled until they're uploaded, and the image they go in. A
 		/// big image is an allocation of its own from the driver, which takes milliseconds: not on the frame's thread.
 		/// </summary>
-		public static readonly Func<object, TextureFile> ReadFile = static state =>
+		public static readonly Func<object, Task<TextureFile>> ReadFile = static async state =>
 		{
 			var build = (Build)state;
 			TextureFile file = null;
-			long length = -1;
+			string source = null;
+			var returned = false;
+			if ( build.Cancelled ) return null;
 			try
 			{
-				file = ReadMips( build.Content, build.Texture.Path, build.Top, ref build.Texture.Source, out length, build.UndecodedFrom );
+				file = ReadMips( build.Content, build.Texture.Path, build.Top, ref source, out build.ReadRevision,
+					build.UndecodedFrom, build.ResidentHash, build.ResidentStored );
+				if ( build.Cancelled ) return null;
 
-				// Between the read and the failure being noted: where a download that completes meanwhile would be seen if the
-				// failure looked the file up afresh
-				ReadForTests?.Invoke( build.Texture.Source );
-			}
-			finally
-			{
-				// The file as it was when it was read: a download that grows it meanwhile is a change the recheck sees
-				if ( file is null || file.TopMip != build.Top ) (build.ReadFrom, build.ReadLength) = (build.Texture.Source, length);
-			}
+				// A download completed here still differs from the revision of the partial file we opened.
+				ReadForTests?.Invoke( source );
 
-			if ( file is null || file.TopMip != build.Top ) return file;
-
-			// The mips left undecoded for a copy the file no longer allows (rebuilt since the image was made): decoded here, on
-			// the worker, so a bad one fails the read rather than the frame that writes it
-			if ( build.UndecodedFrom < file.Mips && file.ContentHash( build.UndecodedFrom ) != build.Texture.ResidentHash )
-			{
-				try
+				// The original image's handle and the stream's mip layout stay fixed. A rebuild of another shape
+				// belongs to a new texture, not a mip swap of the one callers still hold.
+				if ( file is null || file.TopMip != build.Top || !build.Texture.Matches( file ) ) return null;
+				if ( build.Refresh && build.Top == build.Texture.ResidentTop && build.Texture.ResidentHash != 0
+					&& file.ContentHash( build.Top ) == build.Texture.ResidentHash )
 				{
-					file.Decode();
-				}
-				catch ( InvalidDataException )
-				{
-					file.Release();
+					// There is no candidate to publish: leave the live image and its fallback untouched.
+					build.Cancelled = true;
 					return null;
 				}
-			}
 
-			// Its image made here only with room among what workers hold (UploadBudget.TryHold); without, the frame makes it
-			if ( build.Gpu is null || build.Uploads?.TryHold( 0, build.Bytes ) == false ) return file;
-			var reserved = build.Uploads is null ? 0 : build.Bytes;
-			try
-			{
-				build.Take( file.CreateEmpty( build.Gpu, build.Texture.Path ), reserved );
-				reserved = 0;
-			}
-			catch ( GpuException e ) when ( e.Result == OutOfDeviceMemory )
-			{
-				build.OutOfMemory = true;
-			}
-			catch ( NotSupportedException )
-			{
-				// Made again on the frame's thread, which reports it
+				// If the retained mips changed, decode them here instead of failing later while the frame writes them.
+				if ( build.UndecodedFrom < file.Mips && file.ContentHash( build.UndecodedFrom ) != build.ResidentHash )
+				{
+					try { file.Decode(); }
+					catch ( InvalidDataException ) { return null; }
+				}
+
+				// Wait for worker-side allocation credit without occupying a reader or shifting allocation to the frame.
+				if ( build.Gpu is not null )
+				{
+					while ( build.Uploads?.TryHold( 0, build.Bytes ) == false )
+					{
+						if ( build.Cancelled ) return null;
+						await Task.Delay( 10 ).ConfigureAwait( false );
+					}
+					var reserved = build.Uploads is null ? 0 : build.Bytes;
+					try
+					{
+						if ( build.Cancelled ) return null;
+						build.Take( file.CreateEmpty( build.Gpu, build.Texture.Path, replacement: true ), reserved );
+						reserved = 0;
+					}
+					catch ( GpuException e ) when ( IsMemoryExhausted( e ) )
+					{
+						build.OutOfMemory = true;
+					}
+					finally
+					{
+						if ( reserved > 0 ) build.Uploads.Release( 0, reserved );
+					}
+				}
+
+				returned = true;
+				return file;
 			}
 			finally
 			{
-				if ( reserved > 0 ) build.Uploads.Release( 0, reserved );
+				if ( !returned ) file?.Release();
 			}
-
-			return file;
 		};
 
 		/// <summary>The file it read, if it has, its mips given back: once they're uploaded, or it's dropped. The bytes it decoded.</summary>
@@ -894,19 +952,39 @@ internal sealed class TextureStreamer
 		Uploaded = 0;
 		var uploads = device.Uploads;
 		var most = uploads.Share( UploadUse.Textures ) > 0 ? uploads.Room( UploadUse.Textures ) : UploadBytes;
-		for ( int i = 0; i < builds.Count && uploaded < most; i++ )
+		var cap = BudgetBytes;
+		foreach ( var build in builds )
+		{
+			var texture = build.Texture;
+			if ( !texture.Texture.IsValid || (!texture.Pinned && (build.Top < texture.Coarsest ||
+				(build.Top < texture.ResidentTop && (build.Top < texture.Wanted || (cap > 0 && ResidentBytes > cap))))) ) build.Cancelled = true;
+		}
+
+		builds.Sort( static ( a, b ) =>
+		{
+			var demand = b.Texture.LastAskedTime.CompareTo( a.Texture.LastAskedTime );
+			return demand != 0 ? demand : (b.Texture.ResidentTop - b.Top).CompareTo( a.Texture.ResidentTop - a.Top );
+		} );
+		for ( int i = 0; i < builds.Count; i++ )
 		{
 			var build = builds[i];
+			if ( build.ResidentCopy )
+			{
+				if ( !build.Cancelled && !AdmitCopy( build.Bytes ) ) continue;
+				if ( build.Cancelled || !Demote( build ) ) Drop( build, i-- );
+				else builds.RemoveAt( i-- );
+				continue;
+			}
 			if ( !build.Read.IsCompleted ) continue;
-
 			var texture = build.Texture;
-			if ( !texture.Pinned && build.Top < texture.Coarsest )
+			if ( build.Cancelled )
 			{
 				Drop( build, i-- );
 				continue;
 			}
+			if ( uploaded >= most ) continue;
 
-			if ( !texture.Texture.IsValid || !build.Read.IsCompletedSuccessfully || build.Read.Result is not { } file || file.TopMip != build.Top )
+			if ( !texture.Texture.IsValid || !build.Read.IsCompletedSuccessfully || build.Read.Result is not { } file )
 			{
 				if ( texture.Texture.IsValid ) Failed( texture, build );
 				Drop( build, i-- );
@@ -922,11 +1000,20 @@ internal sealed class TextureStreamer
 
 			if ( build.NextMip < 0 )
 			{
+				var copying = CopyResidentMips && HoldsResidentMips( gpu, texture, file );
+				if ( file.StoredEndMip < file.Mips && (!copying || file.StoredEndMip != texture.ResidentTop) )
+				{
+					// The live image changed after the worker read only the new mips. Restart with file-backed mips.
+					texture.ResidentStored = default;
+					Drop( build, i-- );
+					continue;
+				}
 				try
 				{
-					if ( !build.Made ) build.Take( file.CreateEmpty( gpu, texture.Path ) );
+					if ( copying && !AdmitCopy( texture.ResidentBytes ) ) continue;
+					if ( !build.Made ) build.Take( file.CreateEmpty( gpu, texture.Path, replacement: true ) );
 				}
-				catch ( GpuException e ) when ( e.Result == OutOfDeviceMemory )
+				catch ( GpuException e ) when ( IsMemoryExhausted( e ) )
 				{
 					// Video memory is full: the texture keeps the mips it has, and nothing grows until room is measured again
 					OutOfMemory( build.Top );
@@ -937,10 +1024,12 @@ internal sealed class TextureStreamer
 				build.NextMip = file.Mips - 1;
 
 				// Growing: the mips it holds are copied from its image on the GPU, not decoded and written from the file again
-				if ( CopyResidentMips && build.Top < texture.ResidentTop && HoldsResidentMips( gpu, texture, file ) )
+				if ( copying )
 				{
 					var held = file.Mips - texture.ResidentTop;
-					CopiedBytes += gpu.CopyMips( texture.Texture.Handle, texture.Texture.Layout, 0, build.Image, texture.ResidentTop - build.Top, held );
+					var copied = gpu.CopyMips( texture.Texture.Handle, texture.Texture.Layout, 0, build.Image, texture.ResidentTop - build.Top, held );
+					CopiedBytes += copied;
+					CopyBytes += copied;
 					MipsCopied += held;
 					build.NextMip = texture.ResidentTop - 1;
 				}
@@ -983,27 +1072,124 @@ internal sealed class TextureStreamer
 			Uploaded = uploaded;
 			if ( build.NextMip >= build.Top ) continue;
 
-			// Every mip written with the frame's next submission, ahead of anything that samples it; the writes copied them
-			file.Release();
-			DecodedBytes += file.DecodedBytes;
-			// Swapped in with a coming device frame: what it holds until then is kept, to go back to if the cap falls below it
-			// first (WithdrawCapped), and the device holds it back meanwhile unless it's pinned
-			if ( !gpu.IsReplacing( texture.Texture.Handle ) || !unpublished.ContainsKey( texture ) )
-				unpublished[texture] = (texture.ResidentTop, texture.ResidentBytes, texture.ResidentHash);
-			ResidentBytes += build.Bytes - texture.ResidentBytes;
+			try
+			{
+				if ( !ReserveTail( build, file ) ) continue;
+				Publish( texture, build.Image, build.Top, build.Bytes, file.ContentHash( build.Top ), file.StoredState );
+				if ( build.Refresh ) gpu.ReplaceSoon();
+			}
+			catch ( GpuException e ) when ( IsMemoryExhausted( e ) )
+			{
+				OutOfMemory( build.Top );
+				Drop( build, i-- );
+				continue;
+			}
+			catch
+			{
+				Drop( build, i );
+				throw;
+			}
+
+			DecodedBytes += build.Release();
 			build.LetGo();
-			texture.Texture.Swap( build.Image, PublishFor( texture, build.Top ) );
-			if ( build.Top < texture.ResidentTop ) texture.LastNeededTime = System.Diagnostics.Stopwatch.GetTimestamp();
-			texture.ResidentTop = build.Top;
-			texture.ResidentBytes = build.Bytes;
-			texture.ResidentHash = file.ContentHash( build.Top );
-			texture.Building = null;
-			touched.Add( texture );
 			builds.RemoveAt( i-- );
 		}
 
 		uploads.Charge( UploadUse.Textures, uploaded );
 		WrittenBytes += uploaded;
+	}
+
+	TextureHandle CreateMipSubset( TextureHandle source, int delta )
+	{
+		var gpu = device.Gpu;
+		var info = gpu.InfoOf( source );
+		return gpu.CreateTextureReplacement( info with
+		{
+			Width = Math.Max( info.Width >> delta, 1 ),
+			Height = Math.Max( info.Height >> delta, 1 ),
+			Mips = info.Mips - delta,
+		} );
+	}
+
+	bool ReserveTail( Build build, TextureFile file )
+	{
+		var texture = build.Texture;
+		if ( build.Top >= texture.TailTop ) return true;
+		var hash = file.ContentHash( texture.TailTop );
+		if ( hash != 0 && texture.EmergencyTail.IsValid && texture.EmergencyHash == hash ) return true;
+		var gpu = device.Gpu;
+		if ( !AdmitCopy( texture.BytesFrom( texture.TailTop ) ) ) return false;
+		var delta = texture.TailTop - build.Top;
+		var tail = CreateMipSubset( build.Image, delta );
+		try
+		{
+			CopyBytes += gpu.CopyMips( build.Image, ImageLayout.ShaderRead, delta, tail, 0, texture.Mips - texture.TailTop );
+			texture.ReleaseTail( gpu );
+			texture.EmergencyTail = tail;
+			texture.EmergencyHash = hash;
+		}
+		catch
+		{
+			gpu.Destroy( tail );
+			throw;
+		}
+		return true;
+	}
+
+	bool Demote( Build build )
+	{
+		var texture = build.Texture;
+		var gpu = device.Gpu;
+		var live = texture.Texture.Handle;
+		var top = build.Top;
+		if ( texture.Pinned || gpu.IsReplacing( live ) || top <= texture.ResidentTop ) return false;
+		if ( top == texture.TailTop && UseEmergencyTail( texture ) ) return true;
+
+		var delta = top - texture.ResidentTop;
+		TextureHandle candidate;
+		try { candidate = CreateMipSubset( live, delta ); }
+		catch ( GpuException e ) when ( IsMemoryExhausted( e ) )
+		{
+			OutOfMemory( top );
+			texture.DemotionRetryFrame = Frame + (uint)Math.Max( WindowFrames, 1 );
+			return UseEmergencyTail( texture );
+		}
+		try
+		{
+			CopyBytes += gpu.CopyMips( live, texture.Texture.Layout, delta, candidate, 0, texture.Mips - top );
+			var stored = texture.ResidentStored;
+			var hash = stored.HashFrom( texture.ResidentTop ) == texture.ResidentHash ? stored.HashFrom( top ) : 0;
+			Publish( texture, candidate, top, build.Bytes, hash, stored );
+			return true;
+		}
+		catch
+		{
+			gpu.Destroy( candidate );
+			throw;
+		}
+	}
+
+	bool UseEmergencyTail( StreamedTexture texture )
+	{
+		if ( !texture.EmergencyTail.IsValid ) return false;
+		Publish( texture, texture.EmergencyTail, texture.TailTop, texture.BytesFrom( texture.TailTop ), texture.EmergencyHash, texture.ResidentStored );
+		texture.EmergencyTail = default;
+		texture.EmergencyHash = 0;
+		return true;
+	}
+
+	void Publish( StreamedTexture texture, TextureHandle candidate, int top, long bytes, long hash, TextureFile.StoredMipState stored )
+	{
+		texture.Texture.Swap( candidate, PublishFor( texture, top ) );
+		unpublished.TryAdd( texture, (texture.ResidentTop, texture.ResidentBytes, texture.ResidentHash, texture.ResidentStored) );
+		ResidentBytes += bytes - texture.ResidentBytes;
+		if ( top < texture.ResidentTop ) texture.LastNeededTime = System.Diagnostics.Stopwatch.GetTimestamp();
+		texture.ResidentTop = top;
+		texture.ResidentBytes = bytes;
+		texture.ResidentHash = hash;
+		texture.ResidentStored = stored;
+		texture.Building = null;
+		touched.Add( texture );
 	}
 
 	/// <summary>
@@ -1037,17 +1223,21 @@ internal sealed class TextureStreamer
 	}
 
 	const int OutOfDeviceMemory = -2;
+	const int OutOfHostMemory = -1;
+	static bool IsMemoryExhausted( GpuException e ) => e.Result is OutOfHostMemory or OutOfDeviceMemory;
 
 	/// <summary>Builds whose image couldn't be made because video memory was full, so far.</summary>
 	public int OutOfMemoryBuilds { get; private set; }
 
 	uint growAfter;
+	bool allocationRefused;
 
 	// A build's image didn't fit video memory: measure again at once and start no growth for a window of frames, so what's
 	// resident gives mips back (GiveBack) instead of more being asked for
 	void OutOfMemory( int top )
 	{
 		OutOfMemoryBuilds++;
+		allocationRefused = true;
 		device.Gpu.ReplaceSoon();
 		growAfter = Frame + (uint)Math.Max( WindowFrames, 1 );
 		if ( OutOfMemoryBuilds == 1 ) Console.Error.WriteLine( $"Borealis.Gpu: streaming: video memory is full, so textures keep fewer mips (a build from mip {top} was dropped)" );
@@ -1058,7 +1248,8 @@ internal sealed class TextureStreamer
 	{
 		var top = build.Top;
 		texture.Unreadable = Math.Max( texture.Unreadable, top );
-		(texture.UnreadableFile, texture.UnreadableLength) = (build.ReadFrom, build.ReadLength);
+		texture.UnreadableRevision = build.ReadRevision;
+		texture.RetryAt = System.Diagnostics.Stopwatch.GetTimestamp() + 30 * System.Diagnostics.Stopwatch.Frequency;
 		if ( !unreadable.Contains( texture ) ) unreadable.Add( texture );
 		ReadFailures++;
 		if ( !reportedUnreadable.Add( texture.Path ) ) return;
@@ -1081,7 +1272,7 @@ internal sealed class TextureStreamer
 	/// <summary>Called on the worker once a build has read its file (the file it read), for the tests to change it then.</summary>
 	internal static Action<string> ReadForTests;
 
-	/// <summary>Called before each read of a file's start in <see cref="ReadMips(ContentFiles, string, int, ref string, out long, int)"/> (the path, which read), for the tests.</summary>
+	/// <summary>Called before opening the source (index 0) and before a subsequent prefix growth or range read.</summary>
 	internal static Action<string, int> PrefixReadForTests;
 
 	/// <summary>Textures the last recheck's snapshot still holds: none once it's done, so nothing unloaded is kept.</summary>
@@ -1098,27 +1289,20 @@ internal sealed class TextureStreamer
 	/// <summary>Whether a recheck of unreadable textures' files is running.</summary>
 	internal bool Rechecking => recheck is { IsCompleted: false };
 
-	/// <summary>A file and its length, or no file and -1 when it's not there (or not named).</summary>
-	static (string File, long Length) LengthOf( string file )
-	{
-		if ( file is null ) return (null, -1);
-		var info = new FileInfo( file );
-		return info.Exists ? (file, info.Length) : (file, -1);
-	}
-
 	// On a worker: which textures' files have changed since a read of them failed
 	static readonly Func<object, bool> RecheckFiles = static state =>
 	{
 		var streamer = (TextureStreamer)state;
 		var content = streamer.device.Content;
+		var now = System.Diagnostics.Stopwatch.GetTimestamp();
 		try
 		{
 			for ( int i = 0; i < streamer.recheckCount; i++ )
 			{
 				var texture = streamer.rechecking[i];
 				streamer.rechecking[i] = null;
-				var (file, length) = LengthOf( content.Find( texture.Path ) );
-				if ( file != texture.UnreadableFile || length != texture.UnreadableLength ) streamer.readable.Enqueue( texture );
+				if ( now >= texture.RetryAt || content.InspectRevision( texture.Path ) != texture.UnreadableRevision )
+					streamer.readable.Enqueue( texture );
 			}
 		}
 		finally
@@ -1138,8 +1322,7 @@ internal sealed class TextureStreamer
 		{
 			if ( texture.Forgotten || texture.Unreadable < 0 ) continue;
 			texture.Unreadable = -1;
-			texture.Source = null;
-			(texture.UnreadableFile, texture.UnreadableLength) = (null, -1);
+			texture.UnreadableRevision = default;
 			unreadable.Remove( texture );
 			UnreadableRetried++;
 			touched.Add( texture );
@@ -1166,6 +1349,7 @@ internal sealed class TextureStreamer
 	/// </summary>
 	public void Finish()
 	{
+		foreach ( var build in builds ) build.Cancelled = true;
 		for ( int i = builds.Count - 1; i >= 0; i-- )
 		{
 			var build = builds[i];
@@ -1180,6 +1364,7 @@ internal sealed class TextureStreamer
 
 			Drop( build, i );
 		}
+		foreach ( var texture in textures ) texture.ReleaseTail( device.Gpu );
 	}
 
 	void Drop( Build build, int index )
@@ -1260,12 +1445,14 @@ internal sealed class TextureStreamer
 	// Give back mips from textures this window hasn't asked for first, then from those with spare mips.
 	void GiveBack()
 	{
-		if ( available >= 0 ) return;
+		if ( Frame >= growAfter ) allocationRefused = false;
+		if ( (available >= 0 && !allocationRefused) || builds.Count >= BuildsAtOnce ) return;
 
 		candidates.Clear();
 		foreach ( var texture in textures )
 		{
-			if ( texture.Building is null && !texture.Pinned && texture.ResidentTop < texture.TailTop ) candidates.Add( texture );
+			if ( !texture.Pinned && texture.Texture.IsValid && texture.ResidentTop < texture.TailTop && texture.Building is null )
+				candidates.Add( texture );
 		}
 
 		candidates.Sort( static ( a, b ) =>
@@ -1281,16 +1468,27 @@ internal sealed class TextureStreamer
 
 		foreach ( var texture in candidates )
 		{
-			if ( available >= 0 || builds.Count >= BuildsAtOnce ) break;
-			var top = texture.ResidentTop < texture.Wanted ? texture.Wanted : texture.ResidentTop + 1;
+			if ( (available >= 0 && !allocationRefused) || builds.Count >= BuildsAtOnce ) break;
+			var top = Math.Min( texture.TailTop, Math.Max( texture.Wanted, texture.ResidentTop + 1 ) );
+			if ( allocationRefused && !device.Gpu.IsReplacing( texture.Texture.Handle ) )
+			{
+				var before = texture.ResidentBytes;
+				if ( UseEmergencyTail( texture ) )
+				{
+					available += before - texture.ResidentBytes;
+					allocationRefused = false;
+					GivenBack++;
+					continue;
+				}
+			}
 			var bytes = texture.BytesFrom( top );
+			if ( !StartBuild( texture, top, bytes ) ) continue;
 			available += texture.ResidentBytes - bytes;
-			StartBuild( texture, top, bytes );
 			GivenBack++;
 		}
 	}
 
-	// Builds for textures that want finer mips than they hold, largest shortfall first, while there's room above the margin
+	// Growth favors the current view first, then detail gained per added resident byte.
 	void Start()
 	{
 		candidates.Clear();
@@ -1303,7 +1501,7 @@ internal sealed class TextureStreamer
 		}
 
 		touched.Clear();
-		if ( Frame < growAfter || GrowAvailable <= 0 )
+		if ( Frame < growAfter || builds.Count >= BuildsAtOnce )
 		{
 			Waiting = builds.Count;
 			return;
@@ -1317,7 +1515,7 @@ internal sealed class TextureStreamer
 			if ( !texture.Forgotten && texture.Building is null && texture.Reachable < texture.ResidentTop )
 			{
 				growable[still++] = texture;
-				candidates.Add( texture );
+				if ( !unpublished.ContainsKey( texture ) ) candidates.Add( texture );
 			}
 			else
 			{
@@ -1331,34 +1529,82 @@ internal sealed class TextureStreamer
 		var waiting = 0;
 		if ( candidates.Count > 0 )
 		{
-			candidates.Sort( static ( a, b ) =>
+			var recent = Frame - 1;
+			candidates.Sort( ( a, b ) =>
 			{
-				var shortfall = (b.ResidentTop - b.Reachable).CompareTo( a.ResidentTop - a.Reachable );
-				return shortfall != 0 ? shortfall : b.LastAsked.CompareTo( a.LastAsked );
+				var current = (b.LastAsked == recent).CompareTo( a.LastAsked == recent );
+				return current != 0 ? current : GrowthValue( b ).CompareTo( GrowthValue( a ) );
 			} );
 
 			// Mips read or waiting to be written
 			long ahead = 0;
 			foreach ( var build in builds ) ahead += build.Bytes;
+			long reclaim = 0;
 
 			foreach ( var texture in candidates )
 			{
 				// Its whole image is new memory until the swap; the budget is charged what it adds to the resident bytes
-				var top = FinestAffordable( texture.MipBytes, texture.Reachable, texture.ResidentTop, texture.ResidentBytes, videoGrow, budgetGrow, out var bytes );
-				if ( top < 0 ) continue;
+				var top = FinestAffordable( texture.MipBytes, texture.Reachable, texture.ResidentTop, texture.ResidentBytes, videoGrow, budgetGrow,
+					texture.BytesFrom( texture.Reachable ), out var bytes );
+				if ( top < 0 )
+				{
+					if ( reclaim == 0 && texture.LastAsked == recent )
+					{
+						var next = texture.ResidentTop - 1;
+						var delta = texture.MipBytes[next];
+						reclaim = Math.Max( texture.BytesFrom( next ) - videoGrow, delta - budgetGrow );
+					}
+					continue;
+				}
 				var grow = bytes - texture.ResidentBytes;
 				waiting++;
 				if ( builds.Count >= BuildsAtOnce || (builds.Count > 0 && ahead >= UploadBytes * FramesAhead) ) continue;
+				if ( !StartBuild( texture, top, bytes ) ) continue;
 				videoGrow -= bytes;
 				budgetGrow -= grow;
 				ahead += bytes;
-				StartBuild( texture, top, bytes );
+				reclaim = 0;
 			}
+
+			if ( reclaim > 0 && builds.Count < BuildsAtOnce && !builds.Exists( static build => build.ResidentCopy ) )
+				ReclaimForGrowth( reclaim );
 
 			PeakAheadBytes = Math.Max( PeakAheadBytes, ahead );
 		}
 
 		Waiting = waiting + builds.Count;
+	}
+
+	static double GrowthValue( StreamedTexture texture )
+		=> (double)(texture.ResidentTop - texture.Reachable) / Math.Max( texture.BytesFrom( texture.Reachable ) - texture.ResidentBytes, 1 );
+
+	void ReclaimForGrowth( long needed )
+	{
+		var gpu = device.Gpu;
+		StreamedTexture donor = null;
+		long savings = 0;
+		foreach ( var texture in textures )
+		{
+			// A visible donor only gives up unasked mips: growth cannot immediately ask for them again.
+			if ( texture.Pinned || !texture.Texture.IsValid || texture.Building is not null || texture.Wanted <= texture.ResidentTop
+				|| Frame < texture.DemotionRetryFrame || gpu.IsReplacing( texture.Texture.Handle ) ) continue;
+			var possible = texture.ResidentBytes - texture.BytesFrom( texture.Wanted );
+			if ( donor is not null && (savings >= needed ? possible < needed || possible >= savings : possible <= savings) ) continue;
+			donor = texture;
+			savings = possible;
+		}
+		// One donor at a time, and don't build another while the last shrink is waiting for publication.
+		foreach ( var (texture, before) in unpublished )
+			if ( texture.ResidentTop > before.Top ) return;
+		if ( donor is not null )
+			StartBuild( donor, donor.Wanted, donor.BytesFrom( donor.Wanted ) );
+	}
+
+	static int FinestAffordable( ReadOnlySpan<long> mipBytes, int top, int residentTop, long residentBytes, long videoGrow, long budgetGrow, long total, out long bytes )
+	{
+		bytes = total;
+		while ( top < residentTop && (bytes > videoGrow || bytes - residentBytes > budgetGrow) ) bytes -= mipBytes[top++];
+		return top < residentTop ? top : -1;
 	}
 
 	/// <summary>
@@ -1372,18 +1618,59 @@ internal sealed class TextureStreamer
 		top = Math.Max( top, 0 );
 		bytes = 0;
 		for ( int mip = top; mip < mipBytes.Length; mip++ ) bytes += mipBytes[mip];
-		while ( top < residentTop && (bytes > videoGrow || bytes - residentBytes > budgetGrow) ) bytes -= mipBytes[top++];
-		return top < residentTop ? top : -1;
+		return FinestAffordable( mipBytes, top, residentTop, residentBytes, videoGrow, budgetGrow, bytes, out bytes );
 	}
 
-	void StartBuild( StreamedTexture texture, int top, long bytes )
+	bool StartBuild( StreamedTexture texture, int top, long bytes, bool refresh = false )
 	{
-		var build = new Build { Texture = texture, Top = top, Bytes = bytes, Content = device.Content, Gpu = device.Gpu, Uploads = device.Uploads, UndecodedFrom = CopyResidentMips && top < texture.ResidentTop ? texture.ResidentTop : int.MaxValue };
+		if ( texture.Building is not null || !texture.Texture.IsValid || device.Gpu.IsReplacing( texture.Texture.Handle ) ) return false;
+		var demotion = !refresh && top > texture.ResidentTop;
+		if ( demotion && Frame < texture.DemotionRetryFrame ) return false;
+		var reuse = !refresh && CopyResidentMips && top < texture.ResidentTop;
+		var build = new Build
+		{
+			Texture = texture,
+			Top = top,
+			Bytes = bytes,
+			Content = device.Content,
+			Gpu = device.Gpu,
+			Uploads = device.Uploads,
+			UndecodedFrom = reuse ? texture.ResidentTop : int.MaxValue,
+			ResidentHash = texture.ResidentHash,
+			ResidentStored = reuse ? texture.ResidentStored : default,
+		};
 		BuildsStarted++;
-		build.Read = BackendDevice.Read( Build.ReadFile, build );
+		build.ResidentCopy = demotion;
+		build.Refresh = refresh;
+		if ( !demotion ) build.Read = Task.Factory.StartNew( Build.ReadFile, build, CancellationToken.None, TaskCreationOptions.DenyChildAttach, FineReads ).Unwrap();
 		texture.Building = build;
 		builds.Add( build );
+		return true;
 	}
+
+	void RefreshTextures()
+	{
+		while ( pendingRefresh.TryDequeue( out var request ) ) refreshes.Add( request );
+		if ( refreshes.Count == 0 ) return;
+		candidates.Clear();
+		foreach ( var texture in refreshes )
+		{
+			if ( texture.Forgotten || !texture.Texture.IsValid ) candidates.Add( texture );
+			else if ( builds.Count < BuildsAtOnce && Frame >= growAfter )
+			{
+				var top = texture.Pinned ? texture.ResidentTop : Math.Max( texture.Coarsest, texture.ResidentTop );
+				var bytes = texture.BytesFrom( top );
+				if ( bytes <= videoGrow && StartBuild( texture, top, bytes, refresh: true ) )
+				{
+					candidates.Add( texture );
+					videoGrow -= bytes;
+				}
+			}
+		}
+		foreach ( var texture in candidates ) refreshes.Remove( texture );
+	}
+
+	static readonly TaskScheduler FineReads = new ConcurrentExclusiveSchedulerPair( TaskScheduler.Default, 1 ).ConcurrentScheduler;
 
 	/// <summary>
 	/// A texture's mips from <paramref name="top"/>, reading only as much of its file as they need; null when it can't be
@@ -1415,48 +1702,53 @@ internal sealed class TextureStreamer
 	/// </summary>
 	internal static TextureFile ReadMips( ContentFiles content, string path, int top, ref string source, out long length, int undecodedFrom )
 	{
-		length = -1;
-		ContentBuffer data = default;
+		ContentFiles.ReadRevision revision = default;
 		try
 		{
-			// The header and the tail fit the first read of most textures; finer mips read the header, then on to them. Every
-			// read is looked at before another, so the length given back is always that of a file whose bytes were looked at
+			return ReadMips( content, path, top, ref source, out revision, undecodedFrom, 0, default );
+		}
+		finally
+		{
+			length = revision.File is not null ? revision.Length : -1;
+		}
+	}
+
+	internal static TextureFile ReadMips( ContentFiles content, string path, int top, ref string source, out ContentFiles.ReadRevision revision,
+		int undecodedFrom, long residentHash, TextureFile.StoredMipState resident )
+	{
+		revision = default;
+		try
+		{
 			PrefixReadForTests?.Invoke( path, 0 );
-			data = content.TryReadPrefixPooled( path, top < 0 ? TextureFile.TailBytes + 16384 : 16384, ref source, out length );
-			for ( int i = 1; !data.IsNull; i++ )
-			{
-				var needed = TextureFile.PrefixNeeded( data.Span, top );
-				if ( needed <= data.Length )
-				{
-					// The file's piece is the texture's now (its raw mips are read where they are in it)
-					var file = data;
-					data = default;
-					var read = TextureFile.ReadPooledUndecodedFrom( file, top, undecodedFrom );
-					if ( read is not null ) read.Source = source;
-					return read;
-				}
-
-				// The whole file as it was opened (a loose file's; a package's length isn't known), and it doesn't hold them: it
-				// can't give them, at that length
-				if ( (length >= 0 && data.Length >= length) || i > 4 ) return null;
-
-				ContentBuffers.Return( data );
-				data = default;
-				PrefixReadForTests?.Invoke( path, i );
-				data = content.TryReadPrefixPooled( path, needed, ref source, out length );
-			}
-
-			return null;
+			return content.TryReadOpened( path, ReadFromOpened, (top, undecodedFrom, residentHash, resident), ref source, out revision );
 		}
 		catch ( InvalidDataException )
 		{
 			return null;
 		}
-		finally
-		{
-			ContentBuffers.Return( data );
-		}
 	}
+
+	static readonly ContentFiles.OpenReader<(int Top, int UndecodedFrom, long ResidentHash, TextureFile.StoredMipState Resident), TextureFile> ReadFromOpened
+		= static ( source, request ) =>
+		{
+			if ( !TextureFile.TryReadUpgrade( source, request.Top, request.UndecodedFrom, request.ResidentHash, request.Resident, PrefixReadForTests, out var read ) )
+			{
+				// A new or changed source (and all PNGs) still needs a contiguous prefix.
+				var first = request.Top < 0 ? TextureFile.TailBytes + 16384 : 16384;
+				var data = source.ReadPrefix( first, TextureFile.PrefixNeeded, request.Top, PrefixReadForTests );
+				if ( data.IsNull ) return null;
+				read = TextureFile.ReadStreamedPrefix( data, request.Top, request.UndecodedFrom, source.Revision );
+			}
+
+			if ( read is null ) return null;
+			if ( source.Changed )
+			{
+				read.Release();
+				return null;
+			}
+			read.Source = source.Revision.File;
+			return read;
+		};
 
 	/// <summary>
 	/// A texture's every mip, read and decoded into <see cref="ContentBuffers"/> as <see cref="ReadMips(ContentFiles, string, int)"/> reads them, or

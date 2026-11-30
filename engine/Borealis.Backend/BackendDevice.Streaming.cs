@@ -1,8 +1,10 @@
+using Borealis.Gpu;
 using Borealis.Source2.Materials;
 using Borealis.Source2.Models;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -16,13 +18,35 @@ namespace Borealis.Backend;
 /// </summary>
 public sealed partial class BackendDevice
 {
-	readonly ConcurrentDictionary<string, Task<ModelFile>> modelReads = new( StringComparer.OrdinalIgnoreCase );
-	readonly ConcurrentDictionary<string, (MaterialFile File, long ReadAt)> readMaterials = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, ModelReadRequest> modelReads = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, (MaterialFile File, bool Found, (int, long) Version, int Revision, long ReadAt)> readMaterials = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, int> materialReadRevisions = new( StringComparer.OrdinalIgnoreCase );
 
-	// A texture read ahead and any image and upload buffer made for it on the worker, under loadedTextures' lock.
-	readonly Dictionary<string, (TextureFile File, Borealis.Gpu.TextureHandle Image, Borealis.Gpu.BufferHandle Staged, long ReadAt)> readTextures = new( StringComparer.OrdinalIgnoreCase );
+	// A texture read ahead and anything made for it on a worker, under loadedTextures' lock.
+	sealed class AheadTexture
+	{
+		public TextureFile File;
+		public Borealis.Gpu.TextureHandle Image;
+		public Borealis.Gpu.BufferHandle Staged;
+		public InvalidDataException Error;
+		public (int, long) Version;
+		public long ReadAt;
+		public bool Whole;
+		public int Mip = -1, Slice, Row;
+		public int Z;
+		public long StagingOffset;
+		public bool Uploaded;
+		public long DecodeBytes;
+		public long ReadCharge;
+		public bool HoldingImage;
+		public long RequestedAt;
+	}
+
+	readonly Dictionary<string, AheadTexture> readTextures = new( StringComparer.OrdinalIgnoreCase );
 
 	long readAheadBytes;
+	long reservedReadAhead;
+	readonly ConcurrentDictionary<string, byte> textureReadDemand = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>Bytes of the mips of textures read ahead that nothing has made yet, for stats.</summary>
 	internal long ReadAheadBytes => Volatile.Read( ref readAheadBytes );
@@ -30,32 +54,63 @@ public sealed partial class BackendDevice
 	/// <summary>The most <see cref="ReadAheadBytes"/> at once so far, for stats.</summary>
 	internal long PeakReadAheadBytes { get; private set; }
 
-	/// <summary>
-	/// Bytes of mips textures read ahead may hold before the next read waits for them to be made (<see cref="ReadAheadWaitMs"/>):
-	/// their arrays come from <see cref="Borealis.Source2.ContentBuffers"/>, and more than it keeps were made and let go again,
-	/// a gigabyte of large-object garbage over Construct's load. 0 for no bound.
-	/// </summary>
-	public static long ReadAheadMaxBytes { get; set; } = 128L << 20;
+	const long SingleReadAheadMaxBytes = 128L << 20;
 
-	/// <summary>How long a texture's read waits for <see cref="ReadAheadMaxBytes"/> to have room at most, then reads anyway.</summary>
+	/// <summary>
+	/// Host bytes textures may reserve or hold during read-ahead before another read waits (<see cref="ReadAheadWaitMs"/>).
+	/// 0 removes the shared limit; an individual read is always limited to at most 128 MiB.
+	/// </summary>
+	public static long ReadAheadMaxBytes { get; set; } = SingleReadAheadMaxBytes;
+
+	/// <summary>Delay before a required read can evict speculative payloads to reclaim its admission.</summary>
 	public static int ReadAheadWaitMs { get; set; } = 250;
 
-	// On a worker: what's read ahead is made by the frame's thread, so its reads may outrun it; wait a while for room, not
-	// for ever, as what fills it may be waiting for a model this read is part of
-	void WaitForReadAheadRoom()
+	// Reserve decoded memory before decoding, not after all active workers have already made their payloads.
+	async Task<bool> ReserveReadAhead( string path, long bytes, bool refresh = false )
 	{
-		var max = ReadAheadMaxBytes;
-		if ( max <= 0 || ReadAheadBytes < max ) return;
 		var start = Stopwatch.GetTimestamp();
-		while ( ReadAheadBytes >= max && !workItems.IsClosed && Stopwatch.GetElapsedTime( start ).TotalMilliseconds < ReadAheadWaitMs ) Thread.Sleep( 1 );
+		while ( !workItems.IsClosed )
+		{
+			lock ( loadedTextures )
+			{
+				var stamp = Stopwatch.GetTimestamp();
+				var cap = ReadAheadMaxBytes;
+				var singleLimit = cap > 0 ? Math.Min( cap, SingleReadAheadMaxBytes ) : SingleReadAheadMaxBytes;
+				if ( bytes > singleLimit )
+					throw new InvalidDataException( $"Texture read-ahead needs {bytes} host bytes, exceeding the {singleLimit}-byte limit" );
+				var room = cap > 0 ? cap - bytes : 0;
+				var urgent = refresh || textureReadDemand.ContainsKey( path );
+				if ( urgent && cap > 0 && Stopwatch.GetElapsedTime( start, stamp ).TotalMilliseconds >= ReadAheadWaitMs && readAheadBytes + reservedReadAhead > room )
+				{
+					foreach ( var (key, old) in readTextures )
+					{
+						// An unfinished upload, or a texture requested in this frame, must not start over.
+						if ( old.Mip >= 0 || old.RequestedAt != 0 && Stopwatch.GetElapsedTime( old.RequestedAt, stamp ).TotalSeconds < 1 ) continue;
+						readTextures.Remove( key );
+						CountAhead( old, -1 );
+						ReleaseAhead( old );
+						if ( readAheadBytes + reservedReadAhead <= room ) break;
+					}
+				}
+				if ( cap <= 0 || (urgent || textureReadDemand.IsEmpty) && readAheadBytes + reservedReadAhead <= room )
+				{
+					reservedReadAhead += bytes;
+					return true;
+				}
+				if ( !urgent && Stopwatch.GetElapsedTime( start, stamp ).TotalMilliseconds >= ReadAheadWaitMs ) return false;
+			}
+			await Task.Delay( 10 ).ConfigureAwait( false );
+		}
+		return false;
 	}
 
 	// A texture read ahead joins readTextures (sign 1) or leaves it (-1), under loadedTextures' lock: its pooled mips (the image
 	// and staging its worker made are held in the upload budget from before they're made until they're used or destroyed)
-	void CountAhead( in (TextureFile File, Borealis.Gpu.TextureHandle Image, Borealis.Gpu.BufferHandle Staged, long ReadAt) ahead, int sign )
+	void CountAhead( AheadTexture ahead, int sign )
 	{
-		if ( ahead.File is not { } file ) return;
-		var bytes = readAheadBytes + sign * file.HeldBytes;
+		if ( sign > 0 ) ahead.DecodeBytes = ahead.File?.HeldBytes ?? 0;
+		var bytes = readAheadBytes + sign * ahead.DecodeBytes;
+		if ( sign < 0 ) ahead.DecodeBytes = 0;
 		Volatile.Write( ref readAheadBytes, bytes );
 		if ( bytes > PeakReadAheadBytes ) PeakReadAheadBytes = bytes;
 	}
@@ -83,6 +138,13 @@ public sealed partial class BackendDevice
 				CountAhead( ahead, -1 );
 				ReleaseAhead( ahead );
 			}
+		}
+
+		foreach ( var (key, candidate) in modelBuilds )
+		{
+			if ( candidate.Used > due ) continue;
+			candidate.Builder.Dispose();
+			modelBuilds.Remove( key );
 		}
 
 		FreeUnmadeModelReads( due );
@@ -117,8 +179,17 @@ public sealed partial class BackendDevice
 		foreach ( var key in streamedModels.Keys ) madePaths.Add( key.Path );
 
 		var now = Stopwatch.GetTimestamp();
-		foreach ( var (path, read) in modelReads )
+		foreach ( var (path, queued) in modelReads )
 		{
+			// A mount can change while a caller queues a read or while this frame is sweeping.
+			if ( queued.MountVersion != modelMountVersion )
+			{
+				if ( queued.MountVersion != Content.MapMountVersion ) modelReads.TryRemove( KeyValuePair.Create( path, queued ) );
+				continue;
+			}
+
+			if ( !queued.IsValueCreated ) continue;
+			var read = queued.Value;
 			if ( !read.IsCompleted )
 			{
 				modelReadsOpen = true;
@@ -127,7 +198,7 @@ public sealed partial class BackendDevice
 
 			if ( madePaths.Contains( path ) ) continue;
 			if ( !unmadeReads.TryGetValue( path, out var since ) ) unmadeReads[path] = now;
-			else if ( since <= due ) modelReads.TryRemove( new KeyValuePair<string, Task<ModelFile>>( path, read ) );
+			else if ( since <= due ) modelReads.TryRemove( KeyValuePair.Create( path, queued ) );
 		}
 
 		// Forget those made since, or gone
@@ -151,7 +222,16 @@ public sealed partial class BackendDevice
 	/// 96 ms of a frame after its load. 0 stages none. For comparisons.
 	/// </summary>
 	public static long StageAheadBytes { get; set; } = 4 << 20;
-	readonly Dictionary<(string Path, ulong Groups), RenderMesh> streamedModels = new();
+	readonly Dictionary<(string Path, ulong Groups), RenderMesh> streamedModels = new( new StreamedModelKeyComparer() );
+
+	sealed class StreamedModelKeyComparer : IEqualityComparer<(string Path, ulong Groups)>
+	{
+		public bool Equals( (string Path, ulong Groups) a, (string Path, ulong Groups) b )
+			=> a.Groups == b.Groups && StringComparer.OrdinalIgnoreCase.Equals( a.Path, b.Path );
+
+		public int GetHashCode( (string Path, ulong Groups) key )
+			=> HashCode.Combine( StringComparer.OrdinalIgnoreCase.GetHashCode( key.Path ), key.Groups );
+	}
 	int readsPending;
 	ulong loadFrame, budgetFrame;
 	long budgetEnd;
@@ -212,7 +292,7 @@ public sealed partial class BackendDevice
 	/// Whether streamed textures still want mips they don't hold and have room for, or have builds in flight. What
 	/// measures or compares frames waits until it's false, as for <see cref="LoadingModels"/>.
 	/// </summary>
-	public bool StreamingTextures => streamer is { } s && s.Waiting > 0;
+	public bool StreamingTextures => streamer is { } s && (s.Waiting > 0 || s.PendingPublishes > 0);
 
 	/// <summary>Streamed textures, for the window's stats: how many, their bytes now and at the mips they want, builds in flight.</summary>
 	public string DescribeStreaming() => streamer is not { } s ? null
@@ -355,12 +435,15 @@ public sealed partial class BackendDevice
 	/// </summary>
 	/// <remarks>
 	/// Without <paramref name="pin"/> the caller holds the model it gets (<see cref="HoldModel"/>) and it's freed once nothing
-	/// holds it (<see cref="ReleaseModel"/>), as a world's mirror does. A model loaded pinned once stays.
+	/// holds it (<see cref="ReleaseModel"/>), as a world's mirror does. A pinned model stays until its cache entry is invalidated.
 	/// </remarks>
 	public RenderMesh LoadModelAsync( string path, ulong meshGroups, out bool pending, bool pin = true )
 	{
 		pending = false;
 		if ( string.IsNullOrEmpty( path ) ) return null;
+		var mount = Content.MapMountVersion;
+		RefreshModelMount( mount );
+
 		if ( streamedModels.TryGetValue( (path, meshGroups), out var made ) )
 		{
 			if ( pin && made is not null ) PinModel( made );
@@ -371,38 +454,22 @@ public sealed partial class BackendDevice
 		if ( missingModels.Count > 0 && missingModels.TryGetValue( path, out var missing ) && missing.Content == Content.Version && Stopwatch.GetTimestamp() < missing.RetryAt )
 			return null;
 
-		var read = ReadModel( path );
-		if ( !read.IsCompleted )
-		{
-			pending = true;
-			pendingFrame = loadFrame;
-			return null;
-		}
+		var queued = RequestModelRead( path );
+		var read = queued.Value;
+		if ( !read.IsCompleted || queued.MountVersion != mount || Content.MapMountVersion != mount )
+			return ModelPending( out pending );
 
 		if ( !read.IsCompletedSuccessfully || read.Result is not { } file )
 		{
-			Missing( path, read );
+			Missing( path, queued );
 			return null;
 		}
 
 		if ( missingModels.Count > 0 ) missingModels.Remove( path );
 
-		if ( !WithinBudget() )
-		{
-			pending = true;
-			pendingFrame = loadFrame;
-			return null;
-		}
+		if ( !TryMakeModel<object>( read, file, meshGroups, false, true, null, null, out made ) )
+			return ModelPending( out pending );
 
-		// Its buffers and textures written with the frame's next submission, not each waited for
-		// What it uploads is the models' share's (every write here is deferred, so counted as they are)
-		var started = Stopwatch.GetTimestamp();
-		var deferred = Gpu.DeferredUploadBytes;
-		using ( Zones.ModelMake.Start() )
-		using ( Gpu.DeferUploads() )
-			made = BackendModel.Create( this, file, meshGroups );
-		Uploads.Charge( UploadUse.Models, Gpu.DeferredUploadBytes - deferred );
-		SlowModelMake( path, started );
 		streamedModels[(path, meshGroups)] = made;
 
 		// The made paths' set (FreeUnmadeModelReads) grows with the models, doubling, as a load makes them: grown in its first sweep
@@ -414,7 +481,22 @@ public sealed partial class BackendDevice
 			lock ( modelLives ) modelLives[made] = new ModelLife { Key = (path, meshGroups), Mesh = made, Model = made.Geometry as BackendModel, Pinned = pin };
 		}
 
+		// A model built during a mount change still has to go through normal frame retirement, even if nobody saw it.
+		var currentMount = Content.MapMountVersion;
+		if ( currentMount != mount )
+		{
+			RefreshModelMount( currentMount );
+			return ModelPending( out pending );
+		}
+
 		return made;
+	}
+
+	RenderMesh ModelPending( out bool pending )
+	{
+		pending = true;
+		pendingFrame = loadFrame;
+		return null;
 	}
 
 	/// <summary>
@@ -433,14 +515,13 @@ public sealed partial class BackendDevice
 	/// Note a model read that found no file. Its read goes, so the next ask after the wait (or a content change) reads again:
 	/// kept, it stayed missing until something reloaded it.
 	/// </summary>
-	void Missing( string path, Task<ModelFile> read )
+	void Missing( string path, ModelReadRequest read )
 	{
-		modelReads.TryRemove( new KeyValuePair<string, Task<ModelFile>>( path, read ) );
+		modelReads.TryRemove( KeyValuePair.Create( path, read ) );
 		var wait = missingModels.TryGetValue( path, out var before ) ? Math.Min( before.Wait * 2, MissingModelMostSeconds ) : MissingModelSeconds;
 
-		// The content as it was when the read began: one mounted while it read, before this, is a change it hasn't seen
-		var content = readContent.TryGetValue( read, out var began ) ? began.Value : Content.Version;
-		missingModels[path] = (content, Stopwatch.GetTimestamp() + (long)(wait * Stopwatch.Frequency), wait);
+		// A mount added after this request was queued is a change this miss hasn't seen.
+		missingModels[path] = (read.ContentVersion, Stopwatch.GetTimestamp() + (long)(wait * Stopwatch.Frequency), wait);
 	}
 
 	/// <summary>Whether a model's file wasn't there when last read (<see cref="LoadModelAsync"/> said so without pending).</summary>
@@ -452,9 +533,6 @@ public sealed partial class BackendDevice
 	/// </summary>
 	internal bool MissingModelDue( string path )
 		=> missingModels.Count > 0 && !string.IsNullOrEmpty( path ) && missingModels.TryGetValue( path, out var missing ) && (missing.Content != Content.Version || Stopwatch.GetTimestamp() >= missing.RetryAt);
-
-	// Each model read's content version as it began (StartRead)
-	readonly System.Runtime.CompilerServices.ConditionalWeakTable<Task<ModelFile>, System.Runtime.CompilerServices.StrongBox<(int, long)>> readContent = new();
 
 	/// <summary>
 	/// A model's file changed (a reload): forget what was made of it and its read, so the next ask reads and makes it again.
@@ -480,10 +558,7 @@ public sealed partial class BackendDevice
 		{
 			foreach ( var key in invalidated )
 			{
-				if ( !streamedModels.Remove( key, out var mesh ) || mesh is null || !modelLives.TryGetValue( mesh, out var life ) ) continue;
-				life.Key = default;
-				life.Pinned = false;
-				if ( life.Holders == 0 ) QueueUnheld( life );
+				if ( streamedModels.Remove( key, out var mesh ) ) DetachStreamedModel( mesh );
 			}
 		}
 
@@ -491,6 +566,41 @@ public sealed partial class BackendDevice
 	}
 
 	readonly List<(string Path, ulong Groups)> invalidated = new();
+
+	int modelMountVersion;
+
+	// On the render thread: a new mount changes path lookup, not the meshes an old world already holds.
+	void RefreshModelMount( int mount )
+	{
+		if ( modelMountVersion == mount ) return;
+		modelMountVersion = mount;
+		if ( streamedModels.Count > 0 )
+		{
+			lock ( modelLives )
+			{
+				foreach ( var mesh in streamedModels.Values ) DetachStreamedModel( mesh );
+				streamedModels.Clear();
+			}
+		}
+
+		foreach ( var entry in modelReads )
+		{
+			// CPU callers can already have queued a newer read than this frame knows about.
+			if ( entry.Value.MountVersion != mount && entry.Value.MountVersion != Content.MapMountVersion )
+				modelReads.TryRemove( entry );
+		}
+		unmadeReads.Clear();
+		Interlocked.Increment( ref modelReadChanges );
+	}
+
+	// Under modelLives' lock. Detaching must not let an old mesh's eventual free evict its replacement.
+	void DetachStreamedModel( RenderMesh mesh )
+	{
+		if ( mesh is null || !modelLives.TryGetValue( mesh, out var life ) ) return;
+		life.Key = default;
+		life.Pinned = false;
+		if ( life.Holders == 0 ) QueueUnheld( life );
+	}
 
 	//
 	// Model lifetimes: a model loaded for worlds' mirrors is held by each (HoldModel) and freed a while after the last lets
@@ -592,6 +702,8 @@ public sealed partial class BackendDevice
 	/// </summary>
 	void FreeUnheldModels()
 	{
+		RefreshModelMount( Content.MapMountVersion );
+
 		if ( unheldModels.Count > 0 )
 		{
 			var due = Stopwatch.GetTimestamp() - (long)(ModelGraceSeconds * Stopwatch.Frequency);
@@ -635,7 +747,11 @@ public sealed partial class BackendDevice
 			if ( freedPaths is { Count: > 0 } )
 			{
 				foreach ( var key in streamedModels.Keys ) freedPaths.Remove( key.Path );
-				foreach ( var path in freedPaths ) modelReads.TryRemove( path, out _ );
+				foreach ( var path in freedPaths )
+				{
+					if ( modelReads.TryGetValue( path, out var read ) && read.MountVersion == modelMountVersion )
+						modelReads.TryRemove( KeyValuePair.Create( path, read ) );
+				}
 				freedPaths.Clear();
 			}
 
@@ -710,21 +826,22 @@ public sealed partial class BackendDevice
 	{
 		Interlocked.Increment( ref readsPending );
 		QueueWorkItem();
-		return Read( () =>
+		return Read( async () =>
 		{
 			var admitted = false;
 			try
 			{
 				if ( !(admitted = StartWorkItem( "read" )) ) return null;
-				using var zone = Zones.ModelRead.Start();
-				return read( Content.TryRead ) is { } file ? ReadModelAhead( file, state, hasRuntimeMaterial ) : null;
+				ModelFile file;
+				using ( Zones.ModelRead.Start() ) file = read( Content.TryRead );
+				return file is null ? null : await ReadModelAhead( file, state, hasRuntimeMaterial ).ConfigureAwait( false );
 			}
 			finally
 			{
 				Interlocked.Decrement( ref readsPending );
 				EndWorkItem( admitted );
 			}
-		} );
+		} ).Unwrap();
 	}
 
 	/// <summary>
@@ -733,34 +850,71 @@ public sealed partial class BackendDevice
 	/// pending when it couldn't be read. Call on one thread at a time.
 	/// </summary>
 	public RenderMesh MakeModel( Task<ModelFile> read, ulong meshGroups, bool drawFastPath, out bool pending, bool generateLevels = true )
-		=> MakeModel( read, (meshGroups, drawFastPath, generateLevels), static ( device, file, options ) =>
-			BackendModel.Create( device, file, options.meshGroups, drawFastPath: options.drawFastPath, generateLevels: options.generateLevels ), out pending );
+		=> MakeModel<object>( read, null, null, meshGroups, drawFastPath, generateLevels, out pending );
 
-	internal RenderMesh MakeModel<T>( Task<ModelFile> read, T state, Func<BackendDevice, ModelFile, T, RenderMesh> make, out bool pending )
+	internal RenderMesh MakeModel<T>( Task<ModelFile> read, T source, Func<T, int, int, GpuMaterial> runtimeMaterial,
+		ulong meshGroups, bool drawFastPath, bool generateLevels, out bool pending )
 	{
-		pending = false;
-		if ( !read.IsCompleted || !WithinBudget() )
+		pending = !read.IsCompleted;
+		RenderMesh mesh = null;
+		if ( !pending && read.IsCompletedSuccessfully && read.Result is { } file )
+			pending = !TryMakeModel( read, file, meshGroups, drawFastPath, generateLevels, source, runtimeMaterial, out mesh );
+		if ( pending ) pendingFrame = loadFrame;
+		return mesh;
+	}
+
+	readonly Dictionary<(Task<ModelFile> Read, ulong Groups, bool FastPath, bool Levels), (BackendModel.Builder Builder, long Used)> modelBuilds = new();
+
+	bool TryMakeModel<T>( Task<ModelFile> read, ModelFile file, ulong groups, bool drawFastPath, bool generateLevels,
+		T source, Func<T, int, int, GpuMaterial> runtimeMaterial, out RenderMesh mesh )
+	{
+		mesh = null;
+		var key = (read, groups, drawFastPath, generateLevels);
+		modelBuilds.TryGetValue( key, out var candidate );
+		var builder = candidate.Builder;
+		if ( builder is not null ) modelBuilds[key] = (builder, Stopwatch.GetTimestamp());
+		if ( !ModelDependenciesReady( file ) || !TimeForLoad() ) return false;
+
+		if ( builder is null )
 		{
-			pending = true;
-			pendingFrame = loadFrame;
-			return null;
+			builder = new BackendModel.Builder( this, file, generateLevels );
+			modelBuilds[key] = (builder, Stopwatch.GetTimestamp());
 		}
 
-		if ( !read.IsCompletedSuccessfully || read.Result is not { } file ) return null;
 		var started = Stopwatch.GetTimestamp();
-		var deferred = Gpu.DeferredUploadBytes;
 		try
 		{
-			using ( Zones.ModelMake.Start() )
-			using ( Gpu.DeferUploads() )
-				return make( this, file, state );
+			using var zone = Zones.ModelMake.Start();
+			using var uploads = Gpu.DeferUploads();
+			while ( !builder.Ready )
+			{
+				if ( !TimeForLoad() ) return false;
+				var bytes = builder.NextUploadBytes( Uploads.Room( UploadUse.Models ) );
+				if ( bytes < 0 || !AdmitModelUnit( bytes ) ) return false;
+				var before = Gpu.DeferredUploadBytes;
+				try { builder.Step( (int)bytes ); }
+				finally { Uploads.Charge( UploadUse.Models, Math.Max( bytes, Gpu.DeferredUploadBytes - before ) ); }
+			}
+
+			if ( Stopwatch.GetTimestamp() > budgetEnd ) return false;
+			mesh = builder.Complete( groups, drawFastPath, source, runtimeMaterial );
+			modelBuilds.Remove( key );
+			return true;
+		}
+		catch
+		{
+			modelBuilds.Remove( key );
+			builder.Dispose();
+			throw;
 		}
 		finally
 		{
-			Uploads.Charge( UploadUse.Models, Gpu.DeferredUploadBytes - deferred );
 			SlowModelMake( file.Name, started );
 		}
 	}
+
+	// A format's single block row or a fixed shared lookup that cannot fit its configured share may go alone.
+	bool AdmitModelUnit( long bytes ) => Uploads.Admits( UploadUse.Models, 0, bytes );
 
 	/// <summary>A model taking longer than this to make (on the thread that asked) is logged.</summary>
 	internal const double SlowModelMakeMs = 50;
@@ -780,7 +934,9 @@ public sealed partial class BackendDevice
 	/// Whether this frame's <see cref="LoadBudgetMs"/> and <see cref="LoadUploadBytes"/> have room left; they start with the
 	/// first thing made in the frame.
 	/// </summary>
-	bool WithinBudget()
+	bool WithinBudget() => TimeForLoad() && Uploads.HasRoom( UploadUse.Models );
+
+	bool TimeForLoad()
 	{
 		var now = Stopwatch.GetTimestamp();
 		if ( budgetFrame != loadFrame )
@@ -791,7 +947,7 @@ public sealed partial class BackendDevice
 			Uploads.SetShare( UploadUse.Models, loading ? LoadingUploadBytes : (long)(LoadUploadBytes * scale) );
 		}
 
-		return now <= budgetEnd && Uploads.HasRoom( UploadUse.Models );
+		return now <= budgetEnd;
 	}
 
 	// How much more than LoadBudgetMs (and LoadUploadBytes) the next frame may spend making models: the share of the last
@@ -806,7 +962,8 @@ public sealed partial class BackendDevice
 	public UploadBudget Uploads { get; }
 
 
-	readonly ConcurrentDictionary<string, Task> textureReads = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, Lazy<Task>> textureReads = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, Lazy<Task>> tailReads = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>
 	/// A texture as <see cref="LoadTexture"/> makes it, without waiting: read and decoded on a worker, then made within
@@ -818,54 +975,172 @@ public sealed partial class BackendDevice
 	{
 		pending = false;
 		if ( string.IsNullOrEmpty( path ) ) return null;
+		if ( PrepareTexture( path, tail: false ) )
+			return LoadOnce( path, streamed: false, hold, readyOnly: true, out pending );
+
+		pending = true;
+		pendingFrame = loadFrame;
+		return null;
+	}
+
+	bool PrepareTexture( string path, bool tail )
+	{
+		if ( string.IsNullOrEmpty( path ) ) return true;
+		var read = RequestTexture( path, tail, demand: true );
+		if ( !read.IsCompleted ) return false;
+		read.GetAwaiter().GetResult();
 		lock ( loadedTextures )
 		{
-			if ( loadedTextures.ContainsKey( path ) ) return LoadOnce( path, streamed: false, hold );
-		}
-
-		var read = textureReads.GetOrAdd( path, static ( path, device ) => device.StartTextureRead( path ), this );
-		if ( !read.IsCompleted || !WithinBudget() )
-		{
-			pending = true;
-			pendingFrame = loadFrame;
-			return null;
-		}
-
-		textureReads.TryRemove( path, out _ );
-		var deferred = Gpu.DeferredUploadBytes;
-		try
-		{
-			using ( Gpu.DeferUploads() )
-				return LoadOnce( path, streamed: false, hold );
-		}
-		finally
-		{
-			Uploads.Charge( UploadUse.Models, Gpu.DeferredUploadBytes - deferred );
+			if ( loadedTextures.ContainsKey( path ) ) return true;
+			if ( !HasReadTexture( path, tail ) ) return false;
+			var ahead = readTextures[path];
+			ahead.ReadAt = Stopwatch.GetTimestamp();
+			ahead.RequestedAt = ahead.ReadAt;
+			if ( ahead.Uploaded || ahead.File is not { } file || file.Format == Format.Unknown || (file.TopMip > 0 && !TextureStreamer.Streams( file )) ) return true;
+			return UploadAhead( path, ahead, file );
 		}
 	}
 
-	Task StartTextureRead( string path )
+	// Write bands of one subresource at a time. Publish only after the last band has been recorded, so nothing samples
+	// a partly loaded image and its first draw follows the deferred writes.
+	bool UploadAhead( string path, AheadTexture ahead, TextureFile file )
+	{
+		if ( !TimeForLoad() ) return false;
+		using var scope = Gpu.DeferUploads();
+		if ( !ahead.Image.IsValid ) return false;
+
+		if ( ahead.Mip < 0 ) ahead.Mip = file.TopMip;
+		while ( ahead.Mip < file.Mips && TimeForLoad() )
+		{
+			var mip = ahead.Mip;
+			var slice = ahead.Slice;
+			var rows = file.MipRows( mip );
+			var width = Math.Max( file.Width >> mip, 1 );
+			var height = Math.Max( file.Height >> mip, 1 );
+			var pitch = file.Format.RowPitch( width );
+			var layerBytes = file.MipBytes( mip ) / file.Slices;
+			var volume = file.Dimension == TextureDimension.Texture3D;
+			var room = Math.Min( Uploads.Room( UploadUse.Models ), 1L << 20 );
+			var count = (int)Math.Min( rows - ahead.Row, room / pitch );
+			if ( count == 0 && !AdmitModelUnit( pitch ) ) return false;
+			count = Math.Max( count, 1 );
+			var bytes = count * pitch;
+			var blockHeight = file.Format.IsCompressed() ? 4 : 1;
+			var y = ahead.Row * blockHeight;
+			var bandHeight = Math.Min( count * blockHeight, height - y );
+			var from = ahead.Row == 0 && ahead.Z == 0 ? ImageLayout.Undefined : ImageLayout.ShaderRead;
+			if ( ahead.Staged.IsValid || volume )
+			{
+				var list = Gpu.DeferredTextureTransfer( ahead.Image, ahead.Staged );
+				var barrier = new TextureBarrier
+				{
+					OldLayout = from,
+					NewLayout = ImageLayout.CopyDestination,
+					SourceStage = PipelineStage.AllCommands,
+					SourceAccess = MemoryAccess.MemoryWrite,
+					DestinationStage = PipelineStage.Transfer,
+					DestinationAccess = MemoryAccess.TransferWrite,
+					BaseMip = mip - file.TopMip,
+					MipCount = 1,
+					BaseLayer = slice,
+					LayerCount = 1,
+				};
+				list.Barrier( barrier );
+				if ( volume )
+				{
+					var data = file.Mip( mip ).Slice( (ahead.Z * rows + ahead.Row) * pitch, bytes );
+					list.UpdateVolumeBand( data, mip - file.TopMip, width, bandHeight, y, ahead.Z );
+				}
+				else
+				{
+					ahead.StagingOffset = (ahead.StagingOffset + 15) & ~15L;
+					list.CopyFrom( ahead.Staged, ahead.StagingOffset + (long)ahead.Row * pitch, mip - file.TopMip, slice, width, bandHeight, 0, y );
+				}
+				list.Barrier( barrier with
+				{
+					OldLayout = ImageLayout.CopyDestination,
+					NewLayout = ImageLayout.ShaderRead,
+					SourceStage = PipelineStage.Transfer,
+					SourceAccess = MemoryAccess.TransferWrite,
+					DestinationStage = PipelineStage.AllCommands,
+					DestinationAccess = MemoryAccess.MemoryRead,
+				} );
+			}
+			else
+			{
+				var data = file.Mip( mip ).Slice( slice * layerBytes + ahead.Row * pitch, bytes );
+				Gpu.WriteTextureRows( ahead.Image, data, mip - file.TopMip, slice, y, bandHeight, from );
+			}
+
+			Uploads.Charge( UploadUse.Models, bytes );
+			ahead.Row += count;
+			if ( ahead.Row < rows ) continue;
+			ahead.Row = 0;
+			if ( volume && ++ahead.Z < Math.Max( file.Depth >> mip, 1 ) ) continue;
+			ahead.Z = 0;
+			ahead.StagingOffset += layerBytes;
+			if ( ++ahead.Slice < file.Slices ) continue;
+			ahead.Slice = 0;
+			ahead.Mip++;
+		}
+
+		if ( ahead.Mip != file.Mips ) return false;
+		ahead.Uploaded = true;
+		ReleaseAheadImageCredit( ahead );
+		CountAhead( ahead, -1 );
+		file.Release();
+		if ( ahead.Staged.IsValid )
+		{
+			ReleaseStaging( ahead.Staged );
+			ahead.Staged = default;
+			StagedTextures++;
+		}
+
+		return true;
+	}
+
+	Task RequestTexture( string path, bool tail, bool demand = false )
+	{
+		if ( string.IsNullOrEmpty( path ) || workItems.IsClosed ) return Task.CompletedTask;
+		lock ( loadedTextures )
+		{
+			if ( loadedTextures.ContainsKey( path ) || makingTextures.Contains( path ) || HasReadTexture( path, tail ) ) return Task.CompletedTask;
+			if ( demand ) textureReadDemand.TryAdd( path, 0 );
+			if ( tail && textureReads.TryGetValue( path, out var whole ) ) return whole.Value;
+		}
+
+		var reads = tail ? tailReads : textureReads;
+		return reads.GetOrAdd( path, static ( path, state ) => new Lazy<Task>( () => state.Device.StartTextureRead( path, state.Tail ) ), (Device: this, Tail: tail) ).Value;
+	}
+
+	// Under the texture cache lock: a whole read can serve either request, a tail read can serve only a streamed one.
+	bool HasReadTexture( string path, bool tail )
+		=> readTextures.TryGetValue( path, out var ahead ) && ahead.Version == Content.Version && (tail || ahead.Whole);
+
+	async Task StartTextureRead( string path, bool tail )
 	{
 		Interlocked.Increment( ref readsPending );
 		QueueWorkItem();
-		return Read( () =>
+		await Read( async () =>
 		{
 			var admitted = false;
 			try
 			{
 				if ( !(admitted = StartWorkItem( "read" )) ) return false;
-				ReadTextureAhead( path );
+				await ReadTextureAhead( path, tail ).ConfigureAwait( false );
 				return true;
 			}
 			finally
 			{
+				(tail ? tailReads : textureReads).TryRemove( path, out _ );
+				if ( !tail || !textureReads.ContainsKey( path ) ) textureReadDemand.TryRemove( path, out _ );
 				Interlocked.Decrement( ref readsPending );
 				EndWorkItem( admitted );
 			}
-		} );
+		} ).Unwrap().ConfigureAwait( false );
 	}
 
-	readonly ConcurrentDictionary<string, Task> materialReads = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, Lazy<Task>> materialReads = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>
 	/// A material as <see cref="ModelMaterial"/> holds it, without waiting: its file and textures read and decoded on a worker
@@ -883,15 +1158,13 @@ public sealed partial class BackendDevice
 		}
 
 		// Read, it's made within the frame's budget as a model is: with the models' share spent it waits for the next frame
-		var read = materialReads.GetOrAdd( path, static ( path, device ) => device.StartMaterialRead( path ), this );
-		if ( !read.IsCompleted || !WithinBudget() )
+		if ( !MaterialDependenciesReady( path ) || !WithinBudget() )
 		{
 			pending = true;
 			pendingFrame = loadFrame;
 			return null;
 		}
 
-		materialReads.TryRemove( path, out _ );
 		// What its textures upload counts in the models' share of the frame, as a model's does
 		var deferred = Gpu.DeferredUploadBytes;
 		try
@@ -912,25 +1185,57 @@ public sealed partial class BackendDevice
 	/// </summary>
 	public bool MaterialRead( string path )
 	{
+		if ( MaterialDependenciesReady( path ) ) return true;
+		pendingFrame = loadFrame;
+		return false;
+	}
+
+	/// <summary>Whether no read of a material's files started by <see cref="MaterialRead"/> is still going.</summary>
+	public bool MaterialReadDone( string path ) => !materialReads.TryGetValue( path, out var read ) || read.IsValueCreated && read.Value.IsCompleted;
+
+	bool MaterialDependenciesReady( string path )
+	{
 		if ( string.IsNullOrEmpty( path ) ) return true;
 		lock ( sharedMaterials )
 		{
 			if ( sharedMaterials.ContainsKey( path ) ) return true;
 		}
 
-		var read = materialReads.GetOrAdd( path, static ( path, device ) => device.StartMaterialRead( path ), this );
-		if ( !read.IsCompleted )
+		if ( readMaterials.TryGetValue( path, out var read ) && read.Version == Content.Version && read.Revision == materialReadRevisions.GetValueOrDefault( path ) )
 		{
-			pendingFrame = loadFrame;
-			return false;
+			if ( read.File is null ) return true;
+			var ready = true;
+			foreach ( var (_, texture) in read.File.Textures )
+			{
+				ready &= PrepareTexture( texture, StreamTextures );
+			}
+			return ready;
 		}
 
-		materialReads.TryRemove( path, out _ );
-		return true;
+		var loading = RequestMaterial( path );
+		if ( loading.IsCompleted ) loading.GetAwaiter().GetResult();
+		return false;
 	}
 
-	/// <summary>Whether no read of a material's files started by <see cref="MaterialRead"/> is still going.</summary>
-	public bool MaterialReadDone( string path ) => !materialReads.TryGetValue( path, out var read ) || read.IsCompleted;
+	bool ModelDependenciesReady( ModelFile file )
+	{
+		if ( !modelMaterialPaths.TryGetValue( file, out var paths ) ) return true;
+		var ready = true;
+		foreach ( var path in paths ) ready &= MaterialDependenciesReady( path );
+		return ready;
+	}
+
+	Task RequestMaterial( string path )
+	{
+		if ( string.IsNullOrEmpty( path ) || workItems.IsClosed ) return Task.CompletedTask;
+		if ( readMaterials.TryGetValue( path, out var existing ) && existing.Version == Content.Version && existing.Revision == materialReadRevisions.GetValueOrDefault( path ) ) return Task.CompletedTask;
+		lock ( sharedMaterials )
+		{
+			if ( sharedMaterials.ContainsKey( path ) ) return Task.CompletedTask;
+		}
+
+		return materialReads.GetOrAdd( path, static ( path, device ) => new Lazy<Task>( () => device.StartMaterialRead( path ) ), this ).Value;
+	}
 
 	Task StartMaterialRead( string path )
 	{
@@ -947,6 +1252,7 @@ public sealed partial class BackendDevice
 			}
 			finally
 			{
+				materialReads.TryRemove( path, out _ );
 				Interlocked.Decrement( ref readsPending );
 				EndWorkItem( admitted );
 			}
@@ -954,48 +1260,67 @@ public sealed partial class BackendDevice
 	}
 
 	/// <summary>Whether a texture has been read for <see cref="LoadTextureAsync"/> (or isn't being), so asking again can make it.</summary>
-	public bool TextureRead( string path ) => !textureReads.TryGetValue( path, out var read ) || read.IsCompleted;
+	public bool TextureRead( string path ) => !textureReads.TryGetValue( path, out var read ) || read.IsValueCreated && read.Value.IsCompleted;
 
 	/// <summary>Whether a model's files have been read for <see cref="LoadModelAsync"/>, so asking again can make it.</summary>
-	public bool ModelRead( string path ) => modelReads.TryGetValue( path, out var read ) && read.IsCompleted;
+	public bool ModelRead( string path ) => modelReads.TryGetValue( path, out var read ) && read.MountVersion == Content.MapMountVersion && read.IsValueCreated && read.Value.IsCompleted;
 
 	/// <summary>
 	/// Whether a model's files are being read for <see cref="LoadModelAsync"/> now. Once not (read, let go, or found missing),
 	/// asking again makes it, reads it again, or says it isn't there.
 	/// </summary>
-	internal bool ModelReading( string path ) => !string.IsNullOrEmpty( path ) && modelReads.TryGetValue( path, out var read ) && !read.IsCompleted;
+	internal bool ModelReading( string path ) => !string.IsNullOrEmpty( path ) && modelReads.TryGetValue( path, out var read ) && read.MountVersion == Content.MapMountVersion && (!read.IsValueCreated || !read.Value.IsCompleted);
 
 	/// <summary>A model's file as <see cref="LoadModelAsync"/> reads it, on a worker, shared with it: null where there's none.</summary>
-	public Task<ModelFile> ReadModel( string path ) => modelReads.GetOrAdd( path, static ( path, device ) => device.StartRead( path ), this );
+	public Task<ModelFile> ReadModel( string path ) => RequestModelRead( path ).Value;
+
+	sealed class ModelReadRequest( BackendDevice device, string path, int mount )
+		: Lazy<Task<ModelFile>>( () => device.StartRead( path ) )
+	{
+		public readonly int MountVersion = mount;
+		public readonly (int, long) ContentVersion = device.Content.Version;
+	}
+
+	ModelReadRequest RequestModelRead( string path )
+	{
+		while ( true )
+		{
+			// Read the entry first so a stale version sample can't replace a newer entry that won a concurrent lookup.
+			modelReads.TryGetValue( path, out var current );
+			var mount = Content.MapMountVersion;
+			if ( current?.MountVersion == mount ) return current;
+
+			var queued = new ModelReadRequest( this, path, mount );
+			if ( current is null ? modelReads.TryAdd( path, queued ) : modelReads.TryUpdate( path, queued, current ) )
+				return queued;
+		}
+	}
 
 	Task<ModelFile> StartRead( string path )
 	{
 		Interlocked.Increment( ref readsPending );
 		Interlocked.Increment( ref modelReadChanges );
 		QueueWorkItem();
-		var content = new System.Runtime.CompilerServices.StrongBox<(int, long)>( Content.Version );
-		var read = Read( () =>
+		return Read( async () =>
 		{
 			var admitted = false;
 			try
 			{
 				if ( !(admitted = StartWorkItem( "read" )) ) return null;
-				using var zone = Zones.ModelRead.Start();
-				return ReadModelAhead( path );
+				ModelFile file;
+				using ( Zones.ModelRead.Start() )
+					file = ReadContent( path ) is { } data ? ModelFile.Read( data, Content.TryRead, () => ReadContent( path ) ) : null;
+				return file is null ? null : await ReadModelAhead<object>( file, null, null ).ConfigureAwait( false );
 			}
 			finally
 			{
 				Interlocked.Decrement( ref readsPending );
 				EndWorkItem( admitted );
 			}
-		} );
-		readContent.AddOrUpdate( read, content );
-		return read;
+		} ).Unwrap();
 	}
 
-	// On a worker: the model's file, and its materials' files and textures, read and decoded for the thread that makes them
-	ModelFile ReadModelAhead( string path )
-		=> ReadContent( path ) is { } data ? ReadModelAhead<object>( ModelFile.Read( data, Content.TryRead, () => ReadContent( path ) ), null, null ) : null;
+	readonly System.Runtime.CompilerServices.ConditionalWeakTable<ModelFile, HashSet<string>> modelMaterialPaths = new();
 
 	byte[] ReadContent( string path )
 	{
@@ -1003,8 +1328,9 @@ public sealed partial class BackendDevice
 		return Content.TryRead( path );
 	}
 
-	ModelFile ReadModelAhead<T>( ModelFile file, T state, Func<T, int, int, bool> hasRuntimeMaterial )
+	async Task<ModelFile> ReadModelAhead<T>( ModelFile file, T state, Func<T, int, int, bool> hasRuntimeMaterial )
 	{
+		var paths = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 		for ( int mesh = 0; mesh < file.Meshes.Count; mesh++ )
 		{
 			var draws = file.Meshes[mesh].DrawCalls;
@@ -1014,109 +1340,316 @@ public sealed partial class BackendDevice
 				var call = draws[draw];
 				// Match BackendModel.Create: a live LOD 0 material replaces the file when the draw can't use the shadow fast path.
 				if ( mayUseRuntimeMaterial && (call.Flags & MeshDrawFlags.ShadowFastPath) == 0 && hasRuntimeMaterial( state, mesh, draw ) ) continue;
-				ReadMaterialAhead( file.MaterialFor( call.Material, 0 ) );
+				var path = file.MaterialFor( call.Material, 0 );
+				if ( !string.IsNullOrEmpty( path ) ) paths.Add( path );
 			}
 		}
+		modelMaterialPaths.Add( file, paths );
+		await Task.WhenAll( paths.Select( RequestMaterial ) ).ConfigureAwait( false );
 
 		return file;
 	}
 
 	void ReadMaterialAhead( string path )
 	{
-		if ( string.IsNullOrEmpty( path ) || readMaterials.ContainsKey( path ) ) return;
-		lock ( sharedMaterials )
-		{
-			if ( sharedMaterials.ContainsKey( path ) ) return;
-		}
+		var version = Content.Version;
+		var revision = materialReadRevisions.GetValueOrDefault( path );
 
 		MaterialFile file;
+		bool found;
 		using ( Zones.MaterialRead.Start() )
 		{
-			if ( ReadContent( path ) is not { } data || ReadMaterial( data ) is not { } read ) return;
-			file = read;
+			var data = ReadContent( path );
+			found = data is not null;
+			file = found ? ReadMaterial( data ) : null;
 		}
-
-		readMaterials.TryAdd( path, (file, Stopwatch.GetTimestamp()) );
 
 		// Its shader too: the first load of one reads a large file, and a package's may recompile; and the render state its
 		// stencil check reads (a pass module's preprocessed lines)
-		if ( !string.IsNullOrEmpty( file.Shader ) )
+		if ( !string.IsNullOrEmpty( file?.Shader ) )
 		{
-			using var zone = Zones.ShaderRead.Start();
-			BackendMaterial.ReadStencilAhead( Shaders, Shaders.Load( file.Shader ), file );
+			lock ( shaderReadGate )
+			{
+				if ( stoppingShaderReads || workItems.IsClosed ) return;
+				shaderReaders++;
+			}
+			try
+			{
+				using var zone = Zones.ShaderRead.Start();
+				BackendMaterial.ReadStencilAhead( Shaders, Shaders.Load( file.Shader ), file );
+			}
+			finally { EndShaderRead(); }
 		}
 
-		foreach ( var (_, texture) in file.Textures ) ReadTextureAhead( texture, tail: StreamTextures );
+		if ( file is not null )
+			foreach ( var texture in file.Textures.Values ) _ = RequestTexture( texture, StreamTextures );
+
+		if ( version == Content.Version && revision == materialReadRevisions.GetValueOrDefault( path ) )
+			readMaterials[path] = (file, found, version, revision, Stopwatch.GetTimestamp());
 	}
 
-	void ReadTextureAhead( string path, bool tail = false )
+	readonly object shaderReadGate = new();
+	int shaderReaders;
+	bool stoppingShaderReads;
+
+	// A timed-out content worker still owns its GPU lease. The last shader reader also owns the library
+	// until it exits, rather than letting teardown clear it out from under an admitted read.
+	void DisposeReadShaders()
+	{
+		lock ( shaderReadGate )
+		{
+			stoppingShaderReads = true;
+			if ( shaderReaders != 0 ) return;
+		}
+		Shaders.Dispose();
+	}
+
+	void EndShaderRead()
+	{
+		lock ( shaderReadGate )
+		{
+			if ( --shaderReaders != 0 || !stoppingShaderReads ) return;
+		}
+		Shaders.Dispose();
+	}
+
+	async Task ReadTextureAhead( string path, bool tail )
 	{
 		// Nothing more once the device is going (Dispose waits for the read this is part of)
 		if ( workItems.IsClosed || string.IsNullOrEmpty( path ) ) return;
 		lock ( loadedTextures )
 		{
-			if ( loadedTextures.ContainsKey( path ) || readTextures.ContainsKey( path ) ) return;
+			if ( loadedTextures.ContainsKey( path ) || HasReadTexture( path, tail ) ) return;
 		}
 
-		WaitForReadAheadRoom();
-		using var zone = Zones.TextureRead.Start();
-		(TextureFile File, Borealis.Gpu.TextureHandle Image, Borealis.Gpu.BufferHandle Staged, long ReadAt) ahead = default;
+		var ahead = new AheadTexture { Whole = !tail, Version = Content.Version };
+		long reserved = 0;
 		try
 		{
-			// A streamed texture's tail, unless it doesn't stream; its mips pooled until Load has written them
-			ahead.File = tail ? TextureStreamer.ReadMips( Content, path, TextureFile.Tail ) : null;
-			if ( ahead.File is null || (ahead.File.TopMip > 0 && !TextureStreamer.Streams( ahead.File )) )
+			var cpu = ReadAheadCost( path, tail, ahead );
+			if ( cpu != 0 )
 			{
-				ahead.File?.Release();
-				ahead.File = null;
-				ahead.File = TextureStreamer.ReadWhole( Content, path, decode: false );
+				if ( !await ReserveReadAhead( path, cpu ).ConfigureAwait( false ) ) return;
+				reserved = cpu;
+				if ( !await Read( () => ReadAndPrepareTexture( path, tail, ahead, reserved ) ).Unwrap().ConfigureAwait( false ) ) return;
 			}
-
-			if ( ahead.File is not { } texture ) return;
-			var bytes = TextureStreamer.Bytes( texture, 0 );
-			if ( ImageAheadBytes > 0 && texture.TopMip == 0 && texture.Format != Borealis.Gpu.Format.Unknown && bytes >= ImageAheadBytes )
-			{
-				// Each made only with room for it among what workers hold (UploadBudget.TryHold); without, made by the frame
-				if ( Uploads.TryHold( 0, bytes ) )
-				{
-					ahead.Image = CreateAhead( texture, path );
-					Uploads.Hold( 0, (ahead.Image.IsValid ? Gpu.MemorySizeOf( ahead.Image ) : 0) - bytes );
-				}
-
-				if ( ahead.Image.IsValid && StageAheadBytes > 0 && bytes >= StageAheadBytes && texture.Dimension != Borealis.Gpu.TextureDimension.Texture3D && Uploads.TryHold( texture.StagedBytes, 0 ) )
-				{
-					ahead.Staged = Stage( texture );
-					Uploads.Hold( (ahead.Staged.IsValid ? Gpu.SizeOf( ahead.Staged ) : 0) - texture.StagedBytes, 0 );
-				}
-
-				// Staged, its mips are copied from there: their arrays go back now rather than wait for it to be made, which
-				// held half a gigabyte of a map's lightmaps and big textures at once through Construct's load
-				if ( ahead.Staged.IsValid ) texture.Release();
-			}
-
-			// Not staged: its mips decoded now, as what makes it writes them
-			texture.Decode();
+			else ahead.Whole = true;
 
 			lock ( loadedTextures )
 			{
-				ahead.ReadAt = Stopwatch.GetTimestamp();
-				if ( !loadedTextures.ContainsKey( path ) && readTextures.TryAdd( path, ahead ) )
+				PublishAhead( path, ref ahead );
+				if ( ahead is null )
 				{
-					CountAhead( ahead, 1 );
-					ahead = default;
+					reservedReadAhead -= reserved;
+					reserved = 0;
 				}
 			}
 		}
-		catch ( InvalidDataException )
+		catch ( InvalidDataException e )
 		{
-			// Read again where it's made, which reports it
+			var failed = new AheadTexture { Version = ahead.Version, Whole = ahead.Whole, Error = e };
+			PublishAhead( path, ref failed );
 		}
 		finally
 		{
-			ReleaseAhead( ahead );
+			try { ReleaseAhead( ahead ); }
+			finally
+			{
+				if ( reserved != 0 )
+					lock ( loadedTextures ) reservedReadAhead -= reserved;
+			}
 		}
 	}
 
+	long ReadAheadCost( string path, bool tail, AheadTexture ahead )
+	{
+		ReadTextureInput( path, tail, ahead, 0 );
+		return ahead.ReadCharge;
+	}
+
+	bool ReadTextureInput( string path, bool tail, AheadTexture ahead, long reserved )
+	{
+		string file = null;
+		var result = Content.TryReadOpened<(BackendDevice Device, bool Tail, AheadTexture Ahead, long Reserved), AheadTexture>( path,
+			static ( source, state ) => state.Device.ReadTextureInput( source, state.Tail, state.Ahead, state.Reserved ),
+			(this, tail, ahead, reserved), ref file, out var revision );
+		return result is not null || revision.Length < 0;
+	}
+
+	AheadTexture ReadTextureInput( Source2.ContentFiles.OpenedSource source, bool tail, AheadTexture ahead, long reserved )
+	{
+		var data = source.ReadPrefix( 4096, TextureFile.MetadataNeeded, 0, null );
+		try
+		{
+			if ( data.IsNull ) return ahead;
+			var (info, top, prefix, charge) = TextureFile.AheadBytes( data.Span, tail, source.Revision.Length );
+			ahead.Whole = top == 0;
+			if ( info.Format != Format.Unknown && !Gpu.SupportsTexture( info ) )
+				throw new InvalidDataException( $"The GPU does not support {info.Format} {info.Dimension} at {info.Width}x{info.Height}x{info.Depth}, {info.Layers} layers, {info.Mips} mips" );
+			if ( prefix > source.Revision.Length ) return ahead;
+			if ( reserved == 0 )
+			{
+				ahead.ReadCharge = charge;
+				return ahead;
+			}
+			// Admission can wait. Recheck the same open file that will supply the payload before growing its buffer.
+			if ( charge > reserved ) return null;
+
+			var previous = data.Length;
+			if ( prefix > data.Capacity )
+			{
+				var grown = Source2.ContentBuffers.Rent( (int)prefix );
+				data.Span.CopyTo( grown.Span );
+				Source2.ContentBuffers.Return( data );
+				data = grown;
+			}
+			else if ( prefix > previous ) data = data.WithLength( (int)prefix );
+			if ( !source.ReadAt( previous, data.Span[previous..] ) || source.Changed ) return null;
+
+			var owned = data;
+			data = default;
+			ahead.File = TextureFile.ReadStreamedPrefix( owned, top, 0, source.Revision );
+			ahead.File.Source = source.Revision.File;
+			return ahead;
+		}
+		finally { Source2.ContentBuffers.Return( data ); }
+	}
+
+	async Task<bool> ReadAndPrepareTexture( string path, bool tail, AheadTexture ahead, long reserved )
+	{
+		using ( Zones.TextureRead.Start() )
+		{
+			if ( !ReadTextureInput( path, tail, ahead, reserved ) ) return false;
+		}
+		return ahead.File is not { } texture || await PrepareTextureRead( path, ahead, TextureStreamer.Bytes( texture, texture.TopMip ) ).ConfigureAwait( false );
+	}
+
+	async Task<bool> PrepareTextureRead( string path, AheadTexture ahead, long bytes, TextureInfo? replacement = null )
+	{
+		var file = ahead.File;
+		if ( file.Format == Format.Unknown ) return true;
+		var stage = StageAheadBytes > 0 && bytes >= Math.Max( StageAheadBytes, ImageAheadBytes ) && file.Dimension != TextureDimension.Texture3D
+			? RoundStaging( file.StagedBytes ) : 0;
+		var start = Stopwatch.GetTimestamp();
+		while ( !workItems.IsClosed )
+		{
+			if ( Uploads.TryHold( stage, bytes ) )
+			{
+				try
+				{
+					if ( workItems.IsClosed ) return false;
+					if ( replacement is { } info )
+					{
+						try { ahead.Image = Gpu.CreateTextureReplacement( info ); }
+						catch ( GpuException ) { return false; }
+					}
+					else ahead.Image = CreateAhead( file, path );
+					if ( !ahead.Image.IsValid ) return false;
+					ahead.HoldingImage = true;
+					if ( stage > 0 ) ahead.Staged = Stage( file, stage );
+					if ( ahead.Staged.IsValid ) file.Release();
+					else file.Decode();
+					return true;
+				}
+				finally
+				{
+					Uploads.Hold( (ahead.Staged.IsValid ? Gpu.SizeOf( ahead.Staged ) : 0) - stage,
+						(ahead.HoldingImage ? Gpu.MemorySizeOf( ahead.Image ) : 0) - bytes );
+				}
+			}
+			if ( replacement.HasValue || textureReadDemand.ContainsKey( path ) )
+			{
+				lock ( loadedTextures )
+				{
+					var now = Stopwatch.GetTimestamp();
+					foreach ( var (key, old) in readTextures )
+					{
+						if ( old.Mip >= 0 || !old.HoldingImage || (old.RequestedAt != 0 && Stopwatch.GetElapsedTime( old.RequestedAt, now ).TotalSeconds < 1) ) continue;
+						readTextures.Remove( key );
+						CountAhead( old, -1 );
+						ReleaseAhead( old );
+						break;
+					}
+				}
+			}
+			else if ( Stopwatch.GetElapsedTime( start ).TotalMilliseconds >= ReadAheadWaitMs ) return false;
+			await Task.Delay( 10 ).ConfigureAwait( false );
+		}
+		return false;
+	}
+
+	static long RoundStaging( long bytes ) => (bytes + (4L << 20) - 1) & ~((4L << 20) - 1);
+	readonly List<(BufferHandle Buffer, long Size, ulong LastUse)> idleStaging = new();
+	long idleStagingBytes;
+
+	BufferHandle RentStaging( long size )
+	{
+		lock ( idleStaging )
+		{
+			for ( int i = idleStaging.Count - 1; i >= 0; i-- )
+			{
+				var spare = idleStaging[i];
+				if ( spare.Size != size || !Gpu.IsFrameComplete( spare.LastUse ) ) continue;
+				idleStaging.RemoveAt( i );
+				idleStagingBytes -= size;
+				return spare.Buffer;
+			}
+		}
+		return Gpu.CreateBuffer( new BufferInfo { Size = size, Usage = BufferUsage.CopySource, Memory = MemoryLocation.Upload, Name = "Staged texture" } );
+	}
+
+	void ReleaseStaging( BufferHandle buffer )
+	{
+		var size = Gpu.SizeOf( buffer );
+		Uploads.Release( size, 0 );
+		lock ( idleStaging )
+		{
+			if ( !workItems.IsClosed && size <= (64L << 20) - idleStagingBytes )
+			{
+				idleStaging.Add( (buffer, size, Gpu.FrameNumber) );
+				idleStagingBytes += size;
+				return;
+			}
+		}
+		Gpu.Destroy( buffer );
+	}
+
+	void FreeStagingPool()
+	{
+		lock ( idleStaging )
+		{
+			foreach ( var spare in idleStaging ) Gpu.Destroy( spare.Buffer );
+			idleStaging.Clear();
+			idleStagingBytes = 0;
+		}
+	}
+
+	void ReleaseAheadImageCredit( AheadTexture ahead )
+	{
+		if ( !ahead.HoldingImage ) return;
+		ahead.HoldingImage = false;
+		Uploads.Release( 0, Gpu.MemorySizeOf( ahead.Image ) );
+	}
+
+	void PublishAhead( string path, ref AheadTexture ahead )
+	{
+		lock ( loadedTextures )
+		{
+			if ( workItems.IsClosed || loadedTextures.ContainsKey( path ) || ahead.Version != Content.Version ) return;
+			if ( readTextures.TryGetValue( path, out var old ) )
+			{
+				if ( old.Version == ahead.Version && (old.Whole || !ahead.Whole) ) return;
+				CountAhead( old, -1 );
+				ReleaseAhead( old );
+			}
+
+			ahead.ReadAt = Stopwatch.GetTimestamp();
+			if ( textureReadDemand.ContainsKey( path ) ) ahead.RequestedAt = ahead.ReadAt;
+			readTextures[path] = ahead;
+			CountAhead( ahead, 1 );
+			ahead = null;
+		}
+	}
 	Borealis.Gpu.TextureHandle CreateAhead( TextureFile texture, string path )
 	{
 		try
@@ -1130,12 +1663,12 @@ public sealed partial class BackendDevice
 	}
 
 	/// <summary>An upload buffer holding <paramref name="texture"/>'s mips (<see cref="StageAheadBytes"/>), or none when there's no memory for one.</summary>
-	Borealis.Gpu.BufferHandle Stage( TextureFile texture )
+	Borealis.Gpu.BufferHandle Stage( TextureFile texture, long capacity )
 	{
 		Borealis.Gpu.BufferHandle staged = default;
 		try
 		{
-			staged = Gpu.CreateBuffer( new Borealis.Gpu.BufferInfo { Size = texture.StagedBytes, Usage = Borealis.Gpu.BufferUsage.CopySource, Memory = Borealis.Gpu.MemoryLocation.Upload, Name = "Staged texture" } );
+			staged = RentStaging( capacity );
 			texture.Stage( Gpu, staged );
 			return staged;
 		}
@@ -1148,18 +1681,18 @@ public sealed partial class BackendDevice
 		}
 	}
 
-	void ReleaseAhead( (TextureFile File, Borealis.Gpu.TextureHandle Image, Borealis.Gpu.BufferHandle Staged, long ReadAt) ahead )
+	void ReleaseAhead( AheadTexture ahead )
 	{
+		if ( ahead is null ) return;
 		if ( ahead.Image.IsValid )
 		{
-			Uploads.Release( 0, Gpu.MemorySizeOf( ahead.Image ) );
+			ReleaseAheadImageCredit( ahead );
 			Gpu.Destroy( ahead.Image );
 		}
 
 		if ( ahead.Staged.IsValid )
 		{
-			Uploads.Release( Gpu.SizeOf( ahead.Staged ), 0 );
-			Gpu.Destroy( ahead.Staged );
+			ReleaseStaging( ahead.Staged );
 		}
 
 		ahead.File?.Release();

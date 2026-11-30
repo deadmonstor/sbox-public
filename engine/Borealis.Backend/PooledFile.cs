@@ -1,3 +1,6 @@
+using System.IO;
+using System.Security.Cryptography;
+
 namespace Borealis.Backend;
 
 /// <summary>
@@ -29,6 +32,34 @@ internal static class PooledFile
 			scratch.Return( buffer );
 			throw;
 		}
+	}
+
+	const int HashBytes = 32;
+
+	/// <summary>The versioned cache payload, without its SHA-256 trailer, only when intact.</summary>
+	public static bool ReadPayload( ReadOnlySpan<byte> bytes, out ReadOnlySpan<byte> payload )
+	{
+		payload = default;
+		if ( bytes.Length < HashBytes ) return false;
+		var content = bytes[..^HashBytes];
+		Span<byte> hash = stackalloc byte[HashBytes];
+		SHA256.HashData( content, hash );
+		if ( !hash.SequenceEqual( bytes[^HashBytes..] ) ) return false;
+		payload = content;
+		return true;
+	}
+
+	public static void WritePayload( Stream stream, IncrementalHash hash, ReadOnlySpan<byte> payload )
+	{
+		hash.AppendData( payload );
+		stream.Write( payload );
+	}
+
+	public static void FinishPayload( Stream stream, IncrementalHash hash )
+	{
+		Span<byte> bytes = stackalloc byte[HashBytes];
+		hash.GetHashAndReset( bytes );
+		stream.Write( bytes );
 	}
 
 	/// <summary>
