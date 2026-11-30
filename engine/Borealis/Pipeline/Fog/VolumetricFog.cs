@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Borealis.Gpu;
 
 namespace Borealis;
 
@@ -20,7 +21,7 @@ internal sealed class VolumetricFog : IDisposable
 
 	// Frames without fog to scatter (no volumes, or no scattering) before the volumes are let go
 	internal const int IdleFramesBeforeRelease = 100;
-	const int MaxVolumes = 128;
+	const int BrickSize = 16;
 
 	static readonly StringToken ConstantBufferName = new( "VolumetricFogConstantBuffer_t" );
 	static readonly StringToken JitterOffsetName = new( "g_nJitterOffset" );
@@ -33,6 +34,11 @@ internal sealed class VolumetricFog : IDisposable
 	static readonly StringToken OutLightingName = new( "OutLightingTexture" );
 	static readonly StringToken OutAccumulationName = new( "OutAccumulationTexture" );
 	static readonly StringToken OutScatteringName = new( "OutScatteringTexture" );
+	static readonly StringToken InDepthCutoffName = new( "InFogDepthCutoff" );
+	static readonly StringToken LastDepthCutoffName = new( "LastFogDepthCutoff" );
+	static readonly StringToken OutDepthCutoffName = new( "OutFogDepthCutoff" );
+	static readonly StringToken VolumesName = new( "FogVolumes" );
+	static readonly StringToken BricksName = new( "FogBrickEntries" );
 
 	/// <summary>
 	/// Mirrors <c>CVolumetricFog::VolumetricFogConstantBuffer_t</c> with Borealis's froxel bounds and ray origins.
@@ -47,11 +53,6 @@ internal sealed class VolumetricFog : IDisposable
 		public Vector4 PostWorldToFrustumScale, PostWorldToFrustumBias;
 		public Vector4 ThreadToVoxelScale, ThreadToVoxelBias;
 		public Vector4 FogFadeInScaleBias;
-		public fixed int NumFogVolumeBoundingBoxes[4];
-		public fixed float BoxMin[MaxVolumes * 4];
-		public fixed float BoxMax[MaxVolumes * 4];
-		public fixed float BoxColorExponent[MaxVolumes * 4];
-		public fixed float BoxWorldToVolume[MaxVolumes * 16];
 		public fixed uint WidthHeightDepth[4];
 		public Vector4 OoWidthHeightDepth;
 		public fixed int FroxelMin[4];
@@ -59,11 +60,34 @@ internal sealed class VolumetricFog : IDisposable
 		public Vector4 ViewOriginDX, ViewOriginDY, ViewOriginCorner;
 	}
 
+	[StructLayout( LayoutKind.Sequential )]
+	readonly record struct VolumeData( Matrix WorldToLocal, Vector4 Mins, Vector4 Maxs, Vector4 ColorExponent );
+	readonly record struct BrickRange( Vector3Int Min, Vector3Int Max );
+	readonly List<VolumeData> visibleVolumes = new();
+	readonly List<BrickRange> coverage = new();
+	readonly UploadRing<VolumeData> volumeRing = new( "Borealis fog volumes" );
+	readonly UploadRing<uint> brickRing = new( "Borealis fog brick entries" );
+	int[] brickCursors = [];
+	uint[] brickEntries = [];
+	int brickWords;
+
+	sealed class LightingScratch
+	{
+		internal int Users;
+		internal GpuTexture Texture;
+	}
+
+	// Only fog dispatches use the lighting image, in one graphics command list. Histories remain camera-local.
+	static readonly ConditionalWeakTable<GpuDevice, Dictionary<Vector3Int, LightingScratch>> scratch = new();
+	Dictionary<Vector3Int, LightingScratch> deviceScratch;
+	LightingScratch lightingScratch;
+
 	Constants constants;
 	Vector3Int litFroxels;
 	IntPtr constantBuffer;
 	GpuTexture lighting, fogVolume;
 	readonly GpuTexture[] accumulated = new GpuTexture[2];
+	readonly GpuTexture[] depthCutoff = new GpuTexture[2];
 	static readonly ConditionalWeakTable<GpuDevice, GpuTexture> opaqueBlack = new();
 	GpuMaterial computeShader;
 
@@ -77,8 +101,19 @@ internal sealed class VolumetricFog : IDisposable
 	GpuTexture bakedTexture;
 	Vector3 boxMin, boxMax;
 
-	// Last rendered frame's world-to-fog projection, with linear view depth in Z.
-	Matrix? lastFogProjection;
+	// The projection and depth mapping of the last integrated volume, not the view currently drawing.
+	readonly record struct FogMapping( Matrix Projection, float Near, float Far )
+	{
+		public float Range => Far - Near;
+		public Vector4 Scale => new( 0.5f, 0.5f, 1.0f / Range, 1.0f );
+		public Vector4 Bias => new( 0.5f, 0.5f, -Near / Range, 0.0f );
+	}
+
+	FogMapping? history;
+	RenderWorld historyWorld;
+	RenderView historyView;
+	Vector3 historyPosition;
+	Rotation historyRotation;
 
 	/// <summary>
 	/// Whether fog is enabled, has volumes and remains active (<c>CRenderingPipelineStandard::AddLayersToView</c>).
@@ -91,7 +126,7 @@ internal sealed class VolumetricFog : IDisposable
 	/// <summary>
 	/// Forward fog texture, or opaque black without an integrated frame (<c>GetFogVolumeTexture</c>).
 	/// </summary>
-	public GpuTexture FogVolumeTexture => Active && lastFogProjection.HasValue ? fogVolume : OpaqueBlack;
+	public GpuTexture FogVolumeTexture => Active && history.HasValue ? fogVolume : OpaqueBlack;
 
 	/// <summary>
 	/// No-fog fallback: opaque black 2x2x2 (<c>SCENE_TXTR_OPAQUE_BLACK_2x2x2</c>), one per device: a texture of one device
@@ -115,7 +150,8 @@ internal sealed class VolumetricFog : IDisposable
 	public void BeginFrame( VolumetricFogSettings settings, bool hasVolumes, bool allowed = true, Vector3Int? size = null )
 	{
 		Active = false;
-		if ( !settings.Enabled || !allowed )
+		// A positive draw distance must also leave a representable reciprocal for the depth mapping.
+		if ( !settings.Enabled || !allowed || !(settings.DrawDistance >= 1.17549435e-38f * 2) || !float.IsFinite( settings.DrawDistance ) )
 		{
 			Release();
 			return;
@@ -125,7 +161,7 @@ internal sealed class VolumetricFog : IDisposable
 		scattering = settings.Scattering * 0.0022f;
 		if ( !hasVolumes || scattering == 0.0f )
 		{
-			lastFogProjection = null;
+			InvalidateHistory();
 			if ( fogVolume is not null && ++idleFrames >= IdleFramesBeforeRelease ) Release();
 			return;
 		}
@@ -140,7 +176,7 @@ internal sealed class VolumetricFog : IDisposable
 		anisotropy = settings.Anisotropy;
 
 		EnsureResources();
-		if ( !lastFogProjection.HasValue ) ResetHistory();
+		if ( !history.HasValue ) ResetHistory();
 		Active = true;
 	}
 
@@ -152,7 +188,7 @@ internal sealed class VolumetricFog : IDisposable
 	{
 		var x = Math.Max( size.x & ~(ThreadGroupSize - 1), ThreadGroupSize );
 		var y = Math.Max( size.y & ~(ThreadGroupSize - 1), ThreadGroupSize );
-		var z = Math.Clamp( size.z, 1, 256 );
+		var z = Math.Clamp( size.z, 2, 256 );
 		if ( x == width && y == height && z == depth ) return;
 
 		Release();
@@ -176,12 +212,21 @@ internal sealed class VolumetricFog : IDisposable
 		if ( fogVolume is not null ) return;
 
 		// volume_fog_intermediate_textures_hdr is on by default
-		lighting = MakeVolume( "lighting_array_fog_rt0" );
+		var device = RenderHost.Current.Device;
+		deviceScratch = scratch.GetValue( device, static _ => new() );
+		lock ( deviceScratch )
+		{
+			if ( !deviceScratch.TryGetValue( Size, out lightingScratch ) )
+				deviceScratch.Add( Size, lightingScratch = new() { Texture = MakeVolume( "fog lighting scratch" ) } );
+			lightingScratch.Users++;
+			lighting = lightingScratch.Texture;
+		}
 		accumulated[0] = MakeVolume( "accumulated_fog_rt0" );
 		accumulated[1] = MakeVolume( "accumulated_fog_rt1" );
 		fogVolume = MakeVolume( "volumetric_fog_rt0" );
 
-		var device = RenderHost.Current.Device;
+		for ( int i = 0; i < depthCutoff.Length; i++ )
+			depthCutoff[i] = device.CreateTexture( TextureDesc.Target( width, height, TextureFormat.R32F ) with { RenderTarget = false, Storage = true }, "Borealis fog column depth" );
 		computeShader ??= device.LoadMaterial( "materials/dev/cs_volumetric_fog.vmat" );
 		constantBuffer = GpuContext.CreateConstantBuffer( Unsafe.SizeOf<Constants>() );
 	}
@@ -190,19 +235,32 @@ internal sealed class VolumetricFog : IDisposable
 	{
 		frameOffset = 0;
 		jitter = new Random( 0 );
-
-		var device = RenderHost.Current.Device;
-		device.Clear( lighting, Color.Transparent );
-		device.Clear( accumulated[0], Color.Transparent );
-		device.Clear( accumulated[1], Color.Transparent );
-		device.Clear( fogVolume, Color.Black );
 	}
 
 	GpuTexture MakeVolume( string name ) => RenderHost.Current.Device.CreateTexture( TextureDesc.Volume( width, height, depth, TextureFormat.RGBA16161616F ) with { Storage = true }, $"Borealis {name}" );
 
 	void Release()
 	{
-		lighting?.Dispose();
+		if ( lightingScratch is not null )
+		{
+			lock ( deviceScratch )
+			{
+				if ( --lightingScratch.Users == 0 )
+				{
+					deviceScratch.Remove( Size );
+					lightingScratch.Texture.Dispose();
+				}
+			}
+			lightingScratch = null;
+			deviceScratch = null;
+		}
+		volumeRing.Dispose();
+		brickRing.Dispose();
+		for ( int i = 0; i < depthCutoff.Length; i++ )
+		{
+			depthCutoff[i]?.Dispose();
+			depthCutoff[i] = null;
+		}
 		accumulated[0]?.Dispose();
 		accumulated[1]?.Dispose();
 		fogVolume?.Dispose();
@@ -211,7 +269,7 @@ internal sealed class VolumetricFog : IDisposable
 
 		// The baked fog is the settings', held only while it's drawn with: an idle fog lets it go with its volumes
 		bakedTexture = null;
-		lastFogProjection = null;
+		InvalidateHistory();
 
 		if ( constantBuffer != IntPtr.Zero ) GpuContext.DestroyConstantBuffer( constantBuffer );
 		constantBuffer = IntPtr.Zero;
@@ -219,25 +277,36 @@ internal sealed class VolumetricFog : IDisposable
 
 	float NearClip => farClip / depth;
 
+	/// <summary>Forget history from a frame that was never submitted.</summary>
+	internal void InvalidateHistory() => history = null;
+
+	/// <summary>Keep integrated fog only for a continuous view of the world that produced it.</summary>
+	internal void MatchHistory( RenderWorld world, RenderView view )
+	{
+		if ( !ReferenceEquals( historyWorld, world ) || !ReferenceEquals( historyView, view )
+			|| (history.HasValue && RenderView.PoseCutsHistory( historyPosition, historyRotation, view.Position, view.Rotation )) )
+			InvalidateHistory();
+
+		(historyWorld, historyView) = (world, view);
+	}
+
 	/// <summary>
 	/// World-to-fog shading constants for <c>PerViewConstantBufferVR_t</c> (<c>GetShadingConstants</c>).
 	/// </summary>
 	public void FillShadingConstants( ref ViewEnvironment.ViewConstantsVRData vr, RenderView view, Matrix? fromWorld = null )
 	{
-		var near = NearClip;
-		var clipRange = farClip - near;
-		var dither = farClip * DitherScale / 600.0f;
+		var mapping = history ?? new FogMapping( FogProjection( view ), NearClip, farClip );
+		var dither = mapping.Far * DitherScale / 600.0f;
 
 		vr.VolumetricFogEnabled = 1;
-		vr.VolFogVolumeScaleShiftNearRange = new( 1.0f / depth, 0.0f, near, clipRange );
+		vr.VolFogVolumeScaleShiftNearRange = new( 1.0f / depth, 0.0f, mapping.Near, mapping.Range );
 		vr.VolFogDitherScaleBias = new( dither, -0.5f * dither, 0.0f, 0.0f );
-		vr.VolFogPostWorldToFrustumScale = new( 0.5f, 0.5f, 1.0f / clipRange, 1.0f );
-		vr.VolFogPostWorldToFrustumBias = new( 0.5f, 0.5f, -near / clipRange, 0.0f );
+		vr.VolFogPostWorldToFrustumScale = mapping.Scale;
+		vr.VolFogPostWorldToFrustumBias = mapping.Bias;
 
 		// The fog uses linear view depth rather than device Z.
 		// Transform skybox positions into the main world first (skyboxToWorld).
-		var projection = FogProjection( view );
-		var toFog = fromWorld is { } toWorld ? toWorld * projection : projection;
+		var toFog = fromWorld is { } toWorld ? toWorld * mapping.Projection : mapping.Projection;
 		vr.VolFogFromWorld0 = toFog;
 		vr.VolFogFromWorld1 = toFog;
 	}
@@ -256,11 +325,13 @@ internal sealed class VolumetricFog : IDisposable
 	/// <summary>
 	/// <c>CVolumetricFogRenderer::Render</c>: the constants for this view, then the lighting and integrate passes over the froxels.
 	/// </summary>
-	public void Render( GpuContext rc, RenderView view, List<FogVolume> volumes )
+	public void Render( GpuContext rc, RenderView view, List<FogVolume> volumes, bool hasDepthChain = true )
 	{
 		if ( !Active ) return;
 
-		SetupConstants( view, volumes );
+		var mapping = new FogMapping( FogProjection( view ), NearClip, farClip );
+		SetupConstants( view, volumes, mapping );
+		constants.NearFarClipPlaneReciprocal.w = hasDepthChain ? 1.0f : 0.0f;
 
 		// Its own parameters over the context's (the view's lights, shadows, depth chain): a dispatch given them binds the
 		// froxels it writes as storage, which one with the context's alone binds as their placeholder (it writes nothing)
@@ -268,7 +339,7 @@ internal sealed class VolumetricFog : IDisposable
 
 		// volume_fog_jitter_offset_random is on: a random blue noise offset each frame
 		parameters.Set( JitterOffsetName, jitter.Next( 0, 128 ) );
-		// Too big for a dynamic buffer: its own, as native's fog has (m_hFogLightingConstantBuffer)
+		// Fixed view constants and variable-sized volume data are uploaded separately.
 		rc.SetConstantBuffer( ConstantBufferName, constantBuffer, constants );
 		parameters.SetCombo( BakedFogCombo, bakedTexture is not null ? 1 : 0 );
 		parameters.SetCombo( IblIndirectCombo, 1 );
@@ -279,31 +350,44 @@ internal sealed class VolumetricFog : IDisposable
 		parameters.Set( OutLightingName, lighting );
 		parameters.Set( OutAccumulationName, accumulated[frameOffset ^ 1] );
 		parameters.Set( OutScatteringName, fogVolume );
+		parameters.Set( InDepthCutoffName, depthCutoff[frameOffset ^ 1] );
+		parameters.Set( LastDepthCutoffName, depthCutoff[frameOffset] );
+		parameters.Set( OutDepthCutoffName, depthCutoff[frameOffset ^ 1] );
+		if ( visibleVolumes.Count > 0 )
+		{
+			parameters.Set( VolumesName, volumeRing.Upload( rc, CollectionsMarshal.AsSpan( visibleVolumes ) ) );
+			parameters.Set( BricksName, brickRing.Upload( rc, brickEntries.AsSpan( 0, brickWords ) ) );
+		}
 
-		for ( int pass = 0; pass < 2; pass++ )
+		for ( int pass = 0; pass < PassNames.Length; pass++ )
 		{
 			var scope = rc.BeginGpuScope( PassNames[pass] );
 			parameters.SetCombo( PassCombo, pass );
-			// Lighting is a thread per froxel the volumes cover, integrating a thread per column
-			if ( pass == 1 ) rc.Dispatch( computeShader, parameters, width, height, 1 );
-			else if ( litFroxels.x > 0 && litFroxels.y > 0 && litFroxels.z > 0 ) rc.Dispatch( computeShader, parameters, litFroxels.x, litFroxels.y, litFroxels.z );
+			// Lighting handles one covered froxel per thread; cutoff and integration handle one column per thread.
+			var recorded = pass == 1
+				? litFroxels.x <= 0 || litFroxels.y <= 0 || litFroxels.z <= 0
+					|| rc.TryDispatch( computeShader, parameters, litFroxels.x, litFroxels.y, litFroxels.z )
+				: rc.TryDispatch( computeShader, parameters, width, height, 1 );
 			rc.EndGpuScope( scope );
+			if ( !recorded ) return;
 		}
 
 		// What the next frame's draws read, sampled
 		rc.BarrierComputeToPixelShaderRead( fogVolume );
+		history = mapping;
+		(historyPosition, historyRotation) = (view.Position, view.Rotation);
 		frameOffset ^= 1;
 	}
 
 	ShaderParameters parameters;
 
-	// GPU scopes of the two dispatches (FogPasses::Lighting, FogPasses::Integrate)
-	static readonly string[] PassNames = ["VolumetricFog Lighting", "VolumetricFog Integrate"];
+	// One GPU scope per FogPasses shader variant.
+	static readonly string[] PassNames = ["VolumetricFog Depth Cutoff", "VolumetricFog Lighting", "VolumetricFog Integrate"];
 
 	/// <summary>
-	/// Fill froxel rays, reprojection, depth slices, fade and up to 128 visible volumes (<c>SetupConstantBuffer</c>).
+	/// Fill froxel rays, reprojection, depth slices and the lists of visible volumes for each brick.
 	/// </summary>
-	unsafe void SetupConstants( RenderView view, List<FogVolume> volumes )
+	unsafe void SetupConstants( RenderView view, List<FogVolume> volumes, in FogMapping mapping )
 	{
 		CalculateBounds( volumes );
 
@@ -341,18 +425,17 @@ internal sealed class VolumetricFog : IDisposable
 		constants.ViewPos = new( camera, varyingClipW ? 1.0f : 0.0f );
 		constants.ViewDir = new( forward, varyingClipW || projection.M13 != 0.0f || projection.M23 != 0.0f ? 1.0f : 0.0f );
 
-		// Reproject camera-relative positions using the current camera offset and previous projection.
-		var fogProjection = FogProjection( view );
-		constants.LastViewFrustum = Matrix.CreateTranslation( camera ) * (lastFogProjection ?? fogProjection);
-		lastFogProjection = fogProjection;
+		// Reproject camera-relative positions using the current camera offset and the mapping of the previous volume.
+		var previous = history ?? mapping;
+		constants.LastViewFrustum = Matrix.CreateTranslation( camera ) * previous.Projection;
 
 		constants.AnisotropyScatteringXYJitterScale = new( anisotropy, scattering, dx.Length, dy.Length );
 
 		var near = NearClip;
 		var clipRange = farClip - near;
 		constants.NearFarClipPlaneReciprocal = new( near, 1.0f / clipRange, farClip, 0.0f );
-		constants.PostWorldToFrustumScale = new( 0.5f, 0.5f, 1.0f / clipRange, 0.0f );
-		constants.PostWorldToFrustumBias = new( 0.5f, 0.5f, -near / clipRange, 0.0f );
+		constants.PostWorldToFrustumScale = new( 0.5f, 0.5f, 1.0f / previous.Range, history.HasValue ? 1.0f : 0.0f );
+		constants.PostWorldToFrustumBias = previous.Bias;
 		constants.ThreadToVoxelScale = new( 2.0f / width, 2.0f / height, clipRange / depth, -near * farClip / clipRange );
 		constants.ThreadToVoxelBias = new( 1.0f / width - 1.0f, 1.0f / height - 1.0f, near + 0.5f * clipRange / depth, (1.0f + (farClip + near) / clipRange) / 2.0f );
 
@@ -361,65 +444,9 @@ internal sealed class VolumetricFog : IDisposable
 		constants.IndirectBBOffset = new( -(boxMin * bbScale), 0.0f );
 		constants.VolumeScaleShiftNearFar = new( 1.0f / depth, 0.0f, near, clipRange );
 
-		// The volumes the view sees, in the world's order, and the froxels they cover
-		var count = 0;
-		var cameraToProjection = view.WorldToViewRotation * projection;
-		var froxelMin = new Vector3( float.MaxValue );
-		var froxelMax = new Vector3( -float.MaxValue );
+		PlanBricks( view, volumes, near, clipRange, camera, forward, view.WorldToViewRotation * projection );
 
-		// A world box's corners in froxels, through the froxel rays and the fog's square root slices; one behind the near plane could be anywhere
-		void GrowFroxels( Vector3 worldMin, Vector3 worldMax )
-		{
-			for ( int c = 0; c < 8; c++ )
-			{
-				var point = new Vector3( (c & 1) != 0 ? worldMax.x : worldMin.x, (c & 2) != 0 ? worldMax.y : worldMin.y, (c & 4) != 0 ? worldMax.z : worldMin.z ) - camera;
-				var viewDepth = Vector3.Dot( point, forward );
-				var froxel = new Vector3( width, height, 0 );
-				var behind = viewDepth < near;
-				if ( !behind )
-				{
-					var clip = cameraToProjection.Transform( new Vector4( point, 1.0f ) );
-					behind = clip.w <= 0.0f;
-					if ( !behind )
-					{
-						var invW = 0.5f / clip.w;
-						froxel = new( (clip.x * invW + 0.5f) * width, (clip.y * invW + 0.5f) * height, MathF.Sqrt( (viewDepth - near) / clipRange ) * depth );
-					}
-				}
-				froxelMin = Vector3.Min( froxelMin, behind ? Vector3.Zero : froxel );
-				froxelMax = Vector3.Max( froxelMax, froxel );
-			}
-		}
-		var frustum = view.Frustum;
-		fixed ( Constants* c = &constants )
-			for ( int i = 0; i < volumes.Count && count < MaxVolumes; i++ )
-			{
-				var volume = volumes[i];
-				var localToWorld = Matrix.CreateRotation( volume.Transform.Rotation ) * Matrix.CreateTranslation( volume.Transform.Position );
-				var bounds = volume.Bounds;
-				TransformBox( localToWorld, bounds.Mins, bounds.Maxs, out var worldMin, out var worldMax );
-				if ( !frustum.Intersects( (worldMin + worldMax) * 0.5f, (worldMax - worldMin) * 0.5f ) ) continue;
-
-				var worldToVolume = localToWorld.Inverted.Transpose();
-				var color = volume.Color;
-
-				Set4( c->BoxMin, count, new( bounds.Mins, volume.Spherical ? 1.0f : 0.0f ) );
-				Set4( c->BoxMax, count, new( bounds.Maxs, volume.Strength ) );
-				Set4( c->BoxColorExponent, count, new( color.r, color.g, color.b, volume.Exponent ) );
-				*(Matrix*)(c->BoxWorldToVolume + count * 16) = worldToVolume;
-				count++;
-
-				GrowFroxels( worldMin, worldMax );
-			}
-		constants.NumFogVolumeBoundingBoxes[0] = count;
-
-		// One froxel wider each way for the TAA neighbourhood, two further back for the depth jitter. With no volumes min ends past max: nothing's lit
-		constants.FroxelMin[0] = Froxel( MathF.Floor( froxelMin.x ) - 1, width );
-		constants.FroxelMin[1] = Froxel( MathF.Floor( froxelMin.y ) - 1, height );
-		constants.FroxelMin[2] = Froxel( MathF.Floor( froxelMin.z ) - 1, depth );
-		constants.FroxelMax[0] = Froxel( MathF.Ceiling( froxelMax.x ) + 1, width );
-		constants.FroxelMax[1] = Froxel( MathF.Ceiling( froxelMax.y ) + 1, height );
-		constants.FroxelMax[2] = Froxel( MathF.Ceiling( froxelMax.z ) + 2, depth );
+		// The brick planner expands each volume for jitter and for the temporal filter's guard cells.
 		litFroxels = new( constants.FroxelMax[0] - constants.FroxelMin[0], constants.FroxelMax[1] - constants.FroxelMin[1], constants.FroxelMax[2] - constants.FroxelMin[2] );
 
 		var fadeStart = fadeInStart < 0.0f ? fadeInEnd + fadeInStart : fadeInStart;
@@ -440,7 +467,95 @@ internal sealed class VolumetricFog : IDisposable
 		constants.OoWidthHeightDepth = new( 1.0f / width, 1.0f / height, 1.0f / depth, 0.0f );
 	}
 
-	static unsafe void Set4( float* array, int index, Vector4 value ) => *(Vector4*)(array + index * 4) = value;
+	unsafe void PlanBricks( RenderView view, List<FogVolume> volumes, float near, float range, Vector3 camera, Vector3 forward, in Matrix projection )
+	{
+		visibleVolumes.Clear();
+		coverage.Clear();
+		var brickSize = new Vector3Int( (width + BrickSize - 1) / BrickSize, (height + BrickSize - 1) / BrickSize, (depth + BrickSize - 1) / BrickSize );
+		int binCount = brickSize.x * brickSize.y * brickSize.z;
+		if ( brickCursors.Length < binCount ) Array.Resize( ref brickCursors, binCount );
+		Array.Clear( brickCursors, 0, binCount );
+
+		Vector3Int first = Size, end = default;
+		var frustum = view.Frustum;
+		foreach ( var volume in volumes )
+		{
+			var bounds = volume.Bounds;
+			var size = bounds.Maxs - bounds.Mins;
+			if ( !(volume.Strength > 0) || size.x <= 0 || size.y <= 0 || size.z <= 0 ) continue;
+			var localToWorld = Matrix.CreateRotation( volume.Transform.Rotation ) * Matrix.CreateTranslation( volume.Transform.Position );
+			TransformBox( localToWorld, bounds.Mins, bounds.Maxs, out var worldMin, out var worldMax );
+			var center = (worldMin + worldMax) * 0.5f;
+			var extents = (worldMax - worldMin) * 0.5f;
+			var viewDepth = Vector3.Dot( center - camera, forward );
+			var depthExtent = Vector3.Dot( extents, forward.Abs() );
+			if ( viewDepth + depthExtent <= 0 || viewDepth - depthExtent >= farClip || !frustum.Intersects( center, extents ) ) continue;
+
+			var low = new Vector2( float.MaxValue );
+			var high = new Vector2( -float.MaxValue );
+			for ( int c = 0; c < 8; c++ )
+			{
+				var point = new Vector3( (c & 1) != 0 ? worldMax.x : worldMin.x, (c & 2) != 0 ? worldMax.y : worldMin.y, (c & 4) != 0 ? worldMax.z : worldMin.z ) - camera;
+				var clip = projection.Transform( new Vector4( point, 1.0f ) );
+				if ( clip.w <= 0 )
+				{
+					low = Vector2.Zero;
+					high = new( width, height );
+					break;
+				}
+				var uv = new Vector2( (0.5f + 0.5f * clip.x / clip.w) * width, (0.5f + 0.5f * clip.y / clip.w) * height );
+				low = Vector2.Min( low, uv );
+				high = Vector2.Max( high, uv );
+			}
+
+			float minZ = MathF.Sqrt( MathF.Max( 0, (viewDepth - depthExtent - near) / range ) ) * depth;
+			float maxZ = MathF.Sqrt( MathF.Max( 0, (viewDepth + depthExtent - near) / range ) ) * depth;
+			var min = new Vector3Int( Froxel( MathF.Floor( low.x ) - 1, width ), Froxel( MathF.Floor( low.y ) - 1, height ), Froxel( MathF.Floor( minZ ) - 1, depth ) );
+			var max = new Vector3Int( Froxel( MathF.Ceiling( high.x ) + 1, width ), Froxel( MathF.Ceiling( high.y ) + 1, height ), Froxel( MathF.Ceiling( maxZ ) + 2, depth ) );
+			if ( min.x >= max.x || min.y >= max.y || min.z >= max.z ) continue;
+
+			first = new( Math.Min( first.x, min.x ), Math.Min( first.y, min.y ), Math.Min( first.z, min.z ) );
+			end = new( Math.Max( end.x, max.x ), Math.Max( end.y, max.y ), Math.Max( end.z, max.z ) );
+
+			var color = volume.Color;
+			visibleVolumes.Add( new( localToWorld.Inverted.Transpose(), new( bounds.Mins, volume.Spherical ? 1 : 0 ),
+				new( bounds.Maxs, volume.Strength ), new( color.r, color.g, color.b, volume.Exponent ) ) );
+			var lo = new Vector3Int( min.x / BrickSize, min.y / BrickSize, min.z / BrickSize );
+			var hi = new Vector3Int( (max.x - 1) / BrickSize, (max.y - 1) / BrickSize, (max.z - 1) / BrickSize );
+			coverage.Add( new( lo, hi ) );
+			for ( int z = lo.z; z <= hi.z; ++z )
+				for ( int y = lo.y; y <= hi.y; ++y )
+					for ( int x = lo.x; x <= hi.x; ++x )
+						brickCursors[(z * brickSize.y + y) * brickSize.x + x]++;
+		}
+
+		constants.FroxelMin[0] = first.x; constants.FroxelMin[1] = first.y; constants.FroxelMin[2] = first.z;
+		constants.FroxelMax[0] = end.x; constants.FroxelMax[1] = end.y; constants.FroxelMax[2] = end.z;
+		if ( visibleVolumes.Count == 0 ) return;
+
+		var words = binCount * 2;
+		for ( int bin = 0; bin < binCount; ++bin ) words += brickCursors[bin];
+		if ( brickEntries.Length < words ) Array.Resize( ref brickEntries, Math.Max( words, brickEntries.Length * 2 ) );
+		brickWords = words;
+		int at = binCount * 2;
+		for ( int bin = 0; bin < binCount; ++bin )
+		{
+			brickEntries[bin * 2] = (uint)at;
+			at += brickCursors[bin];
+			brickEntries[bin * 2 + 1] = (uint)at;
+			brickCursors[bin] = (int)brickEntries[bin * 2];
+		}
+
+		// World order is the tie break for equal volume strengths.
+		for ( int i = 0; i < coverage.Count; ++i )
+		{
+			var (lo, hi) = coverage[i];
+			for ( int z = lo.z; z <= hi.z; ++z )
+				for ( int y = lo.y; y <= hi.y; ++y )
+					for ( int x = lo.x; x <= hi.x; ++x )
+						brickEntries[brickCursors[(z * brickSize.y + y) * brickSize.x + x]++] = (uint)i;
+		}
+	}
 
 	static int Froxel( float froxel, int size ) => (int)Math.Clamp( froxel, 0, size );
 

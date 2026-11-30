@@ -57,12 +57,6 @@ Mode( Default );
 
 		float4		g_vFogFadeInScaleBias;
 	
-		int4		g_nNumFogVolumeBoundingBoxes;
-		float4		g_vFogVolumeBoundingBoxMin[128]; 	// Spherical on .w
-		float4		g_vFogVolumeBoundingBoxMax[128];	// Fog strength on .w
-		float4		g_vFogVolumeBoundingBoxColorExponent[128];
-		float4x4   	g_matFogVolumeBoundingBoxWorldToVolume[128];
-
 		uint4		g_nVolFogWidthHeightDepth;
 		float4		g_vOoVogFogWidthHeightDepth;
 
@@ -120,7 +114,7 @@ Mode( Default );
 	#include "sbox/light_probe_volume.slangh"
 	#include "sbox/lighting.slangh"
 	
-	DynamicCombo( D_PASS, 0..1, Sys( PC || VULKAN ) );
+	DynamicCombo( D_PASS, 0..2, Sys( PC || VULKAN ) );
 	DynamicCombo( D_ENABLE_BAKED_FOG_TEXTURE, 0..1, Sys( ALL ) );
 	DynamicCombo( D_INDIRECT_LIGHTING_FROM_IBL, 0..1, Sys( ALL ) );
 
@@ -134,6 +128,7 @@ Mode( Default );
 
 	enum FogPasses
 	{
+		DepthCutoff,
 		Lighting,
 		Integrate,
 		Last
@@ -151,6 +146,29 @@ Mode( Default );
 	RWTexture3D<lpfloat4> OutAccumulationTexture 		< Attribute( "OutAccumulationTexture" ); > ;
 	RWTexture3D<lpfloat4> OutScatteringTexture 			< Attribute( "OutScatteringTexture" ); > ;
 	RWTexture3D<lpfloat4> OutLightingTexture 			< Attribute( "OutLightingTexture" ); > ;
+	Texture2D<float> InDepthCutoff < Attribute( "InFogDepthCutoff" ); >;
+	Texture2D<float> LastDepthCutoff < Attribute( "LastFogDepthCutoff" ); >;
+	RWTexture2D<float> OutDepthCutoff < Attribute( "OutFogDepthCutoff" ); >;
+
+	struct FogVolumeData
+	{
+		float4x4 WorldToLocal;
+		float4 Mins; // .w: spherical
+		float4 Maxs; // .w: strength
+		float4 ColorExponent;
+	};
+	StructuredBuffer<FogVolumeData> FogVolumes < Attribute( "FogVolumes" ); >;
+	StructuredBuffer<uint> FogBrickEntries < Attribute( "FogBrickEntries" ); >;
+
+	uint2 FogBrickRange( uint3 froxel )
+	{
+		// Matches VolumetricFog.BrickSize. Each brick owns a [first, end) pair in the buffer header.
+		const uint size = 16;
+		uint3 i = froxel / size;
+		uint2 dimensions = ( g_nVolFogWidthHeightDepth.xy + size - 1 ) / size;
+		uint header = 2 * ( ( i.z * dimensions.y + i.y ) * dimensions.x + i.x );
+		return uint2( FogBrickEntries[header], FogBrickEntries[header + 1] );
+	}
 
 	SamplerState VolumeSampler < Filter( BILINEAR ); AddressU( CLAMP ); AddressV( CLAMP ); AddressW( CLAMP ); >;;
 
@@ -164,6 +182,8 @@ Mode( Default );
 	{
 		float3 vPositionToLightRayWs = light.GetPosition() - vPositionWs.xyz; // "L"
 		float flDistToLightSq = dot( vPositionToLightRayWs.xyz, vPositionToLightRayWs.xyz );
+		if ( flDistToLightSq <= 1e-12f )
+			return 0.0f;
 		float3 vPositionToLightDirWs = vPositionToLightRayWs * rsqrt( flDistToLightSq );
 		float flConeToDirection = dot( vPositionToLightDirWs.xyz, -light.GetDirection() ) - light.SpotLightInnerOuterConeCosines.y;
 
@@ -177,7 +197,7 @@ Mode( Default );
 		[branch]
 		if ( light.HasLightCookie() )
 		{
-			float4 vCookieSample = light.SampleLightCookie( light.GetCookieUV( vPositionWs.xyz ) );
+			float4 vCookieSample = light.SampleLightCookieAt( vPositionWs.xyz );
 			vLightColor.rgb *= vCookieSample.rgb * vCookieSample.a;
 			flSpotAtten = 1.0f;
 		}
@@ -210,33 +230,30 @@ Mode( Default );
 	// ---------------------------------------------------------------------------------------------------------------------------------------------------
 
 	// Returns rgb = tint of dominant volume at this point, a = accumulated density contribution.
-	float4 GetContributionInBoundingVolumes( float3 vWorldPos )
+	float4 GetContributionInBoundingVolumes( float3 vWorldPos, uint2 brickRange )
 	{
 		float flContribution = 0.0f;
 		float3 vTint = float3( 1.0f, 1.0f, 1.0f );
-		for ( int n = 0; n < g_nNumFogVolumeBoundingBoxes.x; n++ )
+		for ( uint n = brickRange.x; n < brickRange.y; ++n )
 		{
-			float3 vMin = g_vFogVolumeBoundingBoxMin[n].xyz;
-			float3 vMax = g_vFogVolumeBoundingBoxMax[n].xyz;
+			FogVolumeData volume = FogVolumes[FogBrickEntries[n]];
+			float3 vMin = volume.Mins.xyz;
+			float3 vMax = volume.Maxs.xyz;
+			float3 vPositionInVolumeWs = mul( float4( vWorldPos.xyz, 1.0f ), volume.WorldToLocal ).xyz;
 
-			//Transform the world position into the local space of the bounding box
-			float3 vPositionInVolumeWs = mul( float4( vWorldPos.xyz, 1.0f ),  g_matFogVolumeBoundingBoxWorldToVolume[n] ).xyz;
+			if ( any( vPositionInVolumeWs <= vMin ) || any( vPositionInVolumeWs >= vMax ) )
+				continue;
 
-			float3 vNormalizedPosInBB = saturate( ( vPositionInVolumeWs - vMin ) / ( vMax - vMin ) );
-			
-			if ( ( dot(1.f, vNormalizedPosInBB.xyz - saturate(vNormalizedPosInBB.xyz)) == 0.0f ) )
+			float3 vNormalizedPosInBB = ( vPositionInVolumeWs - vMin ) / ( vMax - vMin );
+			float3 vRelToCenter = abs( vNormalizedPosInBB * 2.0f - 1.0f );
+			float flMaxDist = volume.Mins.w == 0.0f ? max( max( vRelToCenter.x, vRelToCenter.y ), vRelToCenter.z ) : length( vRelToCenter );
+			float flFalloff = 1.0f - flMaxDist;
+			// pow( 0, 0 ) is NaN on some GPUs; samples at or beyond the boundary contribute nothing.
+			float flLocal = flFalloff > 0.0f ? pow( flFalloff, volume.ColorExponent.a ) * volume.Maxs.w : 0.0f;
+			if ( flLocal > flContribution )
 			{
-				float3 vRelToCenter = abs( vNormalizedPosInBB.xyz * 2.0f - float3( 1.0f, 1.0f, 1.0f ) );
-				float flMaxDist = g_vFogVolumeBoundingBoxMin[ n ].w == 0.0f ? max( max( vRelToCenter.x, vRelToCenter.y ), vRelToCenter.z ) : length(vRelToCenter);
-				float flFalloff = 1.0f - flMaxDist;
-				// pow( 0, 0 ) is NaN on some GPUs (AMD), froxels on or outside the volume edge contribute nothing
-				float flLocal = flFalloff > 0.0f ? pow( flFalloff, g_vFogVolumeBoundingBoxColorExponent[ n ].a ) * g_vFogVolumeBoundingBoxMax[ n ].w : 0.0f;
-				// Take tint from the volume that contributes most at this voxel - keeps the math trivial and avoids order-dependence.
-				if ( flLocal > flContribution )
-				{
-					vTint = g_vFogVolumeBoundingBoxColorExponent[ n ].rgb;
-				}
-				flContribution = max( flContribution, flLocal );
+				vTint = volume.ColorExponent.rgb;
+				flContribution = flLocal;
 			}
 		}
 		return float4( vTint, saturate( flContribution ) );
@@ -327,8 +344,28 @@ Mode( Default );
 	//
 	// ----------------------------------------------------------------------------------------------------------------
 	// Where slice z starts and where its centre is, in view depth
-	float SliceStartDepth( uint z ) { return VoxelSliceZToRealDepth( max( z - 0.5f, 0.0f ) * g_vOoVogFogWidthHeightDepth.z ); }
-	float SliceDepth( uint z ) { return VoxelSliceZToRealDepth( ( z + 0.5f ) * g_vOoVogFogWidthHeightDepth.z ); }
+	float FogSliceDepth( float z ) { return g_flNearClipPlane + g_flClipPlaneRange * z * z; }
+	float SliceStartDepth( uint z ) { return FogSliceDepth( max( z - 0.5f, 0.0f ) * g_vOoVogFogWidthHeightDepth.z ); }
+	float SliceDepth( uint z ) { return FogSliceDepth( ( z + 0.5f ) * g_vOoVogFogWidthHeightDepth.z ); }
+
+	bool BehindDepthCutoff( uint z, float depth )
+	{
+		return z > 0 && SliceStartDepth( z - 1 ) > depth;
+	}
+
+	bool WasVisible( float3 previousUVW )
+	{
+		// Reject the history if any column in its bilinear footprint omitted this depth.
+		int2 lo = int2( floor( previousUVW.xy * g_nVolFogWidthHeightDepth.xy - 0.5f ) );
+		int2 edge = int2( g_nVolFogWidthHeightDepth.xy ) - 1;
+		float cutoff = 1.0f;
+		[unroll]
+		for ( int y = 0; y < 2; ++y )
+			[unroll]
+			for ( int x = 0; x < 2; ++x )
+				cutoff = min( cutoff, LastDepthCutoff.Load( int3( clamp( lo + int2( x, y ), 0, edge ), 0 ) ) );
+		return previousUVW.z <= cutoff;
+	}
 
 	// One froxel per thread: the slices don't depend on each other, and a thread per column left too few waves to fill the GPU
 	void LightingPass( uint3 nThreadId, float flDepthMax )
@@ -348,8 +385,12 @@ Mode( Default );
 		}
 
 		// Lit up to the first slice that starts past the depth
-		if ( z > 0 && SliceStartDepth( z - 1 ) > flDepthMax )
+		if ( BehindDepthCutoff( z, flDepthMax ) )
+		{
+			// Neighbouring visible columns can sample this texel for the temporal clamp.
+			OutLightingTexture[nThreadId] = 0;
 			return;
+		}
 
 		float3 vViewOrigin, vViewVector;
 		GetViewRay( nThreadId.xy, vViewOrigin, vViewVector );
@@ -371,13 +412,18 @@ Mode( Default );
 		float3 vJitteredWorldPos = g_vViewPos.xyz + vViewOrigin + vViewVector * flJitteredDepth;
 
 		// Calculate contributions
-		float4 vVolumeContribution = GetContributionInBoundingVolumes(vJitteredWorldPos);
+		float4 vVolumeContribution = GetContributionInBoundingVolumes( vJitteredWorldPos, FogBrickRange( nThreadId ) );
 		vIncomingLightAndDensity.a = vVolumeContribution.a;
+		if ( vVolumeContribution.a <= 0.0f )
+		{
+			OutLightingTexture[nThreadId] = 0;
+			return;
+		}
 
 		// Special path for Directional light - let's change this back please 🥺
 		// A baked fog texture already holds the sun's light
 		#if ( !D_ENABLE_BAKED_FOG_TEXTURE )
-		if( g_DirectionalLightCascadeCount > 0 && g_DirectionalLightColor.w > 0.0f )
+		if ( g_DirectionalLightEnabled && g_DirectionalLightColor.w > 0.0f )
 		{
 			float flDirFogScale = g_DirectionalLightColor.w;
 			if ( flDirFogScale > 0.0f )
@@ -465,17 +511,37 @@ Mode( Default );
 		}
 	}
 
+	void StoreFlatRange( uint2 column, uint first, uint end, float4 scattering )
+	{
+		for ( uint z = first; z < end; ++z )
+		{
+			uint3 coord = uint3( column, z );
+			OutAccumulationTexture[coord] = 0;
+			OutScatteringTexture[coord] = scattering;
+		}
+	}
+
 	void IntegratePass( uint3 nThreadId, float flDepthMax )
 	{
-		uint nView = nThreadId.z;
+		uint depth = g_nVolFogWidthHeightDepth.z;
+		uint first = uint( g_vFroxelMin.z );
+		uint end = uint( g_vFroxelMax.z );
+		const float4 neutral = float4( 0, 0, 0, 1 );
+		if ( first >= end || any( int2( nThreadId.xy ) < g_vFroxelMin.xy ) || any( int2( nThreadId.xy ) >= g_vFroxelMax.xy )
+			|| BehindDepthCutoff( first, flDepthMax ) )
+		{
+			StoreFlatRange( nThreadId.xy, 0, depth, neutral );
+			return;
+		}
+		StoreFlatRange( nThreadId.xy, 0, first, neutral );
 
 		float3 vViewOrigin, vViewVector;
 		GetViewRay( nThreadId.xy, vViewOrigin, vViewVector );
 
 		float flSliceSize			= 1.0f * g_vOoVogFogWidthHeightDepth.z;
-		float flCurrentSlice		= 0.5 * g_vOoVogFogWidthHeightDepth.z;
-		float flCurrentSliceDepth	= VoxelSliceZToRealDepth( flCurrentSlice );
-		float flLastSliceDepth		= 0.0f;
+		float flCurrentSlice		= ( float( first ) + 0.5f ) * flSliceSize;
+		float flCurrentSliceDepth	= FogSliceDepth( flCurrentSlice );
+		float flLastSliceDepth		= first == 0 ? 0.0f : SliceDepth( first - 1 );
 
         float4 vCurrentColorAndDensity = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
@@ -487,7 +553,7 @@ Mode( Default );
 		float4 vBelowMin = 0.0f, vBelowMax = 0.0f;
 
 		[unroll]
-		for ( uint zSlice = 0; zSlice < g_nVolFogWidthHeightDepth.z; zSlice++ )
+		for ( uint zSlice = first; zSlice < end; ++zSlice )
         {
             const uint3 vCoord = uint3( nThreadId.x, nThreadId.y, zSlice );
 			float flCurrentDeltaDepth = ( flCurrentSliceDepth - flLastSliceDepth );
@@ -498,7 +564,8 @@ Mode( Default );
 			// Do denoising from previous frame using temporal antialiasing, only where the volumes are: there's no fog anywhere else
 			//
 			[branch]
-			if ( all( int3( vCoord ) >= g_vFroxelMin.xyz ) && all( int3( vCoord ) < g_vFroxelMax.xyz ) )
+			if ( all( int3( vCoord ) >= g_vFroxelMin.xyz ) && all( int3( vCoord ) < g_vFroxelMax.xyz )
+				&& !BehindDepthCutoff( zSlice, flDepthMax ) )
             {
 				float4 vCurrentColor = InLightingTexture[vCoord];
 
@@ -509,11 +576,14 @@ Mode( Default );
                 //
 				float4 vVoxelPos = float4( vViewOrigin + vViewVector * flCurrentSliceDepth, 1.0f );
                 vVoxelPos = mul(g_matLastViewFrustum, vVoxelPos);
-                vVoxelPos.xy /= vVoxelPos.w;
-                vVoxelPos.xyz = vVoxelPos.xyz * g_vPostWorldToFrustumScale.xyz + g_vPostWorldToFrustumBias.xyz;
-                vVoxelPos.z = FogFrustumDepthToVoxelSliceZ(vVoxelPos.z);
+				bool bHistory = g_vPostWorldToFrustumScale.w != 0.0f && vVoxelPos.w > 0.0f;
+				vVoxelPos.xy /= bHistory ? vVoxelPos.w : 1.0f;
+				vVoxelPos.xyz = vVoxelPos.xyz * g_vPostWorldToFrustumScale.xyz + g_vPostWorldToFrustumBias.xyz;
+				bHistory = bHistory && all( vVoxelPos.xyz >= 0.0f ) && all( vVoxelPos.xyz <= 1.0f );
+				bHistory = bHistory && WasVisible( vVoxelPos.xyz );
+				vVoxelPos.z = FogFrustumDepthToVoxelSliceZ( vVoxelPos.z );
 
-				float4 vPreviousColor = InAccumulationTexture.SampleLevel( VolumeSampler, vVoxelPos.xyz, 0 );
+				float4 vPreviousColor = bHistory ? InAccumulationTexture.SampleLevel( VolumeSampler, vVoxelPos.xyz, 0 ) : vCurrentColor;
 
                 //
 				// Clamp to TAA bounds using color bounding box
@@ -532,8 +602,8 @@ Mode( Default );
 				// The four corners above this froxel are the four below the next one: sample only those, and keep them
 				float4 vAboveMin, vAboveMax;
 				CornerBounds( vCenterUV.xy, vHalfTexel.xy, float( zSlice + 1 ) * g_vOoVogFogWidthHeightDepth.z, vLitMin, vLitMax, vAboveMin, vAboveMax );
-				minColor = min( vBelowMin, vAboveMin );
-				maxColor = max( vBelowMax, vAboveMax );
+				minColor = min( vCurrentColor, min( vBelowMin, vAboveMin ) );
+				maxColor = max( vCurrentColor, max( vBelowMax, vAboveMax ) );
 				vBelowMin = vAboveMin;
 				vBelowMax = vAboveMax;
 
@@ -541,7 +611,7 @@ Mode( Default );
                 vTemporalColor = clamp(vPreviousColor, minColor, maxColor);
 
 				// Let it have a few of the current samples to not overly soften it
-                vTemporalColor = lerp(vCurrentColor, vTemporalColor, 0.999f);
+				vTemporalColor = bHistory ? lerp( vCurrentColor, vTemporalColor, 0.95f ) : vCurrentColor;
 
 				// Write back to accumulation texture
 				OutAccumulationTexture[vCoord] = lpfloat4(vTemporalColor);
@@ -570,16 +640,19 @@ Mode( Default );
 				OutScatteringTexture[vCoord] = lpfloat4(min(vOutColor, 65504.0f));
 			}
 
-			// Early out if we are past the depth + next slice
-			if( flCurrentSliceDepth > flDepthMax + flCurrentDeltaDepth )
+			// Store the same integrated fog for all farther depths and invalidate an unused accumulation suffix.
+			if ( BehindDepthCutoff( zSlice + 1, flDepthMax ) || zSlice + 1 == end )
+			{
+				float4 integrated = float4( min( vCurrentColorAndDensity.rgb, 65504.0f ), saturate( exp( -vCurrentColorAndDensity.a ) ) );
+				StoreFlatRange( nThreadId.xy, zSlice + 1, depth, integrated );
 				return;
-							
+			}
 			//
 			// Move to next voxel
 			//
 			flLastSliceDepth	 = flCurrentSliceDepth;
 			flCurrentSlice		 += flSliceSize;
-			flCurrentSliceDepth	 = VoxelSliceZToRealDepth( flCurrentSlice );
+			flCurrentSliceDepth		 = FogSliceDepth( flCurrentSlice );
 		}
 	}
 
@@ -588,32 +661,34 @@ Mode( Default );
 	float GetDepthMax( uint2 nThreadId )
 	{
 		// An oblique depth mip has no screen-independent conversion from its minimum device Z.
-		if ( g_vViewDir.w != 0.0f )
+		if ( g_vViewDir.w != 0.0f || g_vNearFarClipPlaneReciprocal.w == 0.0f )
 			return g_flFarClipPlane;
 
 		// Rows run bottom to top in the froxels, top to bottom in the depth chain
 		nThreadId.y = g_nVolFogWidthHeightDepth.y - 1 - nThreadId.y;
 
-		const int nLod = 6;
 		float2 vPixelSize = g_vViewportSize * g_vOoVogFogWidthHeightDepth.xy;
-
-		// The neighbours of the edge froxels fall outside the chain's mip, whose loads read zero, the far plane, which would
-		// keep those froxels from stopping at the depth: clamp them to the edge texels
 		uint nWidth, nHeight, nMips;
+		g_tDepthChain.GetDimensions( 0, nWidth, nHeight, nMips );
+		int nLod = min( max( 6, int( ceil( log2( max( 2.0f * max( vPixelSize.x, vPixelSize.y ), 1.0f ) ) ) ) ), int( nMips ) - 1 );
+		if ( nLod < 0 )
+			return g_flFarClipPlane;
 		g_tDepthChain.GetDimensions( nLod, nWidth, nHeight, nMips );
+		// A floor-sized mip can omit the last pixels of a non-power-of-two viewport.
+		// Don't turn their unconstrained depth into a cutoff from the neighbouring texel.
+		float2 footprintEnd = ( nThreadId + 1.5f ) * vPixelSize;
+		float2 represented = float2( nWidth, nHeight ) * ( 1 << nLod );
+		if ( any( min( footprintEnd, g_vViewportSize ) > represented ) )
+			return g_flFarClipPlane;
 
-		// Pixel size + bilinearity doesn't match the power of two in the depth chain, sample a few neighbors, we just want far value
-		float flDepthMax = 0.0f;
-		[unroll]
-		for ( int i = 0; i < 4; i++ )
-		{
-			float2 vOffset = float2( ( i & 1 ) ? 1 : -1, ( i & 2 ) ? 1 : -1 );
-			int2 vTexel = clamp( int2( floor( ( nThreadId * vPixelSize + vOffset * vPixelSize ) / ( 1 << nLod ) ) ), 0, int2( nWidth, nHeight ) - 1 );
-			float flProjectedDepth = g_tDepthChain.Load( int3( vTexel, nLod ) ).x;
-			flDepthMax = max( flDepthMax, Depth::Linearize( Depth::Normalize( flProjectedDepth ) ) );
-		}
-
-		return flDepthMax;
+		int2 edge = int2( nWidth, nHeight ) - 1;
+		int2 lo = clamp( int2( floor( ( nThreadId - 0.5f ) * vPixelSize / ( 1 << nLod ) ) ), 0, edge );
+		int2 hi = clamp( int2( floor( footprintEnd / ( 1 << nLod ) ) ), 0, edge );
+		float farthest = g_tDepthChain.Load( int3( lo, nLod ) ).x;
+		for ( int y = lo.y; y <= hi.y; ++y )
+			for ( int x = lo.x; x <= hi.x; ++x )
+				farthest = min( farthest, g_tDepthChain.Load( int3( x, y, nLod ) ).x );
+		return Depth::Linearize( Depth::Normalize( farthest ) );
 	}
 	//------------------------------------------------------------------------------------------------------------------------------
         
@@ -631,7 +706,15 @@ Mode( Default );
 		if( nThreadId.x >= g_nVolFogWidthHeightDepth.x || nThreadId.y >= g_nVolFogWidthHeightDepth.y )
 			return;
 
-		float flDepthMax = GetDepthMax( nThreadId.xy );
+		if ( D_PASS == FogPasses::DepthCutoff )
+		{
+			float depth = GetDepthMax( nThreadId.xy );
+			OutDepthCutoff[nThreadId.xy] = saturate( ( depth - g_flNearClipPlane ) / g_flClipPlaneRange );
+			return;
+		}
+
+		float cutoff = InDepthCutoff.Load( int3( nThreadId.xy, 0 ) );
+		float flDepthMax = g_flNearClipPlane + cutoff * g_flClipPlaneRange;
 
 		if ( D_PASS == FogPasses::Lighting)
 			LightingPass( nThreadId, flDepthMax );

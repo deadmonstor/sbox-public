@@ -20,6 +20,8 @@ float FogFrustumDepthToVoxelSliceZ( float flDepth ) { return sqrt( max( 0, flDep
 float3 GetVoxelInCurrentEyeFrustum( float3 vPositionWS, float2 vPositionSs )
 {
 	float4 p = mul( g_mVolFogFromWorld[0], float4( vPositionWS, 1.0f ) );
+	if ( p.w <= 0.0f )
+		return float3( -1, -1, 0 );
 	p.xy /= p.w;
 	float depth = g_vVolFogPostWorldToFrustumScale.w == 1.0f ? p.z : p.w;
 	p.xyz = float3( p.xy, depth ) * g_vVolFogPostWorldToFrustumScale.xyz + g_vVolFogPostWorldToFrustumBias.xyz;
@@ -29,7 +31,11 @@ float3 GetVoxelInCurrentEyeFrustum( float3 vPositionWS, float2 vPositionSs )
 
 float4 CalculateVolumetricFog( float3 vPositionWs, float2 vPositionSs )
 {
-	return Tex3DS( g_tFogVolume, g_sTrilinearClamp, GetVoxelInCurrentEyeFrustum( vPositionWs, vPositionSs ) );
+	float3 uvw = GetVoxelInCurrentEyeFrustum( vPositionWs, vPositionSs );
+	// The last integrated volume may not cover the current view. Don't stretch its edge into the uncovered pixels.
+	if ( any( uvw.xy < 0.0f ) || any( uvw.xy > 1.0f ) )
+		return float4( 0, 0, 0, 1 );
+	return Tex3DS( g_tFogVolume, g_sTrilinearClamp, uvw );
 }
 
 /// A colour seen through the fog in front of it.
@@ -44,14 +50,14 @@ float3 ApplyVolumetricFog( float3 vColor, float3 vPositionWs, float2 vPositionSs
 float GetVolumetricFogInfluence( float3 vPositionWs, float2 vPositionSs )
 {
 	if ( !g_bVolumetricFogEnabled ) return 1.0f;
-	return g_tFogVolume.Sample( g_sTrilinearClamp, GetVoxelInCurrentEyeFrustum( vPositionWs, vPositionSs ) ).a;
+	return CalculateVolumetricFog( vPositionWs, vPositionSs ).a;
 }
 
 /// The transmittance, reduced where the fog is lit (for translucent alpha); 1 without fog.
 float GetVolumetricFogAlphaBias( float3 vPositionWs, float2 vPositionSs )
 {
 	if ( !g_bVolumetricFogEnabled ) return 1.0f;
-	float4 fog = g_tFogVolume.Sample( g_sTrilinearClamp, GetVoxelInCurrentEyeFrustum( vPositionWs, vPositionSs ) );
+	float4 fog = CalculateVolumetricFog( vPositionWs, vPositionSs );
 	return saturate( 1.0 - dot( fog.rgb, float3( 64, 64, 64 ) ) ) * fog.a;
 }
 

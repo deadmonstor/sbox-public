@@ -29,6 +29,7 @@ float3 g_fogCubemapTint < Attribute( "CubemapFogColor" ); Default3( 1.0f, 1.0f, 
 // The light binner selects the sun after camera fog has been packed.
 float3 FogSunColor < Attribute( "FogSunColor" ); Default3( 0, 0, 0 ); >;
 float3 FogSunDirection < Attribute( "FogSunDirection" ); Default3( 0, 0, 0 ); >;
+float3 FogWorldUp < Attribute( "FogWorldUp" ); Default3( 0, 0, 1 ); >;
 
 // Camera fog: FogConstants' block of the view's environment, laid out as Sandbox.Rendering.FogConstants
 #include "sbox/view_environment.slangh"
@@ -38,14 +39,24 @@ float3 FogSunDirection < Attribute( "FogSunDirection" ); Default3( 0, 0, 0 ); >;
 /// </summary>
 struct Fog
 {
+	static float HorizontalDistanceSquared( float3 ray )
+	{
+		float height = dot( ray, FogWorldUp );
+		return max( 0.0f, dot( ray, ray ) - height * height );
+	}
+
 	/// <summary>
 	/// Evaluate the cubemap fog amount before opacity clamping and mip selection.
 	/// </summary>
 	static float CalculateCubemapAmount( float3 worldPosition, float3 ray )
 	{
 		float distance = length( ray );
-		float amount = pow( max( 0, distance * g_flCubeFogScale + g_flCubeFogOffset ), g_flCubeFogExponent );
-		return max( amount, pow( max( 0, worldPosition.z * g_flCubeFogHeightScale + g_flCubeFogHeightOffset ), g_flCubeFogHeightExponent ) );
+		float ramp = g_flCubeFogScale == 0.0f
+			? step( -g_flCubeFogOffset, distance )
+			: max( 0.0f, distance * g_flCubeFogScale + g_flCubeFogOffset );
+		float amount = pow( ramp, g_flCubeFogExponent );
+		float height = dot( worldPosition, FogWorldUp );
+		return max( amount, pow( max( 0, height * g_flCubeFogHeightScale + g_flCubeFogHeightOffset ), g_flCubeFogHeightExponent ) );
 	}
 
 	/// <summary>
@@ -61,9 +72,14 @@ struct Fog
 	/// </summary>
 	static float4 CalculateGradient( float3 worldPosition, float3 ray )
 	{
-		float2 distanceAndHeight = float2( length( ray.xy ), worldPosition.z );
-
-		float2 range = saturate( g_vGradientFogBiasAndScale.xy + g_vGradientFogBiasAndScale.zw * distanceAndHeight );
+		float distance = sqrt( HorizontalDistanceSquared( ray ) );
+		float height = dot( worldPosition, FogWorldUp );
+		float4 ramp = g_vGradientFogBiasAndScale;
+		float2 range = saturate( ramp.xy + ramp.zw * float2( distance, height ) );
+		if ( ramp.z == 0.0f )
+			range.x = step( -ramp.x, distance );
+		if ( ramp.w == 0.0f )
+			range.y = 1.0f - step( -ramp.y, height );
 		float heightOpacity = pow( range.y, m_vGradientFogExponents.y );
 		float opacity = pow( range.x, m_vGradientFogExponents.x ) * heightOpacity * g_vGradientFogColor_Opacity.w;
 		return float4( g_vGradientFogColor_Opacity.rgb, opacity );
@@ -75,8 +91,9 @@ struct Fog
 	/// </summary>
 	static bool GradientAffects( float3 worldPosition, float3 ray )
 	{
-		return dot( ray.xy, ray.xy ) > g_vGradientFogCullingParams.x
-			&& worldPosition.z < g_vGradientFogCullingParams.y;
+		float distanceSq = HorizontalDistanceSquared( ray );
+		return ( g_vGradientFogBiasAndScale.z == 0.0f ? distanceSq >= g_vGradientFogCullingParams.x : distanceSq > g_vGradientFogCullingParams.x )
+			&& dot( worldPosition, FogWorldUp ) < g_vGradientFogCullingParams.y;
 	}
 
 	/// <summary>
@@ -100,8 +117,9 @@ struct Fog
 	/// </summary>
 	static bool CubemapAffects( float3 worldPosition, float3 ray )
 	{
-		return dot( ray, ray ) > g_vCubeFogCullingParams.x
-			|| worldPosition.z > g_vCubeFogCullingParams.y;
+		float distanceSq = dot( ray, ray );
+		return ( g_flCubeFogScale == 0.0f ? distanceSq >= g_vCubeFogCullingParams.x : distanceSq > g_vCubeFogCullingParams.x )
+			|| dot( worldPosition, FogWorldUp ) > g_vCubeFogCullingParams.y;
 	}
 
 	/// <summary>
@@ -142,8 +160,8 @@ struct Fog
 		else
 		{
 			float range = FogDistance.y - FogDistance.x;
-			float inverseRange = range != 0 ? rcp( range ) : 1000;
-			opacity = pow( saturate( ( distance - FogDistance.x ) * inverseRange ), FogDistance.z );
+			float ramp = range != 0.0f ? saturate( ( distance - FogDistance.x ) / range ) : step( FogDistance.x, distance );
+			opacity = pow( ramp, FogDistance.z );
 		}
 
 		return min( opacity, FogControl.y ) * FogLayerParams.x;
@@ -173,7 +191,7 @@ struct Fog
 	static float CalculateOpacity( float3 origin, float3 ray )
 	{
 		float distanceOpacity = CalculateDistanceOpacity( ray );
-		float heightOpacity = CalculateHeightOpacity( origin.z + ray.z );
+		float heightOpacity = CalculateHeightOpacity( dot( origin + ray, FogWorldUp ) );
 		return ( distanceOpacity + heightOpacity * ( 1 - distanceOpacity ) ) * FogOpacityScale;
 	}
 
@@ -243,7 +261,7 @@ struct Fog
 		}
 
 		float distanceOpacity = CalculateDistanceOpacity( ray );
-		float heightOpacity = CalculateHeightOpacity( origin.z + ray.z );
+		float heightOpacity = CalculateHeightOpacity( dot( origin + ray, FogWorldUp ) );
 		float opacity = distanceOpacity + heightOpacity * ( 1 - distanceOpacity );
 
 		if ( opacity <= 0 )
