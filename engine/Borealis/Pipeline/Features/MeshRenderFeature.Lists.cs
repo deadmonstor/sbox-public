@@ -78,6 +78,7 @@ internal sealed partial class MeshRenderFeature
 	/// The lists a translucent layer copies the frame for, when something in them reads it (<see cref="ListDefinition.CopiesFrameBuffer"/>).
 	/// </summary>
 	internal static readonly MeshRuns FrameBufferCopyingLists = ListsWhere( static list => list.CopiesFrameBuffer );
+	static readonly MeshRuns TranslucentFrameBufferLists = ListsWhere( static list => list.CopiesFrameBuffer && list.Draws != DrawFilter.Opaque );
 
 	// Compute only the sort keys an object's lists need.
 	static readonly MeshRuns BatchedLists = ListsWhere( static list => list.Sort == ListSort.Batched );
@@ -112,6 +113,18 @@ internal sealed partial class MeshRenderFeature
 			case LayerMatch.OverlayWithoutDepth: return shadow ? 0 : MeshRuns.OverlayWithoutDepth;
 			case LayerMatch.ToolOverlay: return shadow ? 0 : MeshRuns.ToolOverlay;
 			case LayerMatch.ToolScreenOverlay: return shadow ? 0 : MeshRuns.ToolScreenOverlay;
+			case LayerMatch.ViewModel:
+				{
+					if ( shadow || obj.Tint.a < 1 ) return 0;
+					MeshRuns viewmodel = 0;
+					if ( obj.DrawsOpaque && blend != MeshBlend.Translucent )
+						viewmodel |= obj.DepthPrepass ? MeshRuns.OverlayPrepass | MeshRuns.OverlayOpaque : MeshRuns.OverlayOpaque;
+					if ( obj.DrawsTranslucent && blend != MeshBlend.Opaque )
+						viewmodel |= MeshRuns.OverlayTranslucent;
+					if ( obj.WantsFrameBufferCopy && (viewmodel & FrameBufferCopyingLists) != 0 )
+						viewmodel |= MeshRuns.Refraction;
+					return viewmodel;
+				}
 			default: return 0;
 		}
 
@@ -147,8 +160,9 @@ internal sealed partial class MeshRenderFeature
 		if ( obj.Decal ) runs |= MeshRuns.Decal;
 		if ( obj.AfterUI ) runs |= MeshRuns.AfterUI;
 
-		// Refraction depth includes only unfaded translucent readers.
-		if ( obj.WantsFrameBufferCopy && translucent && !faded ) runs |= MeshRuns.Refraction;
+		// A mixed bin's opaque-only frame-copy lists don't emit its translucent draws.
+		var colorReaders = blend == MeshBlend.Partial ? TranslucentFrameBufferLists : FrameBufferCopyingLists;
+		if ( obj.WantsFrameBufferCopy && translucent && !faded && (runs & colorReaders) != 0 ) runs |= MeshRuns.Refraction;
 
 		return runs;
 	}
@@ -167,6 +181,9 @@ internal sealed partial class MeshRenderFeature
 			case LayerMatch.OverlayWithoutDepth: return shadow ? 0 : MeshRuns.OverlayWithoutDepth;
 			case LayerMatch.ToolOverlay: return shadow ? 0 : MeshRuns.ToolOverlay;
 			case LayerMatch.ToolScreenOverlay: return shadow ? 0 : MeshRuns.ToolScreenOverlay;
+			case LayerMatch.ViewModel:
+				if ( shadow ) return 0;
+				return obj.IsOpaque ? MeshRuns.OverlayOpaque : MeshRuns.OverlayTranslucent | (obj.WantsFrameBufferCopy ? MeshRuns.Refraction : 0);
 			default: return 0;
 		}
 
@@ -180,8 +197,8 @@ internal sealed partial class MeshRenderFeature
 		if ( obj.Bloom ) runs |= MeshRuns.Bloom;
 		if ( obj.AfterUI ) runs |= MeshRuns.AfterUI;
 
-		// Native's refraction stencil takes translucent frame-copy readers, including custom objects.
-		if ( obj.WantsFrameBufferCopy && !opaque ) runs |= MeshRuns.Refraction;
+		// Custom objects can read in the same game, overlay and after-UI layers as meshes.
+		if ( obj.WantsFrameBufferCopy && !opaque && (runs & FrameBufferCopyingLists) != 0 ) runs |= MeshRuns.Refraction;
 		return runs;
 	}
 

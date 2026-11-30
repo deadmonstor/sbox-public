@@ -16,36 +16,39 @@ internal static unsafe class MeshletBuilder
 	/// </summary>
 	public static MeshletSet Build( ReadOnlySpan<uint> indices, Func<int, V3> position, int baseVertex, MeshletConfig config, bool pooled = false, ScratchPools scratch = null )
 	{
+		if ( indices.IsEmpty || !MeshOptimizer.Available ) return null;
+		scratch ??= ScratchPools.Shared;
+		using var remap = VertexRemap.Make( indices, scratch );
+		var positions = scratch.Rent<V3>( remap.Count );
+		try
+		{
+			for ( int v = 0; v < remap.Count; v++ ) positions[v] = position( baseVertex + (int)remap.Source( (uint)v ) );
+			return Build( indices, positions.AsSpan( 0, remap.Count ), remap, config, pooled, scratch );
+		}
+		finally
+		{
+			scratch.Return( positions );
+		}
+	}
+
+	internal static MeshletSet Build( ReadOnlySpan<uint> indices, ReadOnlySpan<V3> positions, in VertexRemap remap, MeshletConfig config, bool pooled, ScratchPools scratch )
+	{
 		// meshoptimizer is built without its asserts: what it would assert is checked here
 		if ( config.MaxVertices is < 3 or > 256 || config.MaxTriangles is < 4 or > 252 || config.MaxTriangles % 4 != 0 )
 			throw new ArgumentOutOfRangeException( nameof( config ), config, "3-256 vertices and 4-252 triangles, a multiple of 4: meshoptimizer's limits and a meshlet record's" );
 		if ( indices.Length % 3 != 0 ) throw new ArgumentException( "Not whole triangles", nameof( indices ) );
 		var count = indices.Length;
 		if ( count == 0 || !MeshOptimizer.Available ) return null;
-		scratch ??= ScratchPools.Shared;
-
-		// The range's vertices, from the lowest index it uses
-		uint min = uint.MaxValue, max = 0;
-		for ( int k = 0; k < count; k++ )
-		{
-			min = Math.Min( min, indices[k] );
-			max = Math.Max( max, indices[k] );
-		}
-
-		// Scratch from the pools (a map's thousands of ranges made hundreds of MiB of garbage a load); only the
-		// result's arrays are new
-		var vertexCount = (int)(max - min + 1);
+		var vertexCount = remap.Count;
 		var bound = (int)MeshOptimizer.BuildMeshletsBound( (nuint)count, (nuint)config.MaxVertices, (nuint)config.MaxTriangles );
 		var triangleBytes = checked(count + 3 * Math.Min( bound, count / 3 ));
-		var positions = scratch.Rent<V3>( vertexCount );
 		var local = scratch.Rent<uint>( count );
 		var meshlets = scratch.Rent<MeshOptimizer.Meshlet>( bound );
 		var meshletVertices = scratch.Rent<uint>( count );
 		var meshletTriangles = scratch.Rent<byte>( triangleBytes );
 		try
 		{
-			for ( int v = 0; v < vertexCount; v++ ) positions[v] = position( baseVertex + (int)min + v );
-			for ( int k = 0; k < count; k++ ) local[k] = indices[k] - min;
+			for ( int k = 0; k < count; k++ ) local[k] = (uint)remap.Local( indices[k] );
 
 			int built;
 			fixed ( MeshOptimizer.Meshlet* m = meshlets )
@@ -66,12 +69,12 @@ internal static unsafe class MeshletBuilder
 				var hi = new V3( float.MinValue );
 				for ( int k = 0; k < meshlet.VertexCount; k++ )
 				{
-					var p = positions[meshletVertices[meshlet.VertexOffset + k]];
+					var p = positions[(int)meshletVertices[meshlet.VertexOffset + k]];
 					lo = V3.Min( lo, p );
 					hi = V3.Max( hi, p );
 				}
 
-				for ( int k = 0; k < meshlet.TriangleCount * 3; k++ ) ordered[next * 3 + k] = meshletVertices[meshlet.VertexOffset + meshletTriangles[meshlet.TriangleOffset + k]] + min;
+				for ( int k = 0; k < meshlet.TriangleCount * 3; k++ ) ordered[next * 3 + k] = remap.Source( meshletVertices[meshlet.VertexOffset + meshletTriangles[meshlet.TriangleOffset + k]] );
 				records[i] = new MeshletRecord { Center = (lo + hi) * 0.5f, Extents = (hi - lo) * 0.5f, FirstTriangle = (uint)next, TriangleCount = meshlet.TriangleCount };
 				next += (int)meshlet.TriangleCount;
 			}
@@ -83,7 +86,6 @@ internal static unsafe class MeshletBuilder
 		}
 		finally
 		{
-			scratch.Return( positions );
 			scratch.Return( local );
 			scratch.Return( meshlets );
 			scratch.Return( meshletVertices );
@@ -92,7 +94,7 @@ internal static unsafe class MeshletBuilder
 	}
 
 	/// <summary>
-	/// The cut <see cref="Borealis.Source2.Models.MeshletCooker"/> cooks compiled meshes with: what <see cref="Build"/> makes of a
+	/// The cut <see cref="Borealis.Source2.Models.MeshletCooker"/> cooks compiled meshes with: what the builder makes of a
 	/// range, as the resource compiler makes it (<c>compilemeshlets.cpp</c>).
 	/// </summary>
 	public static Borealis.Source2.Models.MeshletCut Cut( MeshletConfig config ) => ( indices, position, baseVertex ) =>

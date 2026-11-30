@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Range = Borealis.Backend.Meshlets.MeshletStore.Range;
@@ -41,7 +42,7 @@ internal sealed class LodStore : IDisposable
 	/// <summary>Bytes of a view's levels: a byte per aggregate visibility fragment (level, last direction, changed before).</summary>
 	public const int StateSliceBytes = GpuDrivenTables.FrameVisibilityFragmentBase;
 
-	const uint CacheMagic = 0x53444F4C, CacheVersion = 7;
+	const uint CacheMagic = 0x53444F4C, CacheVersion = 9;
 	const int CounterRing = 4;
 
 	readonly Device gpu;
@@ -76,7 +77,7 @@ internal sealed class LodStore : IDisposable
 	/// <summary>Bytes this frame may upload, by itself: its share of a device's <see cref="Backend.UploadBudget"/>.</summary>
 	internal long UploadBudget => Loading ? Math.Max( LoadingUploadBytes, FrameUploadBytes ) : FrameUploadBytes;
 
-	enum Phase { Building, Built, Published, None }
+	enum Phase { Building, Built, Dormant, Published, None }
 
 	sealed class Entry
 	{
@@ -99,6 +100,8 @@ internal sealed class LodStore : IDisposable
 
 		/// <summary>Cooked levels' own index buffers, with their meshlets, for the levels' meshlet requests; null when made here.</summary>
 		public Borealis.Source2.Models.MeshIndexBuffer[] LevelBuffers;
+		public LinkedListNode<Entry> DepthNode;
+		public long Bytes;
 	}
 
 	/// <summary>
@@ -171,27 +174,24 @@ internal sealed class LodStore : IDisposable
 	/// range's are published, rather than the freed range's levels' draw records. A range built but asked for only by depth
 	/// passes is never placed (no colour pass draws it: <see cref="Request"/>), so it's dropped with its staging rather than
 	/// waited for.
+	/// When <paramref name="retirePublished"/> is false, published GPU payloads must also be left alone.
 	/// </summary>
-	public bool TryForgetPage( int slot )
+	public bool TryForgetPage( int slot, bool retirePublished )
 	{
 		lock ( gate )
 		{
 			foreach ( var (range, entry) in entries )
 			{
-				if ( range.PageSlot == slot && (entry.State is Phase.Building || entry.State is Phase.Built && entry.Color) ) return false;
-			}
-
-			for ( int i = ready.Count - 1; i >= 0; i-- )
-			{
-				var entry = ready[i];
-				if ( entry.Range.PageSlot != slot ) continue;
-				FreeStaging( entry );
-				ready.RemoveAt( i );
+				if ( range.PageSlot != slot ) continue;
+				if ( entry.State is Phase.Building || (entry.State is Phase.Built && entry.Color)
+					|| (!retirePublished && entry.State == Phase.Published) ) return false;
 			}
 
 			foreach ( var range in entries.Keys.Where( r => r.PageSlot == slot ).ToList() )
 			{
-				if ( !entries.Remove( range, out var entry ) || entry.State != Phase.Published ) continue;
+				if ( !entries.Remove( range, out var entry ) ) continue;
+				ForgetDepth( entry );
+				if ( entry.State != Phase.Published ) continue;
 				foreach ( var draw in entry.Draws ) records.Enqueue( (draw, noLevels) );
 				mayShrink = true;
 			}
@@ -202,12 +202,53 @@ internal sealed class LodStore : IDisposable
 		}
 	}
 
+	/// <summary>Forget the LODs of a retired base allocation, including meshlet payloads of its generated levels.</summary>
+	internal bool TryForgetIndexRange( in MeshletStore.IndexInterval interval )
+	{
+		lock ( gate )
+		{
+			var complete = true;
+			foreach ( var (range, entry) in entries )
+			{
+				if ( !interval.Contains( range ) ) continue;
+				if ( entry.State is Phase.Building || entry.State is Phase.Built && entry.Color )
+				{
+					complete = false;
+					continue;
+				}
+				if ( entry.State == Phase.Published )
+				{
+					var levelsReady = true;
+					foreach ( var (first, count) in entry.Placed )
+						levelsReady &= Meshlets?.TryForgetIndexRange( new( interval.Slot, first, count ) ) ?? true;
+					if ( !levelsReady )
+					{
+						complete = false;
+						continue;
+					}
+					foreach ( var draw in entry.Draws ) records.Enqueue( (draw, noLevels) );
+					foreach ( var (first, count) in entry.Placed ) levelRanges.Remove( new( interval.Slot, first, count, range.BaseVertex ) );
+					mayShrink = true;
+				}
+				ForgetDepth( entry );
+				entries.Remove( range );
+				publishVersion++;
+			}
+			foreach ( var (range, _) in waitingDraws )
+				if ( interval.Contains( range ) ) waitingDraws.Remove( range );
+			return complete;
+		}
+	}
+
 	readonly object gate = new();
 	readonly Dictionary<Range, Entry> entries = new();
 	readonly Dictionary<Range, List<uint>> waitingDraws = new();
 	readonly HashSet<Range> levelRanges = new();
 	readonly ConcurrentQueue<Entry> built = new();
-	readonly List<Entry> ready = new();
+	readonly Queue<Entry> ready = new();
+	readonly LinkedList<Entry> depthBuilt = new();
+	const long MaxDepthBytes = 64L << 20;
+	long depthBytes;
 	readonly ConcurrentQueue<(uint Draw, uint[] Record)> records = new();
 
 	// Where ranges build: at most the store's threads at once, the rest queued here rather than each holding a thread pool
@@ -322,6 +363,15 @@ internal sealed class LodStore : IDisposable
 		}
 	}
 
+	readonly List<(long First, int Count)> reusedFragments = new();
+
+	/// <summary>Clear bytes reserved by a released visibility run before another owner may use them. Reservations are word-aligned.</summary>
+	internal void ForgetFragments( uint first, int count )
+	{
+		if ( first >= StateSliceBytes ) return;
+		reusedFragments.Add( (first, Math.Min( count, StateSliceBytes - (int)first )) );
+	}
+
 	/// <summary>The vertex layouts of the ranges built, and how many of each: which texture coordinates were weighed.</summary>
 	public readonly ConcurrentDictionary<string, int> FieldsSeen = new();
 
@@ -333,7 +383,7 @@ internal sealed class LodStore : IDisposable
 	{
 		get
 		{
-			lock ( gate ) return (ready.Count( e => !e.Color ), ready.Where( e => !e.Color ).Sum( e => (long)e.Range.IndexCount / 3 ));
+			lock ( gate ) return (depthBuilt.Count, depthBuilt.Sum( static e => (long)e.Range.IndexCount / 3 ));
 		}
 	}
 
@@ -390,7 +440,7 @@ internal sealed class LodStore : IDisposable
 		lock ( gate )
 		{
 			if ( !entries.TryGetValue( range, out var entry ) ) return range.IndexCount / 3 < Config.MinRangeTriangles;
-			if ( entry.State is Phase.Building or Phase.Built ) return false;
+			if ( entry.State is Phase.Building or Phase.Built or Phase.Dormant ) return false;
 			if ( entry.State == Phase.Published )
 			{
 				placed = entry.Placed;
@@ -414,7 +464,20 @@ internal sealed class LodStore : IDisposable
 		{
 			if ( entries.TryGetValue( range, out var known ) )
 			{
-				known.Color |= color;
+				if ( color && !known.Color )
+				{
+					known.Color = true;
+					if ( known.DepthNode is not null )
+					{
+						ForgetDepth( known );
+						ready.Enqueue( known );
+					}
+					else if ( known.State == Phase.Dormant )
+					{
+						known.State = Phase.Building;
+						Task.Factory.StartNew( build, known, lifetime.Cancellation, TaskCreationOptions.DenyChildAttach, workers );
+					}
+				}
 				return;
 			}
 
@@ -423,6 +486,28 @@ internal sealed class LodStore : IDisposable
 			if ( waitingDraws.Remove( range, out var draws ) ) entry.Draws.AddRange( draws );
 			Requested++;
 			Task.Factory.StartNew( build, entry, lifetime.Cancellation, TaskCreationOptions.DenyChildAttach, workers );
+		}
+	}
+
+	void ForgetDepth( Entry entry )
+	{
+		if ( entry.DepthNode is not { } node ) return;
+		depthBuilt.Remove( node );
+		entry.DepthNode = null;
+		depthBytes -= entry.Bytes;
+	}
+
+	void KeepDepth( Entry entry )
+	{
+		entry.DepthNode = depthBuilt.AddLast( entry );
+		depthBytes += entry.Bytes;
+		while ( depthBytes > MaxDepthBytes )
+		{
+			var oldest = depthBuilt.First.Value;
+			ForgetDepth( oldest );
+			oldest.State = Phase.Dormant;
+			oldest.Chain = null;
+			oldest.LevelBuffers = null;
 		}
 	}
 
@@ -438,21 +523,21 @@ internal sealed class LodStore : IDisposable
 		public readonly V3[] Positions, Normals;
 		public readonly List<System.Numerics.Vector2[]> Sets;
 		public readonly List<System.Numerics.Vector4[]> Colors;
-		public readonly int VertexCount, Offset;
+		public readonly int VertexCount;
 		readonly ScratchPools scratch;
 
-		public Attributes( MeshVertexBuffer vertices, Borealis.Source2.Models.VertexField position, int vertexBase, uint min, int vertexCount, ScratchPools scratch )
+		public Attributes( MeshVertexBuffer vertices, Borealis.Source2.Models.VertexField position, int vertexBase, in VertexRemap remap, ScratchPools scratch )
 		{
 			this.scratch = scratch;
-			VertexCount = vertexCount;
-			Offset = vertexBase + (int)min;
+			var vertexCount = VertexCount = remap.Count;
 			Sets = new( 4 );
 			Colors = new( 4 );
 			Normals = null;
 			Positions = scratch.Rent<V3>( vertexCount );
+			ReadOnlySpan<byte> snapshot = vertices.Data;
 			for ( int v = 0; v < vertexCount; v++ )
 			{
-				var p = vertices.Read( position, Offset + v );
+				var p = vertices.Read( snapshot, position, vertexBase + (int)remap.Source( (uint)v ) );
 				Positions[v] = new V3( p.X, p.Y, p.Z );
 			}
 
@@ -462,7 +547,7 @@ internal sealed class LodStore : IDisposable
 				if ( field.Format is not (ColorFormat.R32G32_FLOAT or ColorFormat.R16G16_FLOAT or ColorFormat.R32G32B32_FLOAT or ColorFormat.R32G32B32A32_FLOAT or ColorFormat.R16G16B16A16_FLOAT or ColorFormat.R16G16_UNORM) ) continue;
 				var set = scratch.Rent<System.Numerics.Vector2>( vertexCount );
 				Sets.Add( set );
-				for ( int v = 0; v < vertexCount; v++ ) set[v] = Coordinate( vertices, field, Offset + v );
+				for ( int v = 0; v < vertexCount; v++ ) set[v] = Coordinate( vertices, snapshot, field, vertexBase + (int)remap.Source( (uint)v ) );
 			}
 
 			foreach ( var field in vertices.Fields )
@@ -473,7 +558,7 @@ internal sealed class LodStore : IDisposable
 				Colors.Add( set );
 				for ( int v = 0; v < vertexCount; v++ )
 				{
-					var c = vertices.Read( field, Offset + v );
+					var c = vertices.Read( snapshot, field, vertexBase + (int)remap.Source( (uint)v ) );
 					set[v] = new System.Numerics.Vector4( c.X, c.Y, c.Z, c.W );
 				}
 			}
@@ -481,17 +566,17 @@ internal sealed class LodStore : IDisposable
 			if ( vertices.Find( "NORMAL" ) is { } normalField && normalField.Format is ColorFormat.R10G10B10A2_UNORM or ColorFormat.R32G32B32_FLOAT or ColorFormat.R32G32B32A32_FLOAT )
 			{
 				Normals = scratch.Rent<V3>( vertexCount );
-				for ( int v = 0; v < vertexCount; v++ ) Normals[v] = Normal( vertices, normalField, Offset + v );
+				for ( int v = 0; v < vertexCount; v++ ) Normals[v] = Normal( vertices, snapshot, normalField, vertexBase + (int)remap.Source( (uint)v ) );
 			}
 		}
 
 		/// <summary>The range's levels from these, or null when it has none.</summary>
-		public LodChain Make( ReadOnlySpan<uint> indices, int vertexBase, LodConfig config )
+		public LodChain Make( ReadOnlySpan<uint> indices, in VertexRemap remap, LodConfig config )
 		{
-			var (positions, normals, offset) = (Positions, Normals, Offset);
-			var readers = Sets.Select( set => (Func<int, System.Numerics.Vector2>)(v => set[v - offset]) ).ToArray();
-			var colorReaders = Colors.Select( set => (Func<int, System.Numerics.Vector4>)(v => set[v - offset]) ).ToArray();
-			return LodBuilder.Build( indices, v => positions[v - offset], vertexBase, config, readers, normals is null ? null : v => normals[v - offset], colorReaders, scratch );
+			var normals = Normals;
+			var readers = Sets.Select( set => (Func<int, System.Numerics.Vector2>)(v => set[v]) ).ToArray();
+			var colorReaders = Colors.Select( set => (Func<int, System.Numerics.Vector4>)(v => set[v]) ).ToArray();
+			return LodBuilder.Build( indices, Positions, remap, config, readers, normals is null ? null : v => normals[v], colorReaders, scratch );
 		}
 
 		public void Dispose()
@@ -509,15 +594,9 @@ internal sealed class LodStore : IDisposable
 	/// </summary>
 	public static Borealis.Source2.Models.LevelCut Cut( LodConfig config ) => ( indices, vertices, position, vertexBase ) =>
 	{
-		uint min = uint.MaxValue, max = 0;
-		foreach ( var index in indices )
-		{
-			min = Math.Min( min, index );
-			max = Math.Max( max, index );
-		}
-
-		using var attributes = new Attributes( vertices, position, vertexBase, min, indices.Length == 0 ? 0 : (int)(max - min + 1), ScratchPools.Shared );
-		return attributes.Make( indices, vertexBase, config ) is { } chain ? (chain.Levels, chain.Errors) : ([], []);
+		using var remap = VertexRemap.Make( indices, ScratchPools.Shared );
+		using var attributes = new Attributes( vertices, position, vertexBase, remap, ScratchPools.Shared );
+		return attributes.Make( indices, remap, config ) is { } chain ? (chain.Levels, chain.Errors) : ([], []);
 	};
 
 	/// <summary>The config's identity as cooked levels carry it.</summary>
@@ -564,20 +643,15 @@ internal sealed class LodStore : IDisposable
 				try
 				{
 					var indices = indexArray.AsSpan( 0, count );
-					uint min = uint.MaxValue, max = 0;
-					for ( int k = 0; k < count; k++ )
-					{
-						var index = s.Indices[s.IndexBase + k];
-						indices[k] = index;
-						min = Math.Min( min, index );
-						max = Math.Max( max, index );
-					}
+					ReadOnlySpan<byte> snapshot = s.Indices.Data;
+					for ( int k = 0; k < count; k++ ) indices[k] = s.Indices.Read( snapshot, s.IndexBase + k );
 
-					using var attributes = new Attributes( s.Vertices, s.Position, s.VertexBase, min, count == 0 ? 0 : (int)(max - min + 1), Scratch );
+					using var remap = VertexRemap.Make( indices, Scratch );
+					using var attributes = new Attributes( s.Vertices, s.Position, s.VertexBase, remap, Scratch );
 					FieldsSeen.AddOrUpdate( layoutNames.GetValue( s.Vertices.Fields, static fields => string.Join( " ", fields.Select( f => f.ToString() ) ) ), 1, static ( _, n ) => n + 1 );
 					var key = CacheFolder is null ? null : Key( indices, attributes.Positions.AsSpan( 0, attributes.VertexCount ), attributes.Sets, attributes.Normals, attributes.Colors, attributes.VertexCount );
 					var empty = false;
-					var cached = key is null ? null : ReadCached( key, out empty );
+					var cached = key is null ? null : ReadCached( key, count, remap, out empty );
 					if ( cached is not null || empty )
 					{
 						chain = cached;
@@ -585,7 +659,7 @@ internal sealed class LodStore : IDisposable
 					}
 					else
 					{
-						chain = attributes.Make( indices, s.VertexBase, Config );
+						chain = attributes.Make( indices, remap, Config );
 						if ( key is not null ) WriteCached( key, chain );
 					}
 				}
@@ -683,14 +757,25 @@ internal sealed class LodStore : IDisposable
 		var record = new uint[RecordBytes / 4];
 		ref var lod = ref MemoryMarshal.AsRef<LodRecord>( MemoryMarshal.AsBytes( record.AsSpan() ) );
 		var placed = entry.Placed;
-		lod.Levels = (uint)placed.Length;
+		var accepted = 0;
 		var errors = lod.Errors;
 		var levels = lod.Level;
 		for ( int k = 0; k < placed.Length; k++ )
 		{
+			try
+			{
+				levels[k] = new LodLevel { FirstIndex = placed[k].First, IndexCount = placed[k].Count, Draw = tables.LevelDraw( draw, geometry, vertex, pixel, flags, placed[k].First, placed[k].Count, baseVertex, entry.Range.PageSlot ) };
+			}
+			catch ( GpuDrivenTables.TableCapacityException )
+			{
+				break;
+			}
+
 			errors[k] = entry.Chain.Errors[k];
-			levels[k] = new LodLevel { FirstIndex = placed[k].First, IndexCount = placed[k].Count, Draw = tables.Draw( geometry, vertex, pixel, flags, placed[k].First, placed[k].Count, baseVertex, entry.Range.PageSlot ) };
+			accepted++;
 		}
+
+		lod.Levels = (uint)accepted;
 
 		return record;
 	}
@@ -711,7 +796,7 @@ internal sealed class LodStore : IDisposable
 			retired.RemoveAt( i );
 		}
 
-		List<Entry> publish = null;
+		List<(Entry Entry, BufferHandle Page, (uint First, uint Count)[] Placed)> publish = null;
 		long budget = 0;
 		var most = uploads?.Room( UploadUse.Lods ) ?? UploadBudget;
 		lock ( gate )
@@ -729,25 +814,30 @@ internal sealed class LodStore : IDisposable
 				}
 
 				entry.State = Phase.Built;
-				ready.Add( entry );
-			}
-
-			// A chain goes whole: one that doesn't fit what's left of the frame's bytes waits, unless it's bigger than the LODs'
-			// whole share and nothing has uploaded in the frame yet (UploadBudget.Admits)
-			for ( int i = 0; i < ready.Count && budget < most; i++ )
-			{
-				var entry = ready[i];
-				if ( !entry.Color ) continue;
-				long chain = 0;
-				foreach ( var level in entry.Chain.Levels ) chain += level.Length * 4L;
-				if ( uploads is not null ? !uploads.Admits( UploadUse.Lods, budget, chain ) : budget > 0 && budget + chain > most ) break;
-				(publish ??= new()).Add( entry );
-				budget += chain;
-				ready.RemoveAt( i-- );
+				entry.Bytes = entry.Chain.Levels.Sum( static level => level.Length * 4L );
+				if ( entry.Color ) ready.Enqueue( entry );
+				else KeepDepth( entry );
 			}
 		}
 
-		uploads?.Charge( UploadUse.Lods, budget );
+		// Admission takes the index-page lock, outside the store gate which page retirement also takes. Only this frame
+		// thread dequeues; colour requests may enqueue behind the head.
+		Span<uint> starts = stackalloc uint[MaxLevels];
+		while ( (uploads is not null && budget == 0) || budget < most )
+		{
+			Entry entry;
+			lock ( gate )
+				if ( !ready.TryPeek( out entry ) ) break;
+			var chain = entry.Chain.Levels;
+			var count = tables.ReserveLevelPrefix( entry.Range.PageSlot, entry.Source.Format, chain, starts, uploads, budget, most, out var page, out var bytes );
+			if ( count < 0 ) break;
+			lock ( gate ) ready.Dequeue();
+			(uint, uint)[] placed = count == 0 ? [] : new (uint, uint)[count];
+			for ( int i = 0; i < count; i++ ) placed[i] = (starts[i], (uint)chain[i].Length);
+			(publish ??= new()).Add( (entry, page, placed) );
+			budget += bytes;
+		}
+
 		int[] clears;
 		lock ( sliceOwners )
 		{
@@ -756,7 +846,7 @@ internal sealed class LodStore : IDisposable
 		}
 
 		var shrinkTo = ShrinkTo();
-		if ( publish is null && records.IsEmpty && cleared && !CountChanges && clears.Length == 0 && shrinkTo == 0 && drawClears.Count == 0 ) return;
+		if ( publish is null && records.IsEmpty && cleared && !CountChanges && clears.Length == 0 && shrinkTo == 0 && drawClears.Count == 0 && reusedFragments.Count == 0 ) return;
 
 		using var zone = Zones.LodUpload.Start();
 		var list = gpu.BeginCommandList( QueueType.Graphics, "LOD uploads" );
@@ -783,24 +873,29 @@ internal sealed class LodStore : IDisposable
 		}
 		lock ( sliceOwners )
 		{
+			for ( int slice = 0; slice < StateSlices; slice++ )
+			{
+				// Slices becoming ready below have already been cleared in full.
+				if ( !sliceReady[slice] ) continue;
+				var offset = StateHeaderBytes + (long)slice * StateSliceBytes;
+				foreach ( var (first, count) in reusedFragments ) list.FillBuffer( state, 0, offset + first, count );
+			}
+			reusedFragments.Clear();
 			foreach ( var slice in clears ) sliceReady[slice] = true;
 		}
 
 		// Each chain's levels in its range's page, as many as there's room for, coarsest last
 		List<(Range Range, Source Source)> meshletRequests = null;
-		foreach ( var entry in publish ?? [] )
+		long copiedBytes = 0;
+		foreach ( var (entry, page, placed) in publish ?? [] )
 		{
 			var s = entry.Source;
-			var placed = new List<(uint, uint)>();
-			for ( int k = 0; k < entry.Chain.Levels.Length; k++ )
+			var size = s.Format == IndexFormat.UInt32 ? 4 : 2;
+			Interlocked.Add( ref NoRoom, entry.Chain.Levels.Length - placed.Length );
+			for ( int k = 0; k < placed.Length; k++ )
 			{
 				var level = entry.Chain.Levels[k];
-				var size = s.Format == IndexFormat.UInt32 ? 4 : 2;
-				if ( !tables.TryAddLevelIndices( entry.Range.PageSlot, s.Format, level.Length * size, out var page, out var first ) )
-				{
-					Interlocked.Add( ref NoRoom, entry.Chain.Levels.Length - k );
-					break;
-				}
+				var (first, _) = placed[k];
 
 				if ( entry.Staging.IsValid ) list.CopyBuffer( entry.Staging, entry.LevelsAt[k], page, first * (long)size, level.Length * (long)size );
 				else if ( s.Format == IndexFormat.UInt32 ) list.UpdateBuffer<uint>( page, level, first * 4L );
@@ -810,12 +905,12 @@ internal sealed class LodStore : IDisposable
 					for ( int i = 0; i < narrow.Length; i++ ) narrow[i] = (ushort)level[i];
 					list.UpdateBuffer<ushort>( page, narrow, first * 2L );
 				}
+				copiedBytes += level.Length * (long)size;
 
-				placed.Add( (first, (uint)level.Length) );
 				var levelRange = new Range( entry.Range.PageSlot, first, (uint)level.Length, entry.Range.BaseVertex );
 				// Cooked levels' meshlet requests take their own buffers; built or cached ones read the level as it is
 				var levelIndices = entry.LevelBuffers?[k] ?? MeshIndexBuffer.Wide( level );
-				(meshletRequests ??= new()).Add( (levelRange, s with { Indices = levelIndices, IndexBase = 0 }) );
+				(meshletRequests ??= new()).Add( (levelRange, s with { Indices = levelIndices, IndexBase = 0, CanRewriteIndices = true }) );
 				LevelTriangles += level.Length / 3;
 			}
 
@@ -826,7 +921,7 @@ internal sealed class LodStore : IDisposable
 			uint[] draws;
 			lock ( gate )
 			{
-				entry.Placed = placed.ToArray();
+				entry.Placed = placed;
 				foreach ( var (first, count) in entry.Placed ) levelRanges.Add( new Range( entry.Range.PageSlot, first, count, entry.Range.BaseVertex ) );
 				entry.State = entry.Placed.Length > 0 ? Phase.Published : Phase.None;
 				draws = entry.State == Phase.Published ? entry.Draws.ToArray() : [];
@@ -847,6 +942,7 @@ internal sealed class LodStore : IDisposable
 			// Outside the lock: making the levels' draw records registers them here
 			foreach ( var draw in draws ) records.Enqueue( (draw, MakeRecord( draw, entry )) );
 		}
+		uploads?.Charge( UploadUse.Lods, copiedBytes );
 
 		// Slots going back for reuse first: a record this upload writes may be for one's new draw record
 		if ( drawClears.Count > 0 ) ClearRetiredDraws( list );
@@ -1008,28 +1104,28 @@ internal sealed class LodStore : IDisposable
 	//
 
 	/// <summary>A vertex's texture coordinate pair.</summary>
-	static System.Numerics.Vector2 Coordinate( MeshVertexBuffer vertices, Borealis.Source2.Models.VertexField field, int vertex )
+	static System.Numerics.Vector2 Coordinate( MeshVertexBuffer vertices, ReadOnlySpan<byte> snapshot, Borealis.Source2.Models.VertexField field, int vertex )
 	{
 		if ( field.Format == ColorFormat.R16G16_UNORM )
 		{
-			var at = vertices.Data.AsSpan( vertex * vertices.Stride + field.Offset );
+			var at = snapshot[(vertex * vertices.Stride + field.Offset)..];
 			return new System.Numerics.Vector2( System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian( at ), System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian( at[2..] ) ) / 65535f;
 		}
 
-		var uv = vertices.Read( field, vertex );
+		var uv = vertices.Read( snapshot, field, vertex );
 		return new System.Numerics.Vector2( uv.X, uv.Y );
 	}
 
 	/// <summary>A vertex's normal: floats, or a compressed tangent frame's octahedral normal (<c>_DecompressNormal</c>).</summary>
-	static V3 Normal( MeshVertexBuffer vertices, Borealis.Source2.Models.VertexField field, int vertex )
+	static V3 Normal( MeshVertexBuffer vertices, ReadOnlySpan<byte> snapshot, Borealis.Source2.Models.VertexField field, int vertex )
 	{
 		if ( field.Format != ColorFormat.R10G10B10A2_UNORM )
 		{
-			var n = vertices.Read( field, vertex );
+			var n = vertices.Read( snapshot, field, vertex );
 			return new V3( n.X, n.Y, n.Z );
 		}
 
-		var packed = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( vertices.Data.AsSpan( vertex * vertices.Stride + field.Offset ) );
+		var packed = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( snapshot[(vertex * vertices.Stride + field.Offset)..] );
 		var x = (packed & 1023) / 1023f * 2 - 1;
 		var y = ((packed >> 10) & 1023) / 1023f * 2 - 1;
 		var normal = new V3( x, y, 1 - MathF.Abs( x ) - MathF.Abs( y ) );
@@ -1056,7 +1152,7 @@ internal sealed class LodStore : IDisposable
 	string CachePath( string key ) => PooledFile.CachePath( CacheFolder, key );
 
 	/// <summary>A cached chain; null with <paramref name="empty"/> set for a range cached as having none.</summary>
-	LodChain ReadCached( string key, out bool empty )
+	LodChain ReadCached( string key, int sourceCount, in VertexRemap remap, out bool empty )
 	{
 		empty = false;
 		try
@@ -1067,8 +1163,7 @@ internal sealed class LodStore : IDisposable
 			var buffer = PooledFile.Read( path, out var length, Scratch );
 			try
 			{
-				var bytes = buffer.AsSpan( 0, length );
-				if ( bytes.Length < 12 ) return null;
+				if ( !PooledFile.ReadPayload( buffer.AsSpan( 0, length ), out var bytes ) || bytes.Length < 12 ) return null;
 				var head = MemoryMarshal.Cast<byte, uint>( bytes.Slice( 0, 12 ) );
 				if ( head[0] != CacheMagic || head[1] != CacheVersion || head[2] > MaxLevels ) return null;
 				var levels = (int)head[2];
@@ -1081,10 +1176,22 @@ internal sealed class LodStore : IDisposable
 				var table = 12 + levels * 8;
 				if ( bytes.Length < table ) return null;
 				var counts = MemoryMarshal.Cast<byte, uint>( bytes.Slice( 12, levels * 4 ) );
-				var errors = MemoryMarshal.Cast<byte, float>( bytes.Slice( 12 + levels * 4, levels * 4 ) ).ToArray();
+				var errors = MemoryMarshal.Cast<byte, float>( bytes.Slice( 12 + levels * 4, levels * 4 ) );
 				long total = 0;
-				foreach ( var count in counts ) total += count;
+				var lastCount = (uint)sourceCount;
+				float lastError = 0;
+				for ( int k = 0; k < levels; k++ )
+				{
+					if ( counts[k] < 3 || counts[k] >= lastCount || counts[k] % 3 != 0 || !float.IsFinite( errors[k] ) || errors[k] < lastError ) return null;
+					lastCount = counts[k];
+					lastError = errors[k];
+					total += lastCount;
+				}
 				if ( bytes.Length != table + total * 4 ) return null;
+				foreach ( var index in MemoryMarshal.Cast<byte, uint>( bytes[table..] ) )
+				{
+					if ( (uint)remap.Local( index ) >= remap.Count ) return null;
+				}
 
 				var chain = new uint[levels][];
 				var at = table;
@@ -1094,14 +1201,14 @@ internal sealed class LodStore : IDisposable
 					at += (int)counts[k] * 4;
 				}
 
-				return new LodChain { Levels = chain, Errors = errors };
+				return new LodChain { Levels = chain, Errors = errors.ToArray() };
 			}
 			finally
 			{
 				PooledFile.Return( buffer, Scratch );
 			}
 		}
-		catch ( System.IO.IOException )
+		catch ( Exception e ) when ( e is System.IO.IOException or UnauthorizedAccessException or OverflowException )
 		{
 			return null;
 		}
@@ -1118,10 +1225,17 @@ internal sealed class LodStore : IDisposable
 			{
 				var levels = chain?.Levels.Length ?? 0;
 				Span<uint> head = [CacheMagic, CacheVersion, (uint)levels];
-				file.Write( MemoryMarshal.AsBytes( head ) );
-				for ( int k = 0; k < levels; k++ ) file.Write( BitConverter.GetBytes( (uint)chain.Levels[k].Length ) );
-				for ( int k = 0; k < levels; k++ ) file.Write( BitConverter.GetBytes( chain.Errors[k] ) );
-				for ( int k = 0; k < levels; k++ ) file.Write( MemoryMarshal.AsBytes( chain.Levels[k].AsSpan() ) );
+				using var hash = IncrementalHash.CreateHash( HashAlgorithmName.SHA256 );
+				PooledFile.WritePayload( file, hash, MemoryMarshal.AsBytes( head ) );
+				if ( levels > 0 )
+				{
+					Span<uint> counts = stackalloc uint[levels];
+					for ( int k = 0; k < levels; k++ ) counts[k] = (uint)chain.Levels[k].Length;
+					PooledFile.WritePayload( file, hash, MemoryMarshal.AsBytes( counts ) );
+					PooledFile.WritePayload( file, hash, MemoryMarshal.AsBytes( chain.Errors.AsSpan( 0, levels ) ) );
+					foreach ( var level in chain.Levels ) PooledFile.WritePayload( file, hash, MemoryMarshal.AsBytes( level.AsSpan() ) );
+				}
+				PooledFile.FinishPayload( file, hash );
 			}
 
 			System.IO.File.Move( temp, path, overwrite: true );
@@ -1144,7 +1258,7 @@ internal sealed class LodStore : IDisposable
 		lock ( gate )
 		{
 			drained = true;
-			while ( built.TryDequeue( out var entry ) ) ready.Add( entry );
+			while ( built.TryDequeue( out var entry ) ) ready.Enqueue( entry );
 			foreach ( var entry in ready ) FreeStaging( entry );
 		}
 

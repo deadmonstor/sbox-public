@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace Borealis.Features;
 
 /// <summary>
@@ -76,17 +78,17 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 	AggregateObject[] aggregates = [];
 	Vector3[] centers = [], extents = [];
 	int count;
-	MeshObject[] meshes = [];
-	Vector3[] meshCenters = [], meshExtents = [];
+	readonly record struct MeshInput( RenderMesh Model, GpuMaterial Override, int LodOverride, float Scale, Vector3 Center, Vector3 Extent );
+	MeshInput[] meshes = [];
 	int meshCount;
 	RenderMesh[] instancedModels = [];
-	InstancedMeshObject.Placement[] instancedPlacements = [];
+	(Vector3[] Centers, Vector3[] Extents, float[] Scales, Vector3[] ClusterCenters, Vector3[] ClusterExtents)[] instancedPlacements = [];
 	int instancedCount;
 	float[] lodScale = [], lodFallback = [];
 
 	// From these on, aggregates and meshes of a resident list the collect left out: the worker culls them as it would have
 	int firstHeld, firstHeldMesh;
-	float tanHalfFov, screenWidth;
+	float tanHalfFov, screenWidth, lodTexels;
 	ViewFrustum frustum;
 	SizeCull sizeCull;
 	TextureSizes textureSizes;
@@ -123,8 +125,9 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 		}
 	}
 
-	// Written by the worker, then swapped with the answer the device takes
-	List<(GpuMaterial Material, int Size)> working = new(), answer = new();
+	// The worker reduces to one maximum per material before publishing. The consumer detaches its answer before callbacks.
+	Dictionary<GpuMaterial, int> working = new( ReferenceEqualityComparer.Instance ), answer = new( ReferenceEqualityComparer.Instance );
+	Dictionary<GpuMaterial, int> spareAnswer = new( ReferenceEqualityComparer.Instance );
 	bool fresh;
 
 	/// <summary>Sizings completed successfully.</summary>
@@ -184,18 +187,13 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 		{
 			if ( meshes.Length < meshesVisible.Count )
 			{
-				meshes = new MeshObject[meshesVisible.Count];
-				meshCenters = new Vector3[meshesVisible.Count];
-				meshExtents = new Vector3[meshesVisible.Count];
+				meshes = new MeshInput[meshesVisible.Count];
 			}
 
 			foreach ( var index in meshesVisible )
 			{
 				if ( index >= holds.Length || !holds[index] || objects[index] is not MeshObject mesh ) continue;
-				meshes[meshCount] = mesh;
-				meshCenters[meshCount] = objectCenters[index];
-				meshExtents[meshCount] = objectExtents[index];
-				meshCount++;
+				AddMesh( mesh, objectCenters[index], objectExtents[index] );
 			}
 		}
 
@@ -218,12 +216,7 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 				foreach ( var group in order.Groups ) heldMeshes += group.Members.Length;
 			}
 
-			if ( meshes.Length < meshCount + heldMeshes )
-			{
-				Array.Resize( ref meshes, meshCount + heldMeshes );
-				Array.Resize( ref meshCenters, meshCount + heldMeshes );
-				Array.Resize( ref meshExtents, meshCount + heldMeshes );
-			}
+			if ( meshes.Length < meshCount + heldMeshes ) Array.Resize( ref meshes, meshCount + heldMeshes );
 
 			foreach ( var group in held.MeshGroups ) AddHeld( world, group, objects, objectCenters, objectExtents );
 			foreach ( var order in held.Overlays )
@@ -232,8 +225,10 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 			}
 		}
 
-		tanHalfFov = MathF.Tan( pass.Root.FieldOfView.DegreeToRadian() * 0.5f );
-		screenWidth = pass.Root.Viewport.Width * pass.Root.LodScale;
+		var lodView = MeshRenderFeature.LodView( pass );
+		tanHalfFov = MathF.Tan( lodView.FieldOfView.DegreeToRadian() * 0.5f );
+		screenWidth = MeshRenderFeature.LodWidth( pass, lodView );
+		lodTexels = MeshRenderFeature.LodTexels( pass );
 		frustum = pass.View.Frustum;
 		sizeCull = new SizeCull( pass.Root );
 		textureSizes = new TextureSizes( pass.View, pass.Root );
@@ -254,12 +249,14 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 				continue;
 			}
 
-			var mesh = (MeshObject)member;
-			meshes[meshCount] = mesh;
-			meshCenters[meshCount] = objectCenters[index];
-			meshExtents[meshCount] = objectExtents[index];
-			meshCount++;
+			AddMesh( (MeshObject)member, objectCenters[index], objectExtents[index] );
 		}
+	}
+
+	void AddMesh( MeshObject mesh, Vector3 center, Vector3 extent )
+	{
+		if ( mesh.Mesh is not { } model ) return;
+		meshes[meshCount++] = new( model, mesh.MaterialOverride, mesh.LodOverride, TextureSizes.LargestScale( mesh.Transform ), center, extent );
 	}
 
 	void AddInstanced( InstancedMeshObject instance )
@@ -273,7 +270,7 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 
 		// The placements' arrays are never changed once made, so the worker reads this snapshot
 		instancedModels[instancedCount] = model;
-		instancedPlacements[instancedCount++] = instance.Placed;
+		instancedPlacements[instancedCount++] = instance.Placed.ResidentBounds( includeClusters: true );
 	}
 
 	// On a worker: each aggregate's size as the CPU's cull works it out, the largest per material
@@ -299,24 +296,24 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 					size = MathF.Max( size, requested );
 			}
 
-			if ( size > 0 ) working.Add( (material, TextureSizes.Clamp( size )) );
+			if ( size > 0 ) KeepSize( material, TextureSizes.Clamp( size ) );
 		}
 
 		// Resident meshes: each draw of the LOD the CPU would pick, sized as the mesh feature sizes a run's draws
 		for ( int m = 0; m < meshCount; m++ )
 		{
 			var mesh = meshes[m];
-			meshes[m] = null;
-			if ( m >= firstHeldMesh && (!frustum.Intersects( meshCenters[m], meshExtents[m] ) || sizeCull.Culls( meshCenters[m], meshExtents[m] )) ) continue;
-			if ( mesh.Mesh is not { } model ) continue;
-
-			var lod = MeshRenderFeature.ChooseLod( mesh, meshCenters[m], camera, tanHalfFov, screenWidth );
-			var (scale, fallback) = textureSizes.ForObject( meshCenters[m], meshExtents[m], TextureSizes.LargestScale( mesh.Transform ) );
+			meshes[m] = default;
+			if ( m >= firstHeldMesh && (!frustum.Intersects( mesh.Center, mesh.Extent ) || sizeCull.Culls( mesh.Center, mesh.Extent )) ) continue;
+			var model = mesh.Model;
+			var lod = mesh.LodOverride >= 0 ? Math.Min( mesh.LodOverride, model.LodCount - 1 )
+				: LodFor( model, mesh.Center, mesh.Scale );
+			var (scale, fallback) = textureSizes.ForObject( mesh.Center, mesh.Extent, mesh.Scale );
 			foreach ( ref readonly var draw in model.DrawsForLod( lod ) )
 			{
-				var material = mesh.MaterialOverride ?? draw.Material;
+				var material = mesh.Override ?? draw.Material;
 				var size = TextureSizes.ForDraw( draw.UvDensity, scale, fallback );
-				if ( material is not null && size > 0 ) working.Add( (material, size) );
+				if ( material is not null && size > 0 ) KeepSize( material, size );
 			}
 		}
 
@@ -327,7 +324,7 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 			var model = instancedModels[o];
 			var placement = instancedPlacements[o];
 			instancedModels[o] = null;
-			instancedPlacements[o] = null;
+			instancedPlacements[o] = default;
 			var lods = model.LodCount;
 			if ( lodScale.Length < lods )
 			{
@@ -338,15 +335,23 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 			Array.Fill( lodScale, -1.0f, 0, lods );
 			Array.Clear( lodFallback, 0, lods );
 			var seen = false;
-			for ( int i = 0; i < placement.Centers.Length; i++ )
+			for ( int c = 0; c < placement.ClusterCenters.Length; c++ )
 			{
-				var center = placement.Centers[i];
-				var extent = placement.Extents[i];
-				if ( !frustum.Intersects( center, extent ) || sizeCull.Culls( center, extent ) ) continue;
+				var containment = frustum.Classify( placement.ClusterCenters[c], placement.ClusterExtents[c] );
+				if ( containment == Containment.Outside ) continue;
+				var first = c * InstancedMeshObject.ClusterSize;
+				var end = Math.Min( first + InstancedMeshObject.ClusterSize, placement.Centers.Length );
+				for ( int i = first; i < end; i++ )
+				{
+					var center = placement.Centers[i];
+					var extent = placement.Extents[i];
+					if ( (containment != Containment.Inside && !frustum.Intersects( center, extent )) || sizeCull.Culls( center, extent ) ) continue;
 
-				var lod = lods > 1 ? MeshRenderFeature.LodOf( model, center, placement.Scales[i], camera, tanHalfFov, screenWidth ) : 0;
-				textureSizes.AccumulateObject( center, extent, ref lodScale[lod], ref lodFallback[lod], placement.Scales[i] );
-				seen = true;
+					var scale = placement.Scales[i];
+					var lod = LodFor( model, center, scale );
+					textureSizes.AccumulateObject( center, extent, ref lodScale[lod], ref lodFallback[lod], scale );
+					seen = true;
+				}
 			}
 
 			if ( !seen ) continue;
@@ -356,7 +361,7 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 				foreach ( ref readonly var draw in model.DrawsForLod( lod ) )
 				{
 					var size = TextureSizes.ForDraw( draw.UvDensity, lodScale[lod], lodFallback[lod] );
-					if ( draw.Material is not null && size > 0 ) working.Add( (draw.Material, size) );
+					if ( draw.Material is not null && size > 0 ) KeepSize( draw.Material, size );
 				}
 			}
 		}
@@ -369,16 +374,38 @@ internal sealed class AggregateSizes : ITextureSizeSource, System.Threading.IThr
 		}
 	}
 
+	void KeepSize( GpuMaterial material, int size )
+	{
+		ref var maximum = ref CollectionsMarshal.GetValueRefOrAddDefault( working, material, out _ );
+		if ( size > maximum ) maximum = size;
+	}
+
+	int LodFor( RenderMesh model, Vector3 center, float scale )
+	{
+		if ( model.LodCount <= 1 ) return 0;
+		return lodTexels > 0 ? model.LodForScreenSize( lodTexels, scale ) : MeshRenderFeature.LodOf( model, center, scale, camera, tanHalfFov, screenWidth );
+	}
+
 	public void Take( Action<GpuMaterial, int> ask )
 	{
+		Dictionary<GpuMaterial, int> taken;
 		lock ( gate )
 		{
 			if ( !fresh ) return;
 			fresh = false;
-			foreach ( var (material, size) in answer ) ask( material, size );
+			taken = answer;
+			answer = spareAnswer ?? new( ReferenceEqualityComparer.Instance );
+			spareAnswer = null;
+		}
 
-			// Taken once: kept, it would hold the materials it named after their world has gone
-			answer.Clear();
+		try
+		{
+			foreach ( var (material, size) in taken ) ask( material, size );
+		}
+		finally
+		{
+			taken.Clear();
+			lock ( gate ) spareAnswer ??= taken;
 		}
 	}
 

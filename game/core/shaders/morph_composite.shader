@@ -22,8 +22,8 @@ Mode( Default );
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------
 struct VS_INPUT
 {
-	float4 vPositionWeights			: POSITION < Semantic( None ); >;
-	float4 vTexCoords				: TEXCOORD0 < Semantic( None ); >;
+	float4 vBounds					: POSITION < Semantic( None ); >;
+	float4 vTexOrigins				: TEXCOORD0 < Semantic( None ); >;
 	float4 vOffsetsPositionSpeed	: TEXCOORD1 < Semantic( None ); >;
 	float4 vRangesPositionSpeed		: TEXCOORD2 < Semantic( None ); >;
 	uint nAtlasIndex				: TEXCOORD3 < Semantic( None ); >;
@@ -31,6 +31,7 @@ struct VS_INPUT
 		float4 vOffsetsNormalWrinkle : TEXCOORD4 < Semantic( None ); >;
 		float4 vRangesNormalWrinkle	: TEXCOORD5 < Semantic( None ); >;
 	#endif
+	float4 vSizeWeights				: TEXCOORD6 < Semantic( None ); >;
 };
 
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -71,28 +72,29 @@ DynamicCombo( D_COMPOSITETYPE, 0..1, Sys( ALL ) );
 
 // Main ---------------------------------------------------------------------------------------------------------------------------------------------------
 
-#define VS_INPUT_POSITION_X	(i.vPositionWeights.x)
-#define VS_INPUT_POSITION_Y	(i.vPositionWeights.y)
-#define VS_WEIGHT			(i.vPositionWeights.z)
-#define VS_DELAYED_WEIGHT	(i.vPositionWeights.w)
-
-[shader( "vertex" )] PS_INPUT MainVs( const VS_INPUT i )
+[shader( "vertex" )] PS_INPUT MainVs( const VS_INPUT i, uint vertex : SV_VertexID )
 {
 	PS_INPUT o;
 
-	o.vPositionPs.xyzw = float4( VS_INPUT_POSITION_X, VS_INPUT_POSITION_Y, 1.0, 1.0 );
-	o.vWeights.xy = float2( VS_WEIGHT, VS_DELAYED_WEIGHT );
+	// Triangle-list corners: top-left, top-right, bottom-right, bottom-right, top-left, bottom-left.
+	const uint corner = vertex < 3 ? vertex : vertex == 3 ? 2 : vertex == 4 ? 0 : 3;
+	const bool right = corner == 1 || corner == 2;
+	const bool bottom = corner >= 2;
+	const float2 uvOffset = float2( right ? i.vSizeWeights.x : 0.0f, bottom ? i.vSizeWeights.y : 0.0f );
+	const float x = right ? i.vBounds.z : i.vBounds.x;
+	o.vPositionPs = float4( x + D_COMPOSITETYPE, bottom ? i.vBounds.w : i.vBounds.y, 1.0f, 1.0f );
+	o.vWeights = i.vSizeWeights.zw;
 	o.vOffsetsPositionSpeed.xyzw = i.vOffsetsPositionSpeed.xyzw;
 	o.vRangesPositionSpeed.xyzw = i.vRangesPositionSpeed.xyzw;
 	o.nAtlasIndex = i.nAtlasIndex;
 
 	#if ( D_COMPOSITETYPE == 0 )
 	{
-		o.vTexCoords.xy = i.vTexCoords.xy;
+		o.vTexCoords.xy = i.vTexOrigins.xy + uvOffset;
 	}
 	#else
 	{
-		o.vTexCoords.xyzw = i.vTexCoords.xyzw;
+		o.vTexCoords = i.vTexOrigins + uvOffset.xyxy;
 		o.vOffsetsNormalWrinkle.xyzw = i.vOffsetsNormalWrinkle.xyzw;
 		o.vRangesNormalWrinkle.xyzw = i.vRangesNormalWrinkle.xyzw;
 	}

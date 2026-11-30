@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using V3 = System.Numerics.Vector3;
@@ -24,8 +25,18 @@ internal sealed class MeshletStore : IDisposable
 	/// <summary>An index range in a GPU-driven index page, as draw records name it.</summary>
 	public readonly record struct Range( int PageSlot, uint FirstIndex, uint IndexCount, int BaseVertex );
 
+	/// <summary>The draw ranges contained in one original index allocation, irrespective of base vertex.</summary>
+	internal readonly record struct IndexInterval( int Slot, uint First, uint Count )
+	{
+		public ulong End => First + (ulong)Count;
+		public bool Contains( in Range range ) => range.PageSlot == Slot && range.FirstIndex >= First && range.FirstIndex + (ulong)range.IndexCount <= End;
+	}
+
 	/// <summary>Where a range's indices and vertices are on the CPU, to build from.</summary>
-	public sealed record Source( BufferHandle IndexPage, IndexFormat Format, MeshIndexBuffer Indices, int IndexBase, MeshVertexBuffer Vertices, Borealis.Source2.Models.VertexField Position, int VertexBase );
+	public sealed record Source( BufferHandle IndexPage, IndexFormat Format, MeshIndexBuffer Indices, int IndexBase, MeshVertexBuffer Vertices, Borealis.Source2.Models.VertexField Position, int VertexBase )
+	{
+		public bool CanRewriteIndices { get; init; } = true;
+	}
 
 	/// <summary>Records each meshlet page holds.</summary>
 	public const int PageRecords = 1 << 17;
@@ -128,6 +139,7 @@ internal sealed class MeshletStore : IDisposable
 		public State State;
 		public MeshletSet Set;
 		public MeshletLocal Local;
+		public DataAllocation LocalAllocation, CornerAllocation;
 		public MeshletCorners Corners;
 		public long CornersAt;
 		public uint CornerSlot, CornerAt, CornerLow, CornerSpan;
@@ -194,10 +206,24 @@ internal sealed class MeshletStore : IDisposable
 	public long ReusedRecords { get; private set; }
 	BufferHandle page;
 	int pageIndex = -1, pageSlot = -1, pageUsed = PageRecords;
-	readonly List<BufferHandle> dataPages = new();
-	BufferHandle dataPage;
-	int dataSlot = -1;
-	long dataUsed = DataPageBytes;
+	sealed class DataPage( BufferHandle buffer, int slot, long bytes )
+	{
+		public readonly BufferHandle Buffer = buffer;
+		public readonly int Slot = slot;
+		public readonly RangeAllocator Space = new( bytes );
+	}
+
+	readonly record struct DataAllocation( DataPage Page, long Offset, long Bytes );
+	readonly List<DataPage> dataPages = new();
+
+	/// <summary>Live bytes in optional meshlet payloads and the device memory reserved for them.</summary>
+	public (long Live, long Reserved) DataMemory
+	{
+		get
+		{
+			lock ( gate ) return (dataPages.Sum( static p => p.Space.Used ), dataPages.Sum( static p => p.Space.Capacity ));
+		}
+	}
 	long frame;
 
 	// The run table: 8 bytes per draw record
@@ -423,6 +449,12 @@ internal sealed class MeshletStore : IDisposable
 
 			// Cooked into the model with this config: taken as it is, its indices already in that order
 			var set = Cooked( s, count );
+			if ( set is null && !s.CanRewriteIndices )
+			{
+				Interlocked.Increment( ref Refused );
+				Finish( entry );
+				return;
+			}
 			var cooked = set is not null;
 			if ( cooked ) Interlocked.Increment( ref CookedHits );
 			else
@@ -434,25 +466,20 @@ internal sealed class MeshletStore : IDisposable
 				try
 				{
 					var indices = indexArray.AsSpan( 0, count );
-					uint min = uint.MaxValue, max = 0;
-					for ( int k = 0; k < count; k++ )
-					{
-						var index = s.Indices[s.IndexBase + k];
-						indices[k] = index;
-						min = Math.Min( min, index );
-						max = Math.Max( max, index );
-					}
+					ReadOnlySpan<byte> indexBytes = s.Indices.Data;
+					for ( int k = 0; k < count; k++ ) indices[k] = s.Indices.Read( indexBytes, s.IndexBase + k );
 
-					var vertexCount = count == 0 ? 0 : (int)(max - min + 1);
-					positionArray = Scratch.Rent<V3>( vertexCount );
-					for ( int v = 0; v < vertexCount; v++ ) positionArray[v] = Position( s, s.VertexBase + (int)min + v );
-					var key = CacheFolder is null ? null : Key( indices, positionArray.AsSpan( 0, vertexCount ) );
-					set = key is null ? null : ReadCached( key );
+					using var remap = VertexRemap.Make( indices, Scratch );
+					positionArray = Scratch.Rent<V3>( remap.Count );
+					var positions = positionArray.AsSpan( 0, remap.Count );
+					ReadOnlySpan<byte> vertices = s.Vertices.Data;
+					for ( int v = 0; v < positions.Length; v++ ) positions[v] = Position( s, vertices, s.VertexBase + (int)remap.Source( (uint)v ) );
+					var key = CacheFolder is null ? null : Key( indices, positions );
+					set = key is null ? null : ReadCached( key, count, remap );
 					if ( set is not null ) Interlocked.Increment( ref CacheHits );
 					else
 					{
-						var positions = positionArray;
-						set = MeshletBuilder.Build( indices, v => positions[v - s.VertexBase - (int)min], s.VertexBase, Config, pooled: true, Scratch );
+						set = MeshletBuilder.Build( indices, positions, remap, Config, pooled: true, Scratch );
 						if ( key is not null && set is not null ) WriteCached( key, set );
 					}
 				}
@@ -467,7 +494,7 @@ internal sealed class MeshletStore : IDisposable
 			entry.Set = set is not null && set.Meshlets.Length <= MaxRunMeshlets ? set : null;
 			if ( entry.Set is null ) set?.DropIndices();
 			if ( LocalData && entry.Set is not null ) entry.Local = entry.Set.Local();
-			if ( CornerData && entry.Set is not null && entry.Set.Corners() is { } table && table.Words.Length * 4L <= DataPageBytes ) entry.Corners = table;
+			if ( CornerData && entry.Set?.Corners( DataPageBytes / 4 ) is { } table ) entry.Corners = table;
 			if ( entry.Set is not null ) (entry.CornerLow, entry.CornerSpan) = entry.Set.FirstCorners();
 			// Staged, the indices aren't read again: a cached range's pooled array goes back for the next. Without room for
 			// its staging (UploadBudget.TryHold), it's uploaded from them
@@ -519,7 +546,8 @@ internal sealed class MeshletStore : IDisposable
 		{
 			// The set keeps its indices (for local data and its triangle count): read once, nothing else
 			var indices = new uint[count];
-			for ( int k = 0; k < count; k++ ) indices[k] = s.Indices[s.IndexBase + k];
+			ReadOnlySpan<byte> snapshot = s.Indices.Data;
+			for ( int k = 0; k < count; k++ ) indices[k] = s.Indices.Read( snapshot, s.IndexBase + k );
 			set = MeshletSet.FromCooked( indices, records.Span, Config );
 		}
 
@@ -530,7 +558,7 @@ internal sealed class MeshletStore : IDisposable
 	/// <summary>
 	/// Where a model draw's indices and vertices are on the CPU, for its index ranges' requests: the draw's first index in
 	/// its index buffer and its vertex buffer's first vertex (a range adds its own first index and base vertex); null when the
-	/// draw has no positions.
+	/// draw has no whole-vertex position stream.
 	/// </summary>
 	public static Source SourceOf( BackendModel model, int mesh, int call, BufferHandle indexPage, IndexFormat format )
 	{
@@ -539,10 +567,10 @@ internal sealed class MeshletStore : IDisposable
 		if ( c.VertexBuffers.Count == 0 ) return null;
 		var (vbIndex, vbOffset) = c.VertexBuffers[0];
 		var vb = m.VertexBuffers[vbIndex];
-		if ( vb.Find( "POSITION" ) is not { } position || vb.Stride == 0 ) return null;
+		if ( !vb.IsVertexAligned( vbOffset ) || vb.Find( "POSITION" ) is not { } position ) return null;
 		var (ibIndex, ibOffset) = c.IndexBuffer;
 		var ib = m.IndexBuffers[ibIndex];
-		return new Source( indexPage, format, ib, ibOffset / ib.Size, vb, position, vbOffset / vb.Stride );
+		return new Source( indexPage, format, ib, ibOffset / ib.Size, vb, position, vbOffset / vb.Stride ) { CanRewriteIndices = model.CanRewriteIndices( mesh, call ) };
 	}
 
 	/// <summary>
@@ -554,7 +582,7 @@ internal sealed class MeshletStore : IDisposable
 	/// <summary>Ranges read from the cache.</summary>
 	public long CacheHits;
 
-	const uint CacheMagic = 0x4C48534D, CacheVersion = 1;
+	const uint CacheMagic = 0x4C48534D, CacheVersion = 2;
 
 	string Key( ReadOnlySpan<uint> indices, ReadOnlySpan<V3> positions )
 	{
@@ -568,7 +596,7 @@ internal sealed class MeshletStore : IDisposable
 
 	string CachePath( string key ) => PooledFile.CachePath( CacheFolder, key );
 
-	MeshletSet ReadCached( string key )
+	MeshletSet ReadCached( string key, int expectedCount, in VertexRemap remap )
 	{
 		try
 		{
@@ -578,23 +606,39 @@ internal sealed class MeshletStore : IDisposable
 			var buffer = PooledFile.Read( path, out var length, Scratch );
 			try
 			{
-				if ( length < 16 ) return null;
-				var bytes = buffer.AsSpan( 0, length );
+				if ( !PooledFile.ReadPayload( buffer.AsSpan( 0, length ), out var bytes ) || bytes.Length < 16 ) return null;
 				var head = MemoryMarshal.Cast<byte, uint>( bytes[..16] );
 				if ( head[0] != CacheMagic || head[1] != CacheVersion ) return null;
 				var (indexCount, meshletCount) = ((int)head[2], (int)head[3]);
-				if ( length != 16 + indexCount * 4 + meshletCount * MeshletSet.RecordBytes ) return null;
-				// The indices in pooled scratch until they're staged; the records are the set's own
+				if ( indexCount != expectedCount || meshletCount is <= 0 or > MaxRunMeshlets || bytes.Length != 16L + indexCount * 4L + meshletCount * (long)MeshletSet.RecordBytes ) return null;
+				var cached = MemoryMarshal.Cast<byte, uint>( bytes.Slice( 16, indexCount * 4 ) );
+				foreach ( var index in cached )
+				{
+					if ( (uint)remap.Local( index ) >= remap.Count ) return null;
+				}
+				var records = MemoryMarshal.Cast<byte, MeshletRecord>( bytes[(16 + indexCount * 4)..] );
+				uint first = 0;
+				foreach ( ref readonly var record in records )
+				{
+					if ( record.FirstTriangle != first || record.TriangleCount == 0 || record.TriangleCount > Config.MaxTriangles ) return null;
+					var c = record.Center;
+					var e = record.Extents;
+					if ( !float.IsFinite( c.X ) || !float.IsFinite( c.Y ) || !float.IsFinite( c.Z )
+						|| !float.IsFinite( e.X ) || !float.IsFinite( e.Y ) || !float.IsFinite( e.Z ) || e.X < 0 || e.Y < 0 || e.Z < 0 ) return null;
+					first += record.TriangleCount;
+				}
+				if ( first * 3 != indexCount ) return null;
+
 				var indices = Scratch.Rent<uint>( indexCount );
-				MemoryMarshal.Cast<byte, uint>( bytes.Slice( 16, indexCount * 4 ) ).CopyTo( indices );
-				return MeshletSet.Pooled( indices, indexCount, MemoryMarshal.Cast<byte, MeshletRecord>( bytes[(16 + indexCount * 4)..] ).ToArray(), Scratch );
+				cached.CopyTo( indices );
+				return MeshletSet.Pooled( indices, indexCount, records.ToArray(), Scratch );
 			}
 			finally
 			{
 				PooledFile.Return( buffer, Scratch );
 			}
 		}
-		catch ( System.IO.IOException )
+		catch ( Exception e ) when ( e is System.IO.IOException or UnauthorizedAccessException or OverflowException )
 		{
 			return null;
 		}
@@ -610,9 +654,11 @@ internal sealed class MeshletStore : IDisposable
 			using ( var file = System.IO.File.Create( temp ) )
 			{
 				Span<uint> head = [CacheMagic, CacheVersion, (uint)set.IndexCount, (uint)set.Meshlets.Length];
-				file.Write( MemoryMarshal.AsBytes( head ) );
-				file.Write( MemoryMarshal.AsBytes( set.IndexSpan ) );
-				file.Write( MemoryMarshal.AsBytes( set.Meshlets.AsSpan() ) );
+				using var hash = IncrementalHash.CreateHash( HashAlgorithmName.SHA256 );
+				PooledFile.WritePayload( file, hash, MemoryMarshal.AsBytes( head ) );
+				PooledFile.WritePayload( file, hash, MemoryMarshal.AsBytes( set.IndexSpan ) );
+				PooledFile.WritePayload( file, hash, MemoryMarshal.AsBytes( set.Meshlets.AsSpan() ) );
+				PooledFile.FinishPayload( file, hash );
 			}
 
 			System.IO.File.Move( temp, path, overwrite: true );
@@ -623,9 +669,9 @@ internal sealed class MeshletStore : IDisposable
 		}
 	}
 
-	static V3 Position( Source s, int vertex )
+	static V3 Position( Source s, ReadOnlySpan<byte> snapshot, int vertex )
 	{
-		var p = s.Vertices.Read( s.Position, vertex );
+		var p = s.Vertices.Read( snapshot, s.Position, vertex );
 		return new V3( p.X, p.Y, p.Z );
 	}
 
@@ -680,27 +726,65 @@ internal sealed class MeshletStore : IDisposable
 	/// Forget the ranges in the index page at <paramref name="slot"/>, whose meshes have all gone (the page is being freed,
 	/// and its slot may name another page later); false while one is being built or uploaded, to be asked again next frame.
 	/// Their meshlet records go back for reuse and their draws' runs are cleared (<see cref="ClearRun"/>).
+	/// When <paramref name="retirePublished"/> is false, published GPU payloads must also be left alone.
 	/// </summary>
-	public bool TryForgetPage( int slot )
+	public bool TryForgetPage( int slot, bool retirePublished )
 	{
 		lock ( gate )
 		{
 			foreach ( var (range, entry) in entries )
 			{
-				if ( range.PageSlot == slot && entry.State is State.Building or State.Built or State.Uploaded ) return false;
+				if ( range.PageSlot != slot ) continue;
+				if ( entry.State is State.Building or State.Built or State.Uploaded || (!retirePublished && entry.State == State.Published) ) return false;
 			}
 
 			foreach ( var range in entries.Keys.Where( r => r.PageSlot == slot ).ToList() )
 			{
-				if ( !entries.Remove( range, out var entry ) || entry.State != State.Published ) continue;
-				foreach ( var draw in entry.Draws ) ClearRun( draw );
-				if ( entry.Count > 0 ) FreeRecords( (int)(entry.Global / PageRecords), (int)entry.First, (int)entry.Count );
+				if ( entries.Remove( range, out var entry ) ) ForgetPublished( entry );
 			}
 
 			foreach ( var range in waitingDraws.Keys.Where( r => r.PageSlot == slot ).ToList() ) waitingDraws.Remove( range );
 			pageRanges.Remove( slot );
 			return true;
 		}
+	}
+
+	/// <summary>Forget a dead index allocation on a still-live page. A pending build or upload will be revisited.</summary>
+	internal bool TryForgetIndexRange( in IndexInterval interval )
+	{
+		lock ( gate )
+		{
+			var complete = true;
+			foreach ( var (range, entry) in entries )
+			{
+				if ( !interval.Contains( range ) ) continue;
+				if ( entry.State is State.Building or State.Built or State.Uploaded )
+				{
+					complete = false;
+					continue;
+				}
+				entries.Remove( range );
+				ForgetPublished( entry );
+			}
+			foreach ( var (range, _) in waitingDraws )
+				if ( interval.Contains( range ) ) waitingDraws.Remove( range );
+			if ( complete && pageRanges.TryGetValue( interval.Slot, out var claims ) )
+			{
+				for ( int i = claims.Count - 1; i >= 0 && claims.Keys[i] >= interval.First; i-- )
+					if ( claims.Values[i] <= interval.End ) claims.RemoveAt( i );
+				if ( claims.Count == 0 ) pageRanges.Remove( interval.Slot );
+			}
+			return complete;
+		}
+	}
+
+	void ForgetPublished( Entry entry )
+	{
+		if ( entry.State != State.Published ) return;
+		foreach ( var draw in entry.Draws ) ClearRun( draw );
+		if ( entry.Count > 0 ) FreeRecords( (int)(entry.Global / PageRecords), (int)entry.First, (int)entry.Count );
+		FreeData( entry.LocalAllocation );
+		FreeData( entry.CornerAllocation );
 	}
 
 	/// <summary>A forgotten range's records go back for reuse, merged with free ones beside them. Under the gate.</summary>
@@ -817,7 +901,7 @@ internal sealed class MeshletStore : IDisposable
 		CommandList list = null;
 		long bytes = 0;
 		var most = uploads?.Room( UploadUse.Meshlets ) ?? UploadBudget;
-		while ( bytes < most )
+		while ( (uploads is not null && bytes == 0) || bytes < most )
 		{
 			// The range that didn't fit last frame first, then the next built
 			var entry = waiting;
@@ -836,9 +920,7 @@ internal sealed class MeshletStore : IDisposable
 
 			// A range goes whole: one that doesn't fit what's left of the frame's bytes waits for the next frame, unless it's
 			// bigger than the meshlets' whole share and nothing has uploaded in the frame yet (UploadBudget.Admits)
-			// What it writes: its staging (or indices and records) and, with local data, each meshlet's local record besides
-			var estimate = (entry.StagingBytes > 0 ? entry.StagingBytes : (set.InPlace ? 0 : set.IndexCount * 4L) + set.Meshlets.Length * (long)MeshletSet.RecordBytes)
-				+ (entry.Local is not null ? set.Meshlets.Length * (long)LocalRecordBytes : 0);
+			var estimate = UploadSize( entry, set );
 			if ( uploads is not null ? !uploads.Admits( UploadUse.Meshlets, bytes, estimate ) : bytes > 0 && bytes + estimate > most )
 			{
 				waiting = entry;
@@ -882,7 +964,7 @@ internal sealed class MeshletStore : IDisposable
 
 			// Its records, in a forgotten range's records or in a page with room for all of them
 			int target, first;
-			lock ( gate ) (target, first) = LocalData ? (-1, 0) : TakeRecords( set.Meshlets.Length );
+			lock ( gate ) (target, first) = TakeRecords( set.Meshlets.Length );
 			if ( target < 0 && pageUsed + set.Meshlets.Length > PageRecords )
 			{
 				var size = PageRecords * (long)(MeshletSet.RecordBytes + (LocalData ? LocalRecordBytes : 0));
@@ -912,7 +994,7 @@ internal sealed class MeshletStore : IDisposable
 			if ( staging.IsValid ) list.CopyBuffer( staging, (entry.IndexBytes + 3) & ~3L, into, first * (long)MeshletSet.RecordBytes, recordBytes );
 			else list.UpdateBuffer<MeshletRecord>( into, set.Meshlets, first * (long)MeshletSet.RecordBytes );
 			bytes += recordBytes;
-			if ( entry.Local is { } local ) bytes += UploadLocal( list, set, local, s.Format == IndexFormat.UInt32, entry );
+			if ( entry.Local is { } local ) bytes += UploadLocal( list, set, local, s.Format == IndexFormat.UInt32, entry, into, first );
 			if ( entry.Corners is { } table ) bytes += UploadCorners( list, table, entry );
 
 			// Freed once the GPU has run the copies
@@ -939,24 +1021,55 @@ internal sealed class MeshletStore : IDisposable
 		gpu.Submit( list );
 	}
 
+	static long UploadSize( Entry entry, MeshletSet set )
+	{
+		var width = entry.Source.Format == IndexFormat.UInt32 ? 4L : 2L;
+		var bytes = (set.InPlace ? 0 : set.IndexCount * width) + set.Meshlets.Length * (long)MeshletSet.RecordBytes;
+		if ( entry.Local is { } local )
+			bytes += local.Triangles.Length * 4L + ((local.Vertices.Length * width + 3) & ~3L) + set.Meshlets.Length * (long)LocalRecordBytes;
+		if ( entry.Corners is { } corners ) bytes += corners.Words.Length * 4L;
+		return bytes;
+	}
+
+	DataAllocation AllocateData( long bytes )
+	{
+		lock ( gate )
+		{
+			foreach ( var data in dataPages )
+			{
+				if ( data.Space.TryAllocate( bytes, out var at ) ) return new( data, at, bytes );
+			}
+
+			var capacity = Math.Max( DataPageBytes, bytes );
+			var buffer = gpu.CreateBuffer( new BufferInfo { Size = capacity, Usage = BufferUsage.Storage | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Borealis meshlet data page" } );
+			var made = new DataPage( buffer, gpu.BindlessIndex( buffer ), capacity );
+			dataPages.Add( made );
+			if ( !made.Space.TryAllocate( bytes, out var start ) ) throw new InvalidOperationException( "Meshlet payload exceeds its data page" );
+			return new( made, start, bytes );
+		}
+	}
+
+	void FreeData( DataAllocation allocation )
+	{
+		if ( allocation.Page is not { } data ) return;
+		data.Space.Free( allocation.Offset, allocation.Bytes );
+		if ( data.Space.Used != 0 ) return;
+		dataPages.Remove( data );
+		gpu.Destroy( data.Buffer );
+	}
+
 	/// <summary>
 	/// A range's local triangles and vertices into a data page with room for them (vertices in the range's index size), and
 	/// each meshlet's local record after its page's records. Bytes uploaded.
 	/// </summary>
-	long UploadLocal( CommandList list, MeshletSet set, MeshletLocal local, bool wide, Entry entry )
+	long UploadLocal( CommandList list, MeshletSet set, MeshletLocal local, bool wide, Entry entry, BufferHandle recordsPage, int firstRecord )
 	{
 		var triangleBytes = local.Triangles.Length * 4L;
 		var vertexBytes = (local.Vertices.Length * (wide ? 4L : 2L) + 3) & ~3L;
-		if ( dataUsed + triangleBytes + vertexBytes > DataPageBytes )
-		{
-			dataPage = gpu.CreateBuffer( new BufferInfo { Size = DataPageBytes, Usage = BufferUsage.Storage | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Borealis meshlet data page" } );
-			dataPages.Add( dataPage );
-			dataSlot = gpu.BindlessIndex( dataPage );
-			dataUsed = 0;
-		}
-
-		var trianglesAt = dataUsed;
-		var verticesAt = dataUsed + triangleBytes;
+		var data = entry.LocalAllocation = AllocateData( triangleBytes + vertexBytes );
+		var dataPage = data.Page.Buffer;
+		var trianglesAt = data.Offset;
+		var verticesAt = trianglesAt + triangleBytes;
 		if ( entry.Staging.IsValid )
 		{
 			if ( triangleBytes > 0 ) list.CopyBuffer( entry.Staging, entry.LocalTrianglesAt, dataPage, trianglesAt, triangleBytes );
@@ -975,21 +1088,19 @@ internal sealed class MeshletStore : IDisposable
 			list.UpdateBuffer<ushort>( dataPage, narrow, verticesAt );
 		}
 
-		dataUsed += triangleBytes + vertexBytes;
-
 		var records = new MeshletLocalRecord[set.Meshlets.Length];
 		for ( int m = 0; m < set.Meshlets.Length; m++ )
 		{
 			records[m] = new MeshletLocalRecord
 			{
-				Data = (uint)dataSlot,
+				Data = (uint)data.Page.Slot,
 				Triangles = (uint)(trianglesAt + set.Meshlets[m].FirstTriangle * 4L),
 				Vertices = (uint)(verticesAt + local.FirstVertex[m] * (wide ? 4L : 2L)),
 				VertexCount = (uint)local.VertexCount[m],
 			};
 		}
 
-		list.UpdateBuffer<MeshletLocalRecord>( page, records, PageRecords * (long)MeshletSet.RecordBytes + pageUsed * (long)LocalRecordBytes );
+		list.UpdateBuffer<MeshletLocalRecord>( recordsPage, records, PageRecords * (long)MeshletSet.RecordBytes + firstRecord * (long)LocalRecordBytes );
 		return triangleBytes + vertexBytes + records.Length * (long)LocalRecordBytes;
 	}
 
@@ -1000,25 +1111,17 @@ internal sealed class MeshletStore : IDisposable
 	long UploadCorners( CommandList list, MeshletCorners table, Entry entry )
 	{
 		var bytes = table.Words.Length * 4L;
-		if ( dataUsed + bytes > DataPageBytes )
-		{
-			dataPage = gpu.CreateBuffer( new BufferInfo { Size = DataPageBytes, Usage = BufferUsage.Storage | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Borealis meshlet data page" } );
-			dataPages.Add( dataPage );
-			dataSlot = gpu.BindlessIndex( dataPage );
-			dataUsed = 0;
-		}
-
-		if ( entry.Staging.IsValid ) list.CopyBuffer( entry.Staging, entry.CornersAt, dataPage, dataUsed, bytes );
-		else list.UpdateBuffer<uint>( dataPage, table.Words, dataUsed );
+		var data = entry.CornerAllocation = AllocateData( bytes );
+		if ( entry.Staging.IsValid ) list.CopyBuffer( entry.Staging, entry.CornersAt, data.Page.Buffer, data.Offset, bytes );
+		else list.UpdateBuffer<uint>( data.Page.Buffer, table.Words, data.Offset );
 		lock ( gate )
 		{
-			entry.CornerSlot = (uint)dataSlot + 1;
-			entry.CornerAt = (uint)dataUsed;
+			entry.CornerSlot = ((uint)data.Page.Slot + 1) | (table.Sparse ? 0x80000000u : 0u);
+			entry.CornerAt = (uint)data.Offset;
 			(entry.CornerLow, entry.CornerSpan) = (table.Low, table.Span);
 			CornerTableBytes += bytes;
 		}
 
-		dataUsed += bytes;
 		return bytes;
 	}
 
@@ -1146,7 +1249,7 @@ internal sealed class MeshletStore : IDisposable
 
 		pages.Clear();
 		pageLive.Clear();
-		foreach ( var p in dataPages ) gpu.Destroy( p );
+		foreach ( var p in dataPages ) gpu.Destroy( p.Buffer );
 		dataPages.Clear();
 		if ( runs.IsValid ) gpu.Destroy( runs );
 		if ( corners.IsValid ) gpu.Destroy( corners );

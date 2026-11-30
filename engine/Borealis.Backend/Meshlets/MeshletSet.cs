@@ -109,22 +109,15 @@ internal sealed class MeshletSet
 	/// </summary>
 	public MeshletLocal Local()
 	{
-		uint min = uint.MaxValue, max = 0;
 		var indices = IndexSpan;
-		foreach ( var index in indices )
-		{
-			min = Math.Min( min, index );
-			max = Math.Max( max, index );
-		}
-
-		// Per index value, the last meshlet that numbered it (plus one) and its number there; scratch from the shared pools
-		var range = indices.Length == 0 ? 0 : (int)(max - min + 1);
-		var seen = scratch.Rent<int>( range );
-		var number = scratch.Rent<byte>( range );
+		using var remap = VertexRemap.Make( indices, scratch );
+		// Per distinct index, the last meshlet that numbered it (plus one) and its number there.
+		var seen = scratch.Rent<int>( remap.Count );
+		var number = scratch.Rent<byte>( remap.Count );
 		var vertices = scratch.Rent<uint>( indices.Length );
 		try
 		{
-			seen.AsSpan( 0, range ).Clear();
+			seen.AsSpan( 0, remap.Count ).Clear();
 			var vertexCount = 0;
 			var triangles = new uint[Triangles];
 			var first = new int[Meshlets.Length];
@@ -139,7 +132,7 @@ internal sealed class MeshletSet
 					for ( int c = 0; c < 3; c++ )
 					{
 						var index = indices[(int)(t * 3 + c)];
-						var at = (int)(index - min);
+						var at = remap.Local( index );
 						if ( seen[at] != m + 1 )
 						{
 							if ( vertexCount - first[m] > byte.MaxValue ) throw new InvalidOperationException( "A meshlet with more than 256 vertices" );
@@ -187,14 +180,17 @@ internal sealed class MeshletSet
 	/// <summary>
 	/// The range's triangles by first corner, which a visibility id names a triangle by (its provoking vertex): for each index
 	/// value from the lowest first corner to the highest, where its triangles start, then one more for the end; then each
-	/// triangle's number in meshlet order, grouped by first corner. <see cref="MeshletCorners.Span"/> values have
-	/// <c>Span + 1 + Triangles</c> words.
+	/// triangle's number in meshlet order, grouped by first corner. Sparse tables prefix these same runs with a unique
+	/// key count and sorted first-corner keys instead of indexing the whole span directly.
 	/// </summary>
-	public MeshletCorners Corners()
+	public MeshletCorners Corners( int maxWords = int.MaxValue )
 	{
 		var triangles = Triangles;
 		if ( triangles == 0 ) return null;
 		var (low, spanValues) = FirstCorners();
+		if ( spanValues == 0 ) return null;
+		if ( spanValues > 2L * triangles + 1 || (long)spanValues + 1 + triangles > maxWords )
+			return SparseCorners( low, spanValues, triangles, maxWords );
 		var span = (int)spanValues;
 		var words = new uint[span + 1 + triangles];
 
@@ -209,9 +205,60 @@ internal sealed class MeshletSet
 			at += count;
 		}
 
-		var next = words.AsSpan( 0, span ).ToArray();
-		for ( int t = 0; t < triangles; t++ ) words[span + 1 + next[indices[t * 3] - low]++] = (uint)t;
+		var next = scratch.Rent<uint>( span );
+		try
+		{
+			words.AsSpan( 0, span ).CopyTo( next );
+			for ( int t = 0; t < triangles; t++ ) words[span + 1 + next[indices[t * 3] - low]++] = (uint)t;
+		}
+		finally
+		{
+			scratch.Return( next );
+		}
 		return new MeshletCorners { Words = words, Low = low, Span = (uint)span };
+	}
+
+	MeshletCorners SparseCorners( uint low, uint span, int triangles, int maxWords )
+	{
+		if ( (long)triangles + 4 > maxWords ) return null;
+		var sorted = scratch.Rent<ulong>( triangles );
+		try
+		{
+			var indices = IndexSpan;
+			var entries = sorted.AsSpan( 0, triangles );
+			for ( int t = 0; t < triangles; t++ ) entries[t] = ((ulong)indices[t * 3] << 32) | (uint)t;
+			entries.Sort();
+
+			var count = 1;
+			for ( int t = 1; t < triangles; t++ )
+				if ( entries[t] >> 32 != entries[t - 1] >> 32 ) count++;
+			var wordsNeeded = 2L * count + 2 + triangles;
+			if ( wordsNeeded > maxWords ) return null;
+
+			var words = new uint[(int)wordsNeeded];
+			words[0] = (uint)count;
+			var offsetsAt = 1 + count;
+			var trianglesAt = offsetsAt + count + 1;
+			var key = 0;
+			words[1] = (uint)(entries[0] >> 32);
+			for ( int t = 0; t < triangles; t++ )
+			{
+				var corner = (uint)(entries[t] >> 32);
+				if ( corner != words[1 + key] )
+				{
+					key++;
+					words[1 + key] = corner;
+					words[offsetsAt + key] = (uint)t;
+				}
+				words[trianglesAt + t] = (uint)entries[t];
+			}
+			words[offsetsAt + count] = (uint)triangles;
+			return new MeshletCorners { Words = words, Low = low, Span = span, Sparse = true };
+		}
+		finally
+		{
+			scratch.Return( sorted );
+		}
 	}
 }
 
@@ -221,6 +268,7 @@ internal sealed class MeshletCorners
 	public uint[] Words { get; init; }
 	public uint Low { get; init; }
 	public uint Span { get; init; }
+	public bool Sparse { get; init; }
 }
 
 /// <summary>

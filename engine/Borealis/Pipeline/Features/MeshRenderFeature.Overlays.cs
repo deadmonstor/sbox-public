@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Runtime.InteropServices;
 
 namespace Borealis.Features;
@@ -92,10 +91,7 @@ internal sealed partial class MeshRenderFeature
 			return;
 		}
 
-		var batches = ArrayPool<GpuContext.GpuDrivenBatch>.Shared.Rent( items.Length );
-		var taken = ArrayPool<int>.Shared.Rent( items.Length );
-		var drawn = ArrayPool<bool>.Shared.Rent( items.Length );
-		var left = ArrayPool<DrawItem>.Shared.Rent( items.Length );
+		var scratch = new DrawScratch();
 		try
 		{
 			for ( int i = 0; i < items.Length; )
@@ -114,17 +110,24 @@ internal sealed partial class MeshRenderFeature
 					Aggregates.DrawOverlayOrder( context, view, listed[nextListed++], layer, ref stats );
 				}
 
+				scratch.ResetBatches();
 				var count = 0;
 				for ( int k = i; k < j; k++ )
 				{
 					if ( OverlayBatch( runs, items[k], layer ) is not { } batch ) continue;
-					batches[count] = batch;
-					taken[count++] = k;
+					scratch.Add( batch, k );
+					count++;
 				}
 
-				var drawnSpan = drawn.AsSpan( 0, count );
-				drawnSpan.Clear();
-				if ( count > 0 ) context.DrawGpuDriven( layer.ShaderMode, batches.AsSpan( 0, count ), default, overlayTransforms, 0, 0, drawnSpan );
+				if ( count == 0 )
+				{
+					DrawItems( context, view, runs, items[i..j], layer, ref stats, MeshRuns.StaticOverlay );
+					i = j;
+					continue;
+				}
+
+				var drawnSpan = scratch.Drawn();
+				context.DrawGpuDriven( layer.ShaderMode, scratch.Batches.AsSpan( 0, count ), default, overlayTransforms, 0, 0, drawnSpan );
 
 				// Ones the device took in a listed order should have been in the list: a change it hasn't seen, so the next
 				// frame's lists are made again
@@ -133,9 +136,10 @@ internal sealed partial class MeshRenderFeature
 				// Then what it didn't take, the classic way, in their order
 				var leftCount = 0;
 				var t = 0;
+				Span<DrawItem> left = default;
 				for ( int k = i; k < j; k++ )
 				{
-					var isTaken = t < count && taken[t] == k;
+					var isTaken = t < count && scratch.Taken[t] == k;
 					if ( isTaken && drawnSpan[t++] )
 					{
 						ref readonly var run = ref runs[items[k].Run];
@@ -147,10 +151,11 @@ internal sealed partial class MeshRenderFeature
 						continue;
 					}
 
+					if ( left.IsEmpty ) left = scratch.Left( j - i );
 					left[leftCount++] = items[k];
 				}
 
-				if ( leftCount > 0 ) DrawItems( context, view, runs, left.AsSpan( 0, leftCount ), layer, ref stats, MeshRuns.StaticOverlay );
+				if ( leftCount > 0 ) DrawItems( context, view, runs, left[..leftCount], layer, ref stats, MeshRuns.StaticOverlay );
 				i = j;
 			}
 
@@ -159,10 +164,7 @@ internal sealed partial class MeshRenderFeature
 		}
 		finally
 		{
-			ArrayPool<GpuContext.GpuDrivenBatch>.Shared.Return( batches, clearArray: true );
-			ArrayPool<int>.Shared.Return( taken );
-			ArrayPool<bool>.Shared.Return( drawn );
-			ArrayPool<DrawItem>.Shared.Return( left );
+			scratch.Dispose();
 		}
 	}
 

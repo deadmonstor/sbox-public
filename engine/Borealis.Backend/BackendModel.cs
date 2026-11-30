@@ -1,6 +1,7 @@
 using Borealis.Gpu;
 using Borealis.Source2.Models;
 using Borealis.Source2.Shaders;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 
@@ -75,7 +76,23 @@ internal readonly record struct SkinnedVertexBuffer( BufferHandle Buffer, int Ve
 			}
 		}
 
+		// skinning_cs reads by byte address, independently of the field's fixed-function format.
+		if ( source.Count > 0 )
+		{
+			CheckLoad( source.Stride, 0, 12, "position" );
+			CheckLoad( source.Stride, normal, compressed ? 4 : 12, "normal" );
+			if ( !compressed && tangent != -1 ) CheckLoad( source.Stride, tangent, 16, "tangent" );
+			if ( boneWeights != -1 ) CheckLoad( source.Stride, boneWeights, 4, "bone weights" );
+			if ( boneIndices != -1 ) CheckLoad( source.Stride, boneIndices, boneIndexBits == 16 ? 8 : 4, "bone indices" );
+		}
+
 		return new SkinnedVertexBuffer( buffer, source.Count, cacheOffset, source.Stride, boneIndices, boneIndexBits, boneWeights, normal, tangent, compressed );
+	}
+
+	static void CheckLoad( int stride, int offset, int bytes, string field )
+	{
+		if ( offset < 0 || (long)offset + bytes > stride )
+			throw new InvalidDataException( $"Skinning reads {bytes} bytes of {field} at byte {offset}, outside vertex stride {stride}" );
 	}
 }
 
@@ -164,12 +181,15 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 	/// and by a colour pass (bit 2, <see cref="FirstLodRequest"/>).
 	/// </summary>
 	readonly int[][] meshletRequested;
+	const int SharedIndices = 1 << 3;
+
+	internal bool CanRewriteIndices( int mesh, int call ) => (System.Threading.Volatile.Read( ref meshletRequested[mesh][call] ) & SharedIndices) == 0;
 	readonly SkinnedVertexBuffer[][] skinnedBuffers;
 	readonly VertexCacheDraw?[][] vertexCacheDraws;
 	readonly List<BufferHandle> buffers = new();
 
-	// Its vertices and indices in the GPU-driven pages (slot, bytes), given back when it's freed
-	readonly List<(int Slot, int Bytes)> pageRanges = new();
+	// A pooled index hold also keeps the exact interval so its generated payloads can retire on a shared page.
+	readonly List<(int Slot, int Bytes, uint FirstIndex, uint IndexCount)> pageRanges = new();
 
 	// The materials its draws hold (BackendDevice.ModelMaterial), let go when it's freed
 	readonly List<string> materialPaths = new();
@@ -234,7 +254,11 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 
 		// A skinned mesh's draws, or a draw outside the GPU-driven pages, have none
 		var geometry = draws[mesh][call];
-		if ( geometry.Pooled is not { } pooled || Animated( File.Meshes[mesh] ) ) return levels[mesh][call] = GeneratedLevels.None;
+		var sourceMesh = File.Meshes[mesh];
+		if ( geometry.Pooled is not { } pooled || Animated( sourceMesh ) ) return levels[mesh][call] = GeneratedLevels.None;
+		var streams = sourceMesh.DrawCalls[call].VertexBuffers;
+		if ( streams.Count == 0 || !sourceMesh.VertexBuffers[streams[0].Buffer].IsVertexAligned( streams[0].Offset ) )
+			return levels[mesh][call] = GeneratedLevels.None;
 
 		var range = new Meshlets.MeshletStore.Range( pooled.IndexPageSlot, pooled.FirstIndex + (uint)draw.StartIndex, (uint)draw.IndexCount, geometry.BaseVertex );
 		if ( FirstLodRequest( mesh, call, color: true ) && Meshlets.MeshletStore.SourceOf( this, mesh, call, pooled.IndexPage, pooled.IndexFormat ) is { } source )
@@ -273,7 +297,7 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 	/// </summary>
 	internal bool GeneratesLevels { get; }
 
-	BackendModel( BackendDevice device, ModelFile file, bool generatesLevels )
+	BackendModel( BackendDevice device, ModelFile file, bool generatesLevels, bool deferred = false )
 	{
 		this.device = device;
 		File = file;
@@ -283,9 +307,10 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 		levels = new GeneratedLevels[file.Meshes.Count][];
 		skinnedBuffers = new SkinnedVertexBuffer[file.Meshes.Count][];
 		vertexCacheDraws = new VertexCacheDraw?[file.Meshes.Count][];
+		if ( deferred ) return;
 		try
 		{
-			Make( file );
+			Make( file, 0, file.Meshes.Count );
 
 			// Its buffers are on the GPU: the CPU copies go, and what reads one later (meshlets, levels, a trace) decodes it again
 			file.ReleaseBuffers();
@@ -315,17 +340,33 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 		return (int)Math.Min( bytes, (long)mesh.IndexBuffers[buffer].Count * size );
 	}
 
-	void Make( ModelFile file )
+	void Make( ModelFile file, int firstMesh, int end, Builder pending = null )
 	{
 		var gpu = device.Gpu;
 
-		// The vertex ids its vertex-cache draws read, made here rather than while a frame records
-		if ( file.Meshes.Any( Animated ) ) _ = device.VertexIds;
-
-		for ( int m = 0; m < file.Meshes.Count; m++ )
+		for ( int m = firstMesh; m < end; m++ )
 		{
 			var mesh = file.Meshes[m];
 			var skinned = Animated( mesh );
+			var positionStreams = device.PositionStreams && !skinned;
+			mesh.ValidateRepackedVertexStreams( positionStreams );
+
+			// Compute skinning reads each vertex buffer from its start and writes it into the mesh's block of
+			// the cache (CRenderMesh's m_VBSizeOffsets). Check those reads before allocating GPU buffers.
+			skinnedBuffers[m] = skinned ? new SkinnedVertexBuffer[mesh.VertexBuffers.Count] : [];
+			if ( skinned )
+			{
+				var cacheOffset = 0;
+				for ( int v = 0; v < skinnedBuffers[m].Length; v++ )
+				{
+					var source = mesh.VertexBuffers[v];
+					skinnedBuffers[m][v] = SkinnedVertexBuffer.From( default, source, cacheOffset );
+					cacheOffset += source.Count;
+				}
+
+				// Its vertex-cache draw's IDs are made here, not while a frame records.
+				_ = device.VertexIds;
+			}
 
 			// Static meshes also go in the GPU-driven pages, when the device keeps them. Skinned ones keep buffers of their own,
 			// which compute skinning reads from their start, each with a slot in the raw buffer array when the device draws
@@ -336,8 +377,12 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 			var vertexBuffers = new (BufferHandle Buffer, long Offset, VertexLayout Layout, bool Compressed, int PageSlot)[mesh.VertexBuffers.Count];
 			for ( int v = 0; v < vertexBuffers.Length; v++ )
 			{
-				vertexBuffers[v] = Upload( gpu, mesh.VertexBuffers[v], $"{file.Name} {mesh.Name} vertices {v}", skinned, tables );
-				if ( skinned && indexTables is not null ) vertexBuffers[v].PageSlot = gpu.TryBindlessIndex( vertexBuffers[v].Buffer, out var slot, BackendDevice.RawBufferReserve ) ? Slotted( slot ) : device.NoteSkinnedWithoutSlot( file.Name );
+				vertexBuffers[v] = Upload( gpu, mesh.VertexBuffers[v], $"{file.Name} {mesh.Name} vertices {v}", skinned, tables, pending );
+				if ( skinned )
+				{
+					skinnedBuffers[m][v] = skinnedBuffers[m][v] with { Buffer = vertexBuffers[v].Buffer };
+					if ( indexTables is not null ) vertexBuffers[v].PageSlot = gpu.TryBindlessIndex( vertexBuffers[v].Buffer, out var slot, BackendDevice.RawBufferReserve ) ? Slotted( slot ) : device.NoteSkinnedWithoutSlot( file.Name );
+				}
 			}
 
 			// Positions alone, for depth-only draws that read nothing else (skinned meshes draw depth from the vertex cache)
@@ -345,21 +390,7 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 			for ( int v = 0; v < vertexBuffers.Length; v++ )
 			{
 				positions[v] = (default, 0, -1);
-				if ( device.PositionStreams && !skinned ) positions[v] = UploadPositions( gpu, mesh.VertexBuffers[v], $"{file.Name} {mesh.Name} positions {v}", tables );
-			}
-
-			// Compute skinning reads a skinned mesh's vertex buffers by byte address, and writes each into the mesh's block
-			// of the vertex cache after the ones before it (CRenderMesh's m_VBSizeOffsets)
-			skinnedBuffers[m] = [];
-			if ( skinned )
-			{
-				skinnedBuffers[m] = new SkinnedVertexBuffer[vertexBuffers.Length];
-				var cacheOffset = 0;
-				for ( int v = 0; v < vertexBuffers.Length; v++ )
-				{
-					skinnedBuffers[m][v] = SkinnedVertexBuffer.From( vertexBuffers[v].Buffer, mesh.VertexBuffers[v], cacheOffset );
-					cacheOffset += mesh.VertexBuffers[v].Count;
-				}
+				if ( positionStreams ) positions[v] = UploadPositions( gpu, mesh.VertexBuffers[v], $"{file.Name} {mesh.Name} positions {v}", tables, pending );
 			}
 
 			// Indices likewise: in a page of their size when the device keeps them, which the classic path binds too
@@ -369,22 +400,25 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 				var source = mesh.IndexBuffers[i];
 				var data = source.Data;
 				var format = source.Size == 4 ? IndexFormat.UInt32 : IndexFormat.UInt16;
-				if ( indexTables is not null )
+				var levelBytes = indexTables is not null && !skinned && GeneratesLevels ? LevelCandidateBytes( file, mesh, i ) : 0;
+				if ( indexTables is not null && indexTables.FitsIndexPage( data.Length, levelBytes ) )
 				{
-					var (page, slot, first) = indexTables.AddIndices( data, format, skinned || !GeneratesLevels ? 0 : LevelCandidateBytes( file, mesh, i ) );
-					pageRanges.Add( (slot, data.Length) );
+					var (page, slot, first) = pending is null ? indexTables.AddIndices( data, format, levelBytes ) : indexTables.ReserveIndices( data.Length, format, levelBytes );
+					pending?.Add( page, first * (long)source.Size, data );
+					pageRanges.Add( (slot, data.Length, first, (uint)source.Count) );
 					indexBuffers[i] = (page, first * (long)source.Size, format, page, slot, first);
 					continue;
 				}
 
 				var buffer = gpu.CreateBuffer( new BufferInfo { Size = Math.Max( data.Length, 4 ), Usage = BufferUsage.Index, Name = $"{file.Name} {mesh.Name} indices {i}" } );
-				if ( data.Length > 0 ) gpu.WriteBuffer( buffer, data );
+				WriteOrQueue( pending, gpu, buffer, 0, data );
 				buffers.Add( buffer );
 				indexBuffers[i] = (buffer, 0, format, default, -1, 0);
 			}
 
 			draws[m] = new DrawGeometry[mesh.DrawCalls.Count];
 			meshletRequested[m] = new int[mesh.DrawCalls.Count];
+			if ( indexTables is not null ) MarkSharedIndices( mesh, meshletRequested[m] );
 			levels[m] = new GeneratedLevels[mesh.DrawCalls.Count];
 			vertexCacheDraws[m] = new VertexCacheDraw?[mesh.DrawCalls.Count];
 			var firstVertexId = 0;
@@ -418,9 +452,12 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 				if ( indexTables is not null && indices.Page.IsValid && vertices.PageSlot >= 0 )
 				{
 					var record = indexTables.Geometry( vertices.PageSlot, vertices.Offset + vertexOffset, vertices.Layout, vertexCount );
-					var positionsRecord = position.Slot >= 0 ? indexTables.Geometry( position.Slot, positionOffset, device.Layout( PositionLayout ), vertexCount ) : 0u;
-					var indexSize = indices.Format == IndexFormat.UInt32 ? 4 : 2;
-					pooled = new PooledGeometry( record, indices.Page, indices.PageSlot, indices.PageFirst + (uint)(indexOffset / indexSize), indices.Format, positionsRecord, vertexCount );
+					if ( record != 0 )
+					{
+						var positionsRecord = position.Slot >= 0 ? indexTables.Geometry( position.Slot, positionOffset, device.Layout( PositionLayout ), vertexCount ) : 0u;
+						var indexSize = indices.Format == IndexFormat.UInt32 ? 4 : 2;
+						pooled = new PooledGeometry( record, indices.Page, indices.PageSlot, indices.PageFirst + (uint)(indexOffset / indexSize), indices.Format, positionsRecord, vertexCount );
+					}
 				}
 
 				draws[m][d] = new DrawGeometry( vertices.Buffer, vertices.Offset + vertexOffset, indices.Buffer, indices.Offset + indexOffset, indices.Format, call.BaseVertex, vertices.Layout, !vertices.Compressed, pooled );
@@ -451,6 +488,121 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 		}
 	}
 
+	/// <summary>A model under construction: lay out one mesh at a time, then record its buffers in bands before publishing it.</summary>
+	internal sealed class Builder : IDisposable
+	{
+		BackendModel geometry;
+		int next;
+		readonly List<UploadRange> uploads = [];
+		int uploadAt, byteAt;
+
+		record struct UploadRange( BufferHandle Buffer, long Offset, byte[] Data, int Length, bool Pooled );
+
+		public Builder( BackendDevice device, ModelFile file, bool generateLevels )
+			=> geometry = new BackendModel( device, file, generateLevels, deferred: true );
+
+		public bool Ready => uploads.Count == 0 && next == geometry.File.Meshes.Count;
+
+		public void Add( BufferHandle buffer, long offset, byte[] data, int length = -1, bool pooled = false )
+		{
+			length = length < 0 ? data.Length : length;
+			if ( length != 0 ) uploads.Add( new( buffer, offset, data, length, pooled ) );
+		}
+
+		public long NextUploadBytes( long room )
+		{
+			if ( uploads.Count == 0 )
+				return Animated( geometry.File.Meshes[next] ) && !geometry.device.VertexIdsCreated ? BackendDevice.MaxVertexIds * sizeof( float ) : 0;
+			var remaining = uploads[uploadAt].Length - byteAt;
+			var limit = Math.Min( room, 1 << 20 );
+			if ( remaining <= limit ) return remaining;
+			var bytes = limit & ~3L;
+			return bytes > 0 ? bytes : Math.Min( remaining, 4 );
+		}
+
+		public void Step( int bytes )
+		{
+			if ( uploads.Count == 0 )
+			{
+				geometry.Make( geometry.File, next, next + 1, this );
+				next++;
+				return;
+			}
+
+			ref var item = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan( uploads )[uploadAt];
+			geometry.device.Gpu.WriteBuffer( item.Buffer, item.Data.AsSpan( byteAt, bytes ), item.Offset + byteAt );
+			byteAt += bytes;
+			if ( byteAt < item.Length ) return;
+			FreeScratch( ref item );
+			if ( ++uploadAt < uploads.Count )
+			{
+				byteAt = 0;
+				return;
+			}
+			uploads.Clear();
+			uploadAt = byteAt = 0;
+		}
+
+		void FreeScratch( ref UploadRange item )
+		{
+			if ( item.Pooled ) geometry.device.Scratch.Return( item.Data );
+			item = default;
+		}
+
+		public RenderMesh Complete<T>( ulong meshGroups, bool drawFastPath, T source, Func<T, int, int, GpuMaterial> runtimeMaterial )
+		{
+			geometry.File.ReleaseBuffers();
+			var mesh = Create( geometry, geometry.device, geometry.File, meshGroups, 0, drawFastPath, source, runtimeMaterial );
+			geometry = null;
+			return mesh;
+		}
+
+		public void Dispose()
+		{
+			if ( geometry is null ) return;
+			foreach ( ref var item in System.Runtime.InteropServices.CollectionsMarshal.AsSpan( uploads ) ) FreeScratch( ref item );
+			uploads.Clear();
+			geometry.Free();
+		}
+	}
+
+	static void WriteOrQueue( Builder pending, Device gpu, BufferHandle buffer, long offset, byte[] data )
+	{
+		if ( data.Length == 0 ) return;
+		if ( pending is null ) gpu.WriteBuffer( buffer, data, offset );
+		else pending.Add( buffer, offset, data );
+	}
+
+	// A runtime meshlet rewrite can change a classic draw that references part of the same index interval.
+	static void MarkSharedIndices( ModelMesh mesh, Span<int> flags )
+	{
+		if ( flags.Length < 2 ) return;
+		var ranges = new List<(int Buffer, long Start, long End, int Draw)>( flags.Length );
+		for ( int d = 0; d < flags.Length; d++ )
+		{
+			var call = mesh.DrawCalls[d];
+			if ( call.IndexCount <= 0 ) continue;
+			var (buffer, offset) = call.IndexBuffer;
+			var size = mesh.IndexBuffers[buffer].Size;
+			var start = offset + (long)call.StartIndex * size;
+			ranges.Add( (buffer, start, start + (long)call.IndexCount * size, d) );
+		}
+
+		ranges.Sort();
+		var previous = (Buffer: -1, End: 0L, Draw: 0);
+		foreach ( var range in ranges )
+		{
+			if ( previous.Buffer == range.Buffer && previous.End > range.Start )
+			{
+				flags[previous.Draw] |= SharedIndices;
+				flags[range.Draw] |= SharedIndices;
+				if ( previous.End >= range.End ) continue;
+			}
+
+			previous = (range.Buffer, range.End, range.Draw);
+		}
+	}
+
 	// Slots of the raw buffer array its skinned vertex buffers hold, freed with them
 	int slots;
 
@@ -467,7 +619,7 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 	/// 8:8:8:8 encoding are repacked as 10:10:10:2, as native does for shaders that decode it (every s&amp;box shader that
 	/// reads <c>UncompressedTangentFrame</c>). Skinned meshes' buffers are storage buffers too, which compute skinning reads.
 	/// </summary>
-	(BufferHandle Buffer, long Offset, VertexLayout Layout, bool Compressed, int PageSlot) Upload( Device gpu, MeshVertexBuffer source, string name, bool storage, GpuDrivenTables tables )
+	(BufferHandle Buffer, long Offset, VertexLayout Layout, bool Compressed, int PageSlot) Upload( Device gpu, MeshVertexBuffer source, string name, bool storage, GpuDrivenTables tables, Builder pending )
 	{
 		var data = source.Data;
 		var fields = new List<VertexLayout.Field>();
@@ -487,15 +639,16 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 		var layout = device.Layout( new VertexLayout( source.Stride, fields.ToArray() ) );
 
 		// In a GPU-driven page, which the classic path binds too: one copy for both
-		if ( tables is not null )
+		if ( tables is not null && tables.FitsVertexPage( data.Length ) )
 		{
-			var (page, offset, slot) = tables.AddVertexStream( data );
-			pageRanges.Add( (slot, data.Length) );
+			var (page, offset, slot) = pending is null ? tables.AddVertexStream( data ) : tables.ReserveVertexStream( data.Length );
+			pending?.Add( page, offset, data );
+			pageRanges.Add( (slot, data.Length, 0, 0) );
 			return (page, offset, layout, source.CompressedTangentFrame, slot);
 		}
 
 		var buffer = gpu.CreateBuffer( new BufferInfo { Size = Math.Max( data.Length, 4 ), Usage = storage ? BufferUsage.Vertex | BufferUsage.Storage : BufferUsage.Vertex, Name = name } );
-		if ( data.Length > 0 ) gpu.WriteBuffer( buffer, data );
+		WriteOrQueue( pending, gpu, buffer, 0, data );
 		buffers.Add( buffer );
 		return (buffer, 0, layout, source.CompressedTangentFrame, -1);
 	}
@@ -507,7 +660,7 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 	/// A vertex buffer's positions as three floats each, or nothing when it has none: in a GPU-driven vertex page when
 	/// <paramref name="tables"/> is given (one copy for both paths, with its slot), else a buffer of its own.
 	/// </summary>
-	(BufferHandle Buffer, long Offset, int Slot) UploadPositions( Device gpu, MeshVertexBuffer source, string name, GpuDrivenTables tables )
+	(BufferHandle Buffer, long Offset, int Slot) UploadPositions( Device gpu, MeshVertexBuffer source, string name, GpuDrivenTables tables, Builder pending )
 	{
 		if ( source.Find( "POSITION" ) is not { } field || source.Count == 0 ) return (default, 0, -1);
 
@@ -536,21 +689,31 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 			}
 
 			System.Threading.Interlocked.Add( ref device.PositionStreamBytes, length );
-			if ( tables is not null )
+			if ( tables is not null && tables.FitsVertexPage( length ) )
 			{
-				var placed = tables.AddVertexStream( data );
-				pageRanges.Add( (placed.Slot, length) );
+				var placed = pending is null ? tables.AddVertexStream( data ) : tables.ReserveVertexStream( length );
+				if ( pending is not null )
+				{
+					pending.Add( placed.Buffer, placed.Offset, scratch, length, pooled: true );
+					scratch = null;
+				}
+				pageRanges.Add( (placed.Slot, length, 0, 0) );
 				return placed;
 			}
 
 			var buffer = gpu.CreateBuffer( new BufferInfo { Size = length, Usage = BufferUsage.Vertex, Name = name } );
-			gpu.WriteBuffer( buffer, data );
+			if ( pending is null ) gpu.WriteBuffer( buffer, data );
+			else
+			{
+				pending.Add( buffer, 0, scratch, length, pooled: true );
+				scratch = null;
+			}
 			buffers.Add( buffer );
 			return (buffer, 0, -1);
 		}
 		finally
 		{
-			device.Scratch.Return( scratch );
+			if ( scratch is not null ) device.Scratch.Return( scratch );
 		}
 	}
 
@@ -763,7 +926,7 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 		slots = 0;
 		if ( device.GpuDrivenTables is { } tables )
 		{
-			foreach ( var (slot, bytes) in pageRanges ) tables.ReleaseRange( slot, bytes );
+			foreach ( var (slot, bytes, first, count) in pageRanges ) tables.ReleaseRange( slot, bytes, first, count );
 		}
 
 		pageRanges.Clear();

@@ -18,20 +18,21 @@ internal sealed partial class MeshRenderFeature
 		/// <summary>The frame (<see cref="TransformBuffer.Generation"/>) its entries were found for, and their first slot.</summary>
 		public int Generation, First;
 
-		/// <summary>Each placement's LOD at <see cref="LodGeneration"/> (255 for one not asked yet), for the main camera: every view takes the one the first chose.</summary>
+		/// <summary>The root view's LOD for a placement, valid only when its stamp equals the transform generation.</summary>
 		public byte[] Lods;
-		public int LodGeneration;
-		public InstancedMeshObject.Placement Placement;
+		public int[] LodStamps;
 	}
 
 	InstanceState[] instanceStates = [];
 
-	// One object's placements in one view: each one's LOD or NotDrawn, then how many take each LOD and the ids grouped by LOD
-	const byte NotDrawn = 254, LodUnknown = 255;
-	byte[] instanceDrawn = [];
+	// Single-view survivors, in placement order; group only these ids by LOD after culling.
+	int[] drawnPlacements = [];
+	byte[] drawnLods = [];
 	uint[] instanceIds = [];
 	int[] lodCounts = [], lodStarts = [];
 	float[] lodScale = [], lodFallback = [];
+	readonly Dictionary<(int Object, int Placement), int> framePlacementSlots = new();
+	int placementSlotsGeneration = -1;
 
 	/// <summary>Placements the CPU path culled since the feature was made - for tests.</summary>
 	internal int InstancesCulled { get; private set; }
@@ -47,7 +48,7 @@ internal sealed partial class MeshRenderFeature
 		var frustum = pass.View.Frustum;
 		var size = pass.KeepsSmallCasters ? default : SizeCull.ForPass( pass );
 		var sphere = pass.LightSphere;
-		var texels = pass.LodTexelsPerUnit;
+		var texels = LodTexels( pass );
 		var splits = pass.SplitsLods;
 		if ( instanceStates.Length < objects.Length ) Array.Resize( ref instanceStates, Math.Max( objects.Length, instanceStates.Length * 2 ) );
 
@@ -58,26 +59,25 @@ internal sealed partial class MeshRenderFeature
 
 			var placement = obj.Placed;
 			var count = placement.Centers.Length;
-			var first = FirstSlot( obj, index, world, transforms );
+			if ( !ReferenceEquals( instanceStates[index].Object, obj ) ) instanceStates[index] = new InstanceState { Object = obj, Generation = -1 };
 			ref var state = ref instanceStates[index];
 			var lodCount = model.LodCount;
 
-			// The LODs chosen from the root camera, once a frame; a view of its own texels chooses its own
+			// Share only root camera LODs. A local shadow or texel-sized view selects its own.
 			byte[] lods = null;
-			if ( texels <= 0 && lodCount > 1 )
+			int[] lodStamps = null;
+			if ( texels <= 0 && sphere is null && lodCount > 1 )
 			{
-				if ( state.Lods is null || state.Lods.Length != count || !ReferenceEquals( state.Placement, placement ) || state.LodGeneration != transforms.Generation )
+				if ( state.Lods is null || state.Lods.Length < count )
 				{
-					if ( state.Lods is null || state.Lods.Length != count ) state.Lods = new byte[count];
-					Array.Fill( state.Lods, LodUnknown );
-					state.Placement = placement;
-					state.LodGeneration = transforms.Generation;
+					state.Lods = new byte[count];
+					state.LodStamps = new int[count];
+					Array.Fill( state.LodStamps, -1 );
 				}
-
 				lods = state.Lods;
+				lodStamps = state.LodStamps;
 			}
 
-			if ( instanceDrawn.Length < count ) instanceDrawn = new byte[Math.Max( count, instanceDrawn.Length * 2 )];
 			if ( lodCounts.Length < lodCount )
 			{
 				lodCounts = new int[lodCount];
@@ -102,39 +102,39 @@ internal sealed partial class MeshRenderFeature
 
 				// A cluster outside the view has every placement outside; one inside has every placement inside
 				var containment = frustum.Classify( clusterCenters[c], clusterExtents[c] );
-				if ( containment == Culling.Containment.Outside )
-				{
-					instanceDrawn.AsSpan( start, end - start ).Fill( NotDrawn );
-					continue;
-				}
+				if ( containment == Culling.Containment.Outside ) continue;
 
 				var inside = containment == Culling.Containment.Inside;
 				for ( int i = start; i < end; i++ )
 				{
 					var center = centers[i];
 					var extent = extents[i];
-					if ( (!inside && !frustum.Intersects( center, extent )) || size.Culls( center, extent ) || (sphere is { } s && center.Distance( s.Center ) - extent.Length > s.Radius) )
-					{
-						instanceDrawn[i] = NotDrawn;
-						continue;
-					}
+					if ( (!inside && !frustum.Intersects( center, extent )) || size.Culls( center, extent ) || (sphere is { } s && center.Distance( s.Center ) - extent.Length > s.Radius) ) continue;
 
 					var lod = 0;
 					if ( lodCount > 1 )
 					{
-						if ( lods is null ) lod = model.LodForScreenSize( texels, scales[i] );
-						else if ( lods[i] != LodUnknown ) lod = lods[i];
-						else lods[i] = (byte)(lod = LodOf( model, center, scales[i], camera, tanHalfFov, screenWidth ));
+						if ( texels > 0 ) lod = model.LodForScreenSize( texels, scales[i] );
+						else if ( lods is null ) lod = LodOf( model, center, scales[i], camera, tanHalfFov, screenWidth );
+						else if ( lodStamps[i] == transforms.Generation ) lod = lods[i];
+						else
+						{
+							lod = LodOf( model, center, scales[i], camera, tanHalfFov, screenWidth );
+							lods[i] = (byte)lod;
+							lodStamps[i] = transforms.Generation;
+						}
 					}
 
 					// The cache and what's drawn over it each take their LODs of an object that animates some (ViewPass.SplitsLods)
-					if ( splits && !pass.DrawsLod( obj, lod ) )
-					{
-						instanceDrawn[i] = NotDrawn;
-						continue;
-					}
+					if ( splits && !pass.DrawsLod( obj, lod ) ) continue;
 
-					instanceDrawn[i] = (byte)lod;
+					if ( drawn == drawnPlacements.Length )
+					{
+						Array.Resize( ref drawnPlacements, Math.Max( 64, drawn * 2 ) );
+						Array.Resize( ref drawnLods, drawnPlacements.Length );
+					}
+					drawnPlacements[drawn] = i;
+					drawnLods[drawn] = (byte)lod;
 					lodCounts[lod]++;
 					textures.AccumulateObject( center, extent, ref lodScale[lod], ref lodFallback[lod], scales[i] );
 					drawn++;
@@ -143,6 +143,12 @@ internal sealed partial class MeshRenderFeature
 
 			InstancesCulled += count - drawn;
 			if ( drawn == 0 ) continue;
+			var first = FirstSlot( obj, index, world, transforms );
+			if ( first < 0 && placementSlotsGeneration != transforms.Generation )
+			{
+				placementSlotsGeneration = transforms.Generation;
+				framePlacementSlots.Clear();
+			}
 
 			// Ids grouped by LOD: each LOD's slice starts where the one before ends
 			if ( instanceIds.Length < drawn ) instanceIds = new uint[Math.Max( drawn, instanceIds.Length * 2 )];
@@ -154,9 +160,17 @@ internal sealed partial class MeshRenderFeature
 			}
 
 			var per = obj.EntriesPerInstance;
-			for ( int i = 0; i < count; i++ )
+			for ( int i = 0; i < drawn; i++ )
 			{
-				if ( instanceDrawn[i] != NotDrawn ) instanceIds[lodStarts[instanceDrawn[i]]++] = (uint)(first + i * per);
+				var placementIndex = drawnPlacements[i];
+				var slot = first + placementIndex * per;
+				if ( first < 0 )
+				{
+					ref var saved = ref CollectionsMarshal.GetValueRefOrAddDefault( framePlacementSlots, (index, placementIndex), out var exists );
+					if ( !exists ) saved = obj.WritePlacement( transforms, placement, placementIndex );
+					slot = saved;
+				}
+				instanceIds[lodStarts[drawnLods[i]]++] = (uint)slot;
 			}
 
 			at = 0;
@@ -192,8 +206,7 @@ internal sealed partial class MeshRenderFeature
 	}
 
 	/// <summary>
-	/// An instanced object's first transform slot this frame: its kept run when it has one (written if its entries are out of date),
-	/// else frame entries, which the first view to ask writes. Asked once a frame, however many views draw it.
+	/// An instanced object's kept run this frame, or -1 when each view appends only the placements it draws.
 	/// </summary>
 	int FirstSlot( InstancedMeshObject obj, int index, RenderWorld world, TransformBuffer transforms )
 	{
@@ -205,13 +218,7 @@ internal sealed partial class MeshRenderFeature
 		{
 			if ( write ) obj.WriteEntries( transforms, first, true );
 		}
-		else
-		{
-			first = transforms.FrameBase + transforms.Count;
-			obj.WriteEntries( transforms, first, false );
-		}
 
-		state.Object = obj;
 		state.Generation = transforms.Generation;
 		state.First = first;
 		return first;

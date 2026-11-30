@@ -56,20 +56,88 @@ internal sealed partial class MeshRenderFeature
 		}
 	}
 
+	// Local to a recording operation: classic callbacks can re-enter the renderer. Grow only for actual GPU batches.
+	struct DrawScratch
+	{
+		internal GpuContext.GpuDrivenBatch[] Batches;
+		internal int[] Taken;
+		bool[] drawn;
+		DrawItem[] left;
+		int count;
+
+		internal void Add( in GpuContext.GpuDrivenBatch batch, int index )
+		{
+			if ( Batches is null || count == Batches.Length || count == Taken.Length )
+			{
+				var capacity = Math.Max( 16, count * 2 );
+				var batches = ArrayPool<GpuContext.GpuDrivenBatch>.Shared.Rent( capacity );
+				var taken = ArrayPool<int>.Shared.Rent( capacity );
+				if ( Batches is not null )
+				{
+					Batches.AsSpan( 0, count ).CopyTo( batches );
+					Taken.AsSpan( 0, count ).CopyTo( taken );
+					Batches.AsSpan( 0, count ).Clear();
+					ArrayPool<GpuContext.GpuDrivenBatch>.Shared.Return( Batches );
+					ArrayPool<int>.Shared.Return( Taken );
+				}
+				Batches = batches;
+				Taken = taken;
+			}
+
+			Batches[count] = batch;
+			Taken[count++] = index;
+		}
+
+		internal Span<bool> Drawn()
+		{
+			if ( count == 0 ) return default;
+			if ( drawn is null || drawn.Length < count )
+			{
+				if ( drawn is not null ) ArrayPool<bool>.Shared.Return( drawn );
+				drawn = ArrayPool<bool>.Shared.Rent( count );
+			}
+			var result = drawn.AsSpan( 0, count );
+			result.Clear();
+			return result;
+		}
+
+		internal Span<DrawItem> Left( int length )
+		{
+			if ( left is null || left.Length < length )
+			{
+				if ( left is not null ) ArrayPool<DrawItem>.Shared.Return( left );
+				left = ArrayPool<DrawItem>.Shared.Rent( length );
+			}
+			return left.AsSpan( 0, length );
+		}
+
+		internal void ResetBatches()
+		{
+			Batches.AsSpan( 0, count ).Clear();
+			count = 0;
+		}
+
+		internal void Dispose()
+		{
+			ResetBatches();
+			if ( Batches is not null ) ArrayPool<GpuContext.GpuDrivenBatch>.Shared.Return( Batches );
+			if ( Taken is not null ) ArrayPool<int>.Shared.Return( Taken );
+			if ( drawn is not null ) ArrayPool<bool>.Shared.Return( drawn );
+			if ( left is not null ) ArrayPool<DrawItem>.Shared.Return( left );
+		}
+	}
+
 	void DrawListGpuDrivenOf( GpuContext context, ViewPass view, ReadOnlySpan<Run> runs, ReadOnlySpan<DrawItem> items, MeshLayer layer, ref RenderStats stats, MeshRuns list )
 	{
 		var skinned = RenderHost.Current?.Device is { DrawsSkinnedGpuDriven: true };
 		var inOrder = list == MeshRuns.Translucent && !layer.Depth;
 		var shadow = layer.LayerType == MeshLayerType.Shadow;
-		var batches = ArrayPool<GpuContext.GpuDrivenBatch>.Shared.Rent( items.Length );
-		var taken = ArrayPool<int>.Shared.Rent( items.Length );
-		var drawn = ArrayPool<bool>.Shared.Rent( items.Length );
-		var left = ArrayPool<DrawItem>.Shared.Rent( items.Length );
+		var scratch = new DrawScratch();
 		try
 		{
 			if ( !inOrder )
 			{
-				DrawCall( context, view, runs, items, layer, ref stats, list, skinned, false, list == MeshRuns.Refraction && !NoGpuDrivenReaders, batches, taken, drawn, left );
+				DrawCall( context, view, runs, items, layer, ref stats, list, skinned, false, list == MeshRuns.Refraction && !NoGpuDrivenReaders, ref scratch );
 				return;
 			}
 
@@ -97,16 +165,13 @@ internal sealed partial class MeshRenderFeature
 					j++;
 				}
 
-				if ( j > i ) DrawCall( context, view, runs, items[i..j], layer, ref stats, list, skinned, true, readers, batches, taken, drawn, left );
+				if ( j > i ) DrawCall( context, view, runs, items[i..j], layer, ref stats, list, skinned, true, readers, ref scratch );
 				i = j;
 			}
 		}
 		finally
 		{
-			ArrayPool<GpuContext.GpuDrivenBatch>.Shared.Return( batches, clearArray: true );
-			ArrayPool<int>.Shared.Return( taken );
-			ArrayPool<bool>.Shared.Return( drawn );
-			ArrayPool<DrawItem>.Shared.Return( left );
+			scratch.Dispose();
 		}
 	}
 
@@ -117,37 +182,41 @@ internal sealed partial class MeshRenderFeature
 	/// the copy made before the call.
 	/// </summary>
 	void DrawCall( GpuContext context, ViewPass view, ReadOnlySpan<Run> runs, ReadOnlySpan<DrawItem> items, MeshLayer layer, ref RenderStats stats, MeshRuns list, bool skinned, bool inOrder, bool readers,
-		GpuContext.GpuDrivenBatch[] batches, int[] taken, bool[] drawn, DrawItem[] left )
+		ref DrawScratch scratch )
 	{
 		var depth = layer.Depth;
 		var forceDepthOnly = layer.ForceDepthFastPath;
 		var shadow = layer.LayerType == MeshLayerType.Shadow;
+		scratch.ResetBatches();
 		var count = 0;
 		for ( int k = 0; k < items.Length; k++ )
 		{
 			ref readonly var run = ref runs[items[k].Run];
-			if ( !ListTakes( run, skinned, readers, shadow ) || !TryBatchOf( run, items[k], depth, forceDepthOnly, out batches[count] ) )
+			if ( !ListTakes( run, skinned, readers, shadow ) || !TryBatchOf( run, items[k], depth, forceDepthOnly, out var batch ) )
 			{
 				if ( inOrder ) break;
 				continue;
 			}
 
-			taken[count++] = k;
+			scratch.Add( batch, k );
+			count++;
 		}
 
-		var drawnSpan = drawn.AsSpan( 0, count );
-		drawnSpan.Clear();
-		if ( count > 0 )
+		if ( count == 0 )
 		{
-			context.GpuDrivenInOrder = inOrder;
-			try
-			{
-				context.DrawGpuDriven( layer.ShaderMode, batches.AsSpan( 0, count ), default, overlayTransforms, shadow ? view.DepthBias : 0, shadow ? view.SlopeScaledDepthBias : 0, drawnSpan );
-			}
-			finally
-			{
-				context.GpuDrivenInOrder = false;
-			}
+			DrawItems( context, view, runs, items, layer, ref stats, list, left: inOrder );
+			return;
+		}
+
+		var drawnSpan = scratch.Drawn();
+		context.GpuDrivenInOrder = inOrder;
+		try
+		{
+			context.DrawGpuDriven( layer.ShaderMode, scratch.Batches.AsSpan( 0, count ), default, overlayTransforms, shadow ? view.DepthBias : 0, shadow ? view.SlopeScaledDepthBias : 0, drawnSpan );
+		}
+		finally
+		{
+			context.GpuDrivenInOrder = false;
 		}
 
 		// What the call didn't take from the start of the array, what the device left from its end: the census tells them
@@ -156,9 +225,10 @@ internal sealed partial class MeshRenderFeature
 		var deviceLeft = 0;
 		var t = 0;
 		var stoppedAt = -1;
+		Span<DrawItem> left = default;
 		for ( int k = 0; k < items.Length; k++ )
 		{
-			var isTaken = t < count && taken[t] == k;
+			var isTaken = t < count && scratch.Taken[t] == k;
 			if ( isTaken ) t++;
 			if ( isTaken && drawnSpan[t - 1] && stoppedAt < 0 )
 			{
@@ -184,12 +254,13 @@ internal sealed partial class MeshRenderFeature
 				continue;
 			}
 
+			if ( left.IsEmpty ) left = scratch.Left( items.Length );
 			if ( isTaken ) left[items.Length - ++deviceLeft] = items[k];
 			else left[notTaken++] = items[k];
 		}
 
 		if ( stoppedAt >= 0 ) DrawItems( context, view, runs, items[stoppedAt..], layer, ref stats, list, left: true );
-		if ( notTaken > 0 ) DrawItems( context, view, runs, left.AsSpan( 0, notTaken ), layer, ref stats, list );
-		if ( deviceLeft > 0 ) DrawItems( context, view, runs, left.AsSpan( items.Length - deviceLeft, deviceLeft ), layer, ref stats, list, left: true );
+		if ( notTaken > 0 ) DrawItems( context, view, runs, left[..notTaken], layer, ref stats, list );
+		if ( deviceLeft > 0 ) DrawItems( context, view, runs, left[(items.Length - deviceLeft)..], layer, ref stats, list, left: true );
 	}
 }

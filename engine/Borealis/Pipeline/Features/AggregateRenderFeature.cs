@@ -37,6 +37,9 @@ internal sealed partial class AggregateRenderFeature : RenderFeature
 	int argGeneration = -1;
 	readonly UploadRing<GpuBuffer.IndirectDrawIndexedArguments> argsRing = new( "Borealis AggregateArgs", GpuBuffer.UsageFlags.Structured | GpuBuffer.UsageFlags.IndirectDrawArguments );
 
+	/// <summary>Keep the uploaded prefix only when the setup that recorded it was submitted.</summary>
+	internal void EndUpload( bool submitted ) => argsRing.EndUpload( submitted );
+
 	GpuMaterial depthOnlyMaterial, depthOnlyTwoSided;
 	bool depthOnlyLoaded;
 	TransformBuffer transforms;
@@ -167,39 +170,43 @@ internal sealed partial class AggregateRenderFeature : RenderFeature
 	/// kept entries between frames, rewritten when its entry <paramref name="version"/> moves (its tint or the world's
 	/// change of it); its first frame drawn, they're frame entries.
 	/// </summary>
-	static int WriteTransforms( AggregateObject aggregate, int index, int version, TransformBuffer transforms )
+	static int WriteTransforms( AggregateObject aggregate, int index, int version, TransformBuffer transforms, bool resident = false )
 	{
 		var firstInstance = transforms.AggregateFirstInstance( index );
 		if ( firstInstance >= 0 ) return firstInstance;
 
 		firstInstance = transforms.InstanceCount;
 
-		var tint = aggregate.Tint;
 		var fragments = aggregate.Fragments;
 		var first = transforms.KeptRunFor( index, aggregate, fragments.Length, version, out var write );
-		for ( int i = 0; i < fragments.Length; i++ )
+		if ( first >= 0 )
 		{
-			int slot;
-			if ( first >= 0 )
+			if ( write ) WriteKeptFragmentTransforms( aggregate, transforms, first );
+			for ( int i = 0; i < fragments.Length; i++ ) transforms.AddInstance( first + i );
+		}
+		else
+		{
+			var tint = aggregate.Tint;
+			foreach ( ref readonly var fragment in fragments )
 			{
-				slot = first + i;
-				if ( write )
-				{
-					var drawTint = fragments[i].DrawTint;
-					transforms.WriteKept( slot, fragments[i].Transform, new Color( tint.r * drawTint.x, tint.g * drawTint.y, tint.b * drawTint.z, tint.a ) );
-				}
+				var draw = fragment.DrawTint;
+				var slot = transforms.Add( fragment.Transform, new Color( tint.r * draw.x, tint.g * draw.y, tint.b * draw.z, tint.a ) );
+				transforms.AddInstance( slot );
 			}
-			else
-			{
-				var drawTint = fragments[i].DrawTint;
-				slot = transforms.Add( fragments[i].Transform, new Color( tint.r * drawTint.x, tint.g * drawTint.y, tint.b * drawTint.z, tint.a ) );
-			}
-
-			transforms.AddInstance( slot );
 		}
 
-		transforms.SetAggregateFirstInstance( index, firstInstance );
+		transforms.SetAggregateFirstInstance( index, firstInstance, resident );
 		return firstInstance;
+	}
+
+	static void WriteKeptFragmentTransforms( AggregateObject aggregate, TransformBuffer transforms, int first )
+	{
+		var tint = aggregate.Tint;
+		foreach ( ref readonly var fragment in aggregate.Fragments )
+		{
+			var draw = fragment.DrawTint;
+			transforms.WriteKept( first++, fragment.Transform, new Color( tint.r * draw.x, tint.g * draw.y, tint.b * draw.z, tint.a ) );
+		}
 	}
 
 	/// <summary>
@@ -547,16 +554,17 @@ internal sealed partial class AggregateRenderFeature : RenderFeature
 	{
 		var frustum = view.View.Frustum;
 		var root = view.Root;
-		var texels = view.LodTexelsPerUnit > 0;
+		var lodView = MeshRenderFeature.LodView( view );
+		var texels = MeshRenderFeature.LodTexels( view );
 		return new GpuContext.GpuDrivenCull
 		{
 			// Resident meshes: culled as the CPU's collect culls them, their LOD picked as Classify picks it
 			KeepsSmallMeshes = view.KeepsSmallCasters,
-			LodCamera = texels ? default : new Vector4( root.Position, MathF.Tan( root.FieldOfView.DegreeToRadian() * 0.5f ) ),
-			LodWidth = texels ? view.LodTexelsPerUnit : root.Viewport.Width * root.LodScale,
-			LodTexels = texels,
-			GeneratedLods = texels || !view.IsShadow && !view.View.Capture && ReferenceEquals( view.View, root ),
-			FadeView = !texels && !view.IsShadow && !view.View.Capture && !Skybox && ReferenceEquals( view.View, root ) ? view.View : null,
+			LodCamera = texels > 0 ? default : new Vector4( lodView.Position, MathF.Tan( lodView.FieldOfView.DegreeToRadian() * 0.5f ) ),
+			LodWidth = texels > 0 ? texels : MeshRenderFeature.LodWidth( view, lodView ),
+			LodTexels = texels > 0,
+			GeneratedLods = texels > 0 || !view.IsShadow && !view.View.Capture && ReferenceEquals( view.View, root ),
+			FadeView = !view.IsShadow && !view.View.Capture && !Skybox && ReferenceEquals( view.View, root ) ? view.View : null,
 			Left = frustum.Plane( 0 ),
 			Right = frustum.Plane( 1 ),
 			Bottom = frustum.Plane( 2 ),
@@ -600,9 +608,8 @@ internal sealed partial class AggregateRenderFeature : RenderFeature
 	internal const int ResidentWeightDivisor = 16;
 
 	/// <summary>
-	/// Draw one render order's resident static overlays as one call that keeps their order (<see cref="GpuContext.GpuDrivenCull.KeepsOrder"/>):
-	/// culled on the GPU, a command per overlay in list order. Overlays the device leaves go undrawn this frame and the
-	/// view's own way from the next.
+	/// Draw one render order's resident static overlays as one call that keeps their order (<see cref="GpuContext.GpuDrivenCull.KeepsOrder"/>).
+	/// Draw any the GPU-driven path leaves through the classic path in this frame.
 	/// </summary>
 	internal void DrawOverlayOrder( GpuContext context, ViewPass view, OverlayOrder order, MeshLayer layer, ref RenderStats stats )
 	{
@@ -632,15 +639,23 @@ internal sealed partial class AggregateRenderFeature : RenderFeature
 		}
 		else
 		{
+			var rejected = false;
 			for ( int i = 0; i < batches.Length; i++ )
 			{
 				if ( drawn[i] )
 				{
 					if ( i >= counted ) stats.Draws++;
 				}
-				else if ( batches[i].Owner is GpuContext.ResidentMeshes owner ) MeshesLeft( order.Groups, owner );
+				else if ( batches[i] is { Material: not null, Owner: GpuContext.ResidentMeshes owner } batch )
+				{
+					// An ordered GPU call stops at its first rejection. Later batches were not tried.
+					if ( !rejected ) MeshesLeft( order.Groups, owner );
+					rejected = true;
+					DrawResidentMeshFallback( context, view, order.Groups, owner, batch, layer.ShaderMode, depth: false, shadow: false, 0, 0, ref stats );
+				}
 			}
 		}
+		context.SetObjectAttributes( null );
 
 		System.Buffers.ArrayPool<bool>.Shared.Return( rented );
 	}
@@ -684,11 +699,11 @@ internal sealed partial class AggregateRenderFeature : RenderFeature
 			if ( batch.Material is null ) continue;
 			if ( context.Census ) context.CensusNote = "aggregate: the device's GPU-driven path left it (resident)";
 			context.SetObjectAttributes( null, batch.ObjectAttributes );
-			if ( DrawFragmentsInView( context, view, shadow, batch.Material, mode, batch.Mesh, batch.Draw, own[i].Aggregate, batch.FirstInstance, batch.FirstArg, batch.Count, depthBias, slopeBias, batch.StripPixelShader, batch.TextureSize ) )
+			if ( DrawFragmentsInView( context, view, shadow, batch.Material, mode, batch.Mesh, batch.Draw, own[i].Aggregate, batch.FirstInstance, batch.FirstArg, batch.Count, depthBias, slopeBias, batch.StripPixelShader, batch.TextureSize, residentIndex: own[i].ObjectIndex ) )
 				CountDrawn( own[i], shadow, depth, ref stats );
 		}
 
-		// Resident meshes: those the device left go undrawn this frame and stay with the views' own batches after it
+		// Retry rejected resident draws immediately, then leave their owners to ordinary preparation next frame.
 		for ( int i = own.Length; i < batches.Length; i++ )
 		{
 			if ( drawn[i] )
@@ -700,43 +715,149 @@ internal sealed partial class AggregateRenderFeature : RenderFeature
 				continue;
 			}
 
-			if ( batches[i].Material is not null && batches[i].Owner is GpuContext.ResidentMeshes owner ) ResidentMeshesLeft( list, owner );
+			if ( batches[i] is not { Material: not null, Owner: GpuContext.ResidentMeshes owner } batch ) continue;
+			MeshesLeft( list.MeshGroups, owner );
+			DrawResidentMeshFallback( context, view, list.MeshGroups, owner, batch, mode, depth, shadow, depthBias, slopeBias, ref stats );
 		}
 
 		context.SetObjectAttributes( null );
 	}
 
+	// Resident instances name transform slots directly, not the ordinary CPU instance stream.
+	static void DrawResidentMeshFallback( GpuContext context, ViewPass view, List<MeshGroup> groups, GpuContext.ResidentMeshes owner, in GpuContext.GpuDrivenBatch batch,
+		StringToken mode, bool depth, bool shadow, int depthBias, float slopeBias, ref RenderStats stats )
+	{
+		MeshGroup group = null;
+		foreach ( var candidate in groups )
+		{
+			if ( !ReferenceEquals( candidate.Owner, owner ) ) continue;
+			group = candidate;
+			break;
+		}
+		if ( group is null ) return;
+
+		var frustum = view.View.Frustum;
+		var size = view.KeepsSmallCasters ? default : SizeCull.ForPass( view );
+		var lodView = MeshRenderFeature.LodView( view );
+		var tanHalfFov = MathF.Tan( lodView.FieldOfView.DegreeToRadian() * 0.5f );
+		var screenWidth = MeshRenderFeature.LodWidth( view, lodView );
+		var texels = MeshRenderFeature.LodTexels( view );
+		var settled = shadow && view.StaticFilter is StaticFilter.Settled or StaticFilter.SettledNoStatic;
+		var offset = owner.Tinted ? owner.TintOffsets[batch.Lod] + batch.FirstArg : 0;
+		var rented = owner.Count > 64 ? System.Buffers.ArrayPool<uint>.Shared.Rent( owner.Count ) : null;
+		Span<uint> slots = rented is null ? stackalloc uint[owner.Count] : rented.AsSpan( 0, owner.Count );
+		var count = 0;
+		ShaderParameters lighting = null;
+		try
+		{
+			for ( int i = 0; i < owner.Count; i++ )
+			{
+				var center = owner.Centers[i];
+				var extent = owner.Extents[i];
+				if ( !frustum.Intersects( center, extent ) || size.Culls( center, extent ) ) continue;
+				if ( shadow && view.HasReceivers && !view.Receivers.MayShadow( center, extent ) ) continue;
+				if ( settled )
+				{
+					var obj = group.Members.Length == 1 ? group.Members[0] : group.Members[i];
+					if ( obj.IsStatic ? view.StaticFilter == StaticFilter.SettledNoStatic
+						: !SettledCasters.SettledBy( view.World.MovedStamps[obj.IndexIn( view.World )], view.SettledStamp, view.RestlessStamp ) ) continue;
+				}
+
+				var scale = owner.LodScales[i];
+				var lod = scale < 0 ? Math.Min( (int)(-1 - scale), batch.Mesh.LodCount - 1 )
+					: batch.Mesh.LodCount <= 1 ? 0
+					: texels > 0 ? batch.Mesh.LodForScreenSize( texels, scale )
+					: MeshRenderFeature.LodOf( batch.Mesh, center, scale, lodView.Position, tanHalfFov, screenWidth );
+				if ( lod != batch.Lod ) continue;
+
+				var nextLighting = batch.MeshLighting is { } each ? each[i] : batch.ObjectAttributes;
+				if ( count != 0 && !ReferenceEquals( lighting, nextLighting ) )
+				{
+					DrawResidentSlots( context, batch, mode, slots[..count], lighting, depth, shadow, depthBias, slopeBias, ref stats );
+					count = 0;
+				}
+				lighting = nextLighting;
+				slots[count++] = (uint)(owner.Slots[i] + offset);
+			}
+
+			if ( count != 0 ) DrawResidentSlots( context, batch, mode, slots[..count], lighting, depth, shadow, depthBias, slopeBias, ref stats );
+		}
+		finally
+		{
+			if ( rented is not null ) System.Buffers.ArrayPool<uint>.Shared.Return( rented );
+		}
+	}
+
+	static void DrawResidentSlots( GpuContext context, in GpuContext.GpuDrivenBatch batch, StringToken mode, ReadOnlySpan<uint> slots, ShaderParameters lighting,
+		bool depth, bool shadow, int depthBias, float slopeBias, ref RenderStats stats )
+	{
+		context.SetObjectAttributes( null, lighting );
+		if ( !context.DrawModelSlots( batch.Material, mode, batch.Mesh, batch.Draw, slots, depthBias, slopeBias, batch.StripPixelShader, batch.TextureSize ) ) return;
+
+		var triangles = (long)(batch.Draw.IndexCount / 3) * slots.Length;
+		stats.DrawnTriangles += triangles;
+		if ( shadow ) stats.ShadowDraws++;
+		else if ( depth ) stats.DepthDraws++;
+		else
+		{
+			stats.Draws++;
+			stats.Instances += slots.Length;
+			stats.Triangles += triangles;
+		}
+	}
+
 	/// <summary>
 	/// A batch's fragments on the classic path, from args that hold every one of them untested: the GPU culls what it draws
 	/// GPU-driven (<see cref="Prepare"/>, resident lists), but a batch it leaves (a material with no GPU-driven variant) would
-	/// otherwise draw fragments the view can't see. Here the view's frustum takes those out, the survivors drawn a run of
-	/// consecutive args at a time. A shadow view's args leave out what casts none, so they don't line up with the fragments:
-	/// those draw as they are. False when nothing was drawn.
+	/// otherwise draw fragments the view can't see. Keep a contiguous survivor range in place, or compact it when there
+	/// are holes. Nonresident shadow args already omit non-casters; resident shadow args still contain the whole aggregate.
 	/// </summary>
-	bool DrawFragmentsInView( GpuContext context, ViewPass view, bool shadow, GpuMaterial material, StringToken mode, RenderMesh mesh, in RenderMesh.Draw draw, AggregateObject aggregate, int firstInstance, int firstArg, int count, int depthBias, float slopeBias, bool stripPixelShader, int textureSize )
+	bool DrawFragmentsInView( GpuContext context, ViewPass view, bool shadow, GpuMaterial material, StringToken mode, RenderMesh mesh, in RenderMesh.Draw draw, AggregateObject aggregate, int firstInstance, int firstArg, int count, int depthBias, float slopeBias, bool stripPixelShader, int textureSize, int residentIndex = -1 )
 	{
 		var centers = aggregate.Centers;
-		if ( shadow || !CullsLeftFragments || count != centers.Length )
+		var residentShadow = shadow && residentIndex >= 0;
+		if ( !residentShadow && (shadow || !CullsLeftFragments || count != centers.Length) )
 			return context.DrawModelFragments( material, mode, mesh, draw, firstInstance, argsRing.Current, firstArg, count, depthBias, slopeBias, stripPixelShader, textureSize );
+
+		if ( residentShadow && !aggregate.IsStatic && view.StaticFilter is StaticFilter.Settled or StaticFilter.SettledNoStatic
+			&& !SettledCasters.SettledBy( view.World.MovedStamps[residentIndex], view.SettledStamp, view.RestlessStamp ) ) return false;
 
 		var extents = aggregate.Extents;
 		var frustum = view.View.Frustum;
-		var drew = false;
-		var run = -1;
-		for ( int i = 0; i <= count; i++ )
+		var fragments = residentShadow ? aggregate.Fragments : default;
+		var size = residentShadow ? SizeCull.ForPass( view ) : default;
+		var first = -1;
+		var last = -1;
+		var kept = 0;
+		GpuBuffer.IndirectDrawIndexedArguments[] compacted = null;
+		try
 		{
-			if ( i < count && frustum.Intersects( centers[i], extents[i] ) )
+			for ( int i = 0; i < count; i++ )
 			{
-				if ( run < 0 ) run = i;
-				continue;
+				if ( !frustum.Intersects( centers[i], extents[i] ) ) continue;
+				if ( residentShadow && ((fragments[i].Flags & FragmentFlags.DoNotCastShadows) != 0 || size.Culls( centers[i], extents[i] )
+					|| (view.HasReceivers && !view.Receivers.MayShadow( centers[i], extents[i] ))) ) continue;
+
+				if ( first < 0 ) first = i;
+				else if ( compacted is null && i != last + 1 )
+				{
+					compacted = System.Buffers.ArrayPool<GpuBuffer.IndirectDrawIndexedArguments>.Shared.Rent( count );
+					args.AsSpan( firstArg + first, kept ).CopyTo( compacted );
+				}
+				if ( compacted is not null ) compacted[kept] = args[firstArg + i];
+				kept++;
+				last = i;
 			}
 
-			if ( run < 0 ) continue;
-			drew |= context.DrawModelFragments( material, mode, mesh, draw, firstInstance, argsRing.Current, firstArg + run, i - run, depthBias, slopeBias, stripPixelShader, textureSize );
-			run = -1;
+			if ( kept == 0 ) return false;
+			if ( compacted is null )
+				return context.DrawModelFragments( material, mode, mesh, draw, firstInstance, argsRing.Current, firstArg + first, kept, depthBias, slopeBias, stripPixelShader, textureSize );
+			return context.DrawModelFragmentArgs( material, mode, mesh, draw, firstInstance, compacted.AsSpan( 0, kept ), depthBias, slopeBias, stripPixelShader, textureSize );
 		}
-
-		return drew;
+		finally
+		{
+			if ( compacted is not null ) System.Buffers.ArrayPool<GpuBuffer.IndirectDrawIndexedArguments>.Shared.Return( compacted );
+		}
 	}
 
 	/// <summary>
@@ -763,10 +884,13 @@ internal sealed partial class AggregateRenderFeature : RenderFeature
 	{
 		argsRing.Dispose();
 
-		// The device keeps each resident group's fragment records and vertex bits until its owner is let go; a map's
-		// systems go with it, and the next map's groups reuse them
+		// The device keeps each resident group's records and visibility until the feature lets its owner go.
 		foreach ( var owner in meshOwners.Values ) ReleaseOwner( owner.Owner );
+		foreach ( var owner in instancedOwners.Values ) ReleaseOwner( owner.Owner );
 		meshOwners.Clear();
+		instancedOwners.Clear();
+		foreach ( var list in residentLists.Values ) ReleaseList( list );
+		residentLists.Clear();
 		if ( statsSlot != 0 ) RenderHost.Current?.Device?.ReleaseCullStats( statsSlot );
 		statsSlot = 0;
 

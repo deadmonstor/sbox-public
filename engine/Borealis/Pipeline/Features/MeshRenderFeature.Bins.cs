@@ -159,12 +159,12 @@ internal sealed partial class MeshRenderFeature
 	/// <summary>
 	/// The bin a mesh at a LOD and probe draws in, made when no bin has that state. Main thread only.
 	/// </summary>
-	Bin BinFor( MeshObject obj, int lod, ShaderParameters probe )
+	Bin BinFor( MeshObject obj, int lod, ShaderParameters attributes, ShaderParameters lightmap, ShaderParameters probe )
 	{
 		var skinned = obj.IsSkinned;
 		var material = obj.MaterialOverride;
-		return BinFor( new BinKey( obj.Mesh, lod, material, material is not null && (obj.OverrideTranslucent || obj.OverrideAlphaTest), DrawFilter.All, obj.Attributes,
-			obj.LightmapAttributes, probe, obj.WantsFrameBufferCopy, skinned && obj.IsDeformed, obj.MorphSource is not null, obj.Callbacks, obj.ShadowTwoSided ) );
+		return BinFor( new BinKey( obj.Mesh, lod, material, material is not null && (obj.OverrideTranslucent || obj.OverrideAlphaTest), DrawFilter.All, attributes,
+			lightmap, probe, obj.WantsFrameBufferCopy, skinned && obj.IsDeformed, obj.MorphSource is not null, obj.Callbacks, obj.ShadowTwoSided ) );
 	}
 
 	Bin BinFor( in BinKey key )
@@ -197,20 +197,70 @@ internal sealed partial class MeshRenderFeature
 	/// </summary>
 	internal const int KeptBins = 4096;
 
+	int binsAfterSweep;
+	long removedSlotCursor;
+	int classifiedCount;
+
+	// Hold world-index references only while a slot is still the same object. Dense swaps are journaled by the world.
+	void DropRemovedObjects( RenderWorld world )
+	{
+		if ( !ReferenceEquals( world, preparedWorld ) || !world.TryGetRemovedSlots( removedSlotCursor, out var first, out var second ) )
+		{
+			Array.Clear( keptMain );
+			Array.Clear( keptShadow );
+			Array.Clear( keptTexel );
+			Array.Clear( probes );
+			Array.Clear( instanceStates );
+			Array.Clear( classified, 0, classifiedCount );
+			classifiedCount = 0;
+			if ( preparedWorld is not null && !ReferenceEquals( world, preparedWorld ) )
+			{
+				bins.Clear();
+				binsAfterSweep = 0;
+			}
+		}
+		else
+		{
+			foreach ( var index in first ) DropSlot( index );
+			foreach ( var index in second ) DropSlot( index );
+		}
+		removedSlotCursor = world.RemovedSlotChanges;
+	}
+
+	void DropSlot( int index )
+	{
+		if ( (uint)index < (uint)keptMain.Length ) keptMain[index] = default;
+		if ( (uint)index < (uint)keptShadow.Length ) keptShadow[index] = default;
+		if ( (uint)index < (uint)keptTexel.Length ) keptTexel[index] = default;
+		if ( (uint)index < (uint)probes.Length ) probes[index] = null;
+		if ( (uint)index < (uint)instanceStates.Length ) instanceStates[index] = default;
+	}
+
+	void SetClassifiedCount( int count )
+	{
+		if ( count < classifiedCount ) Array.Clear( classified, count, classifiedCount - count );
+		classifiedCount = count;
+	}
+
 	/// <summary>
-	/// Drop bins nothing drew with for <see cref="BinLifetime"/> main view prepares, once there are more than
-	/// <see cref="KeptBins"/>: a kept entry naming one finds its bin again, so objects that come back still share theirs.
+	/// Aging keeps hot bins while limiting growth from a stream of one-use object states. During a growth spike, retire bins
+	/// from before the previous main prepare; normal sweeping gives intermittently visible geometry its usual lifetime.
 	/// </summary>
 	void DropUnusedBins()
 	{
-		if ( ++mainPrepares % BinSweepInterval != 0 || bins.Count <= KeptBins ) return;
+		mainPrepares++;
+		if ( bins.Count <= KeptBins ) return;
+		var churn = bins.Count - Math.Max( KeptBins, binsAfterSweep ) >= KeptBins;
+		if ( !churn && mainPrepares % BinSweepInterval != 0 ) return;
+		var lifetime = churn ? 2 : BinLifetime;
 
 		foreach ( var (key, bin) in bins )
 		{
-			if ( mainPrepares - bin.Used < BinLifetime ) continue;
+			if ( mainPrepares - bin.Used < lifetime ) continue;
 			bin.Dropped = true;
 			bins.Remove( key );
 		}
+		binsAfterSweep = bins.Count;
 	}
 
 	/// <summary>
@@ -256,7 +306,11 @@ internal sealed partial class MeshRenderFeature
 		}
 
 		// One bin, as in a scene of one model, is already in order
-		if ( touchedCount == 1 ) return;
+		if ( touchedCount == 1 )
+		{
+			touched[0] = null;
+			return;
+		}
 
 		var keys = touchedKeys.AsSpan( 0, touchedCount );
 		var order = touched.AsSpan( 0, touchedCount );
@@ -278,5 +332,6 @@ internal sealed partial class MeshRenderFeature
 			grouped[classified[k].Bin.ForFilter( filter, this ).Fill++] = k;
 
 		grouped.AsSpan( 0, count ).CopyTo( items );
+		order.Clear();
 	}
 }

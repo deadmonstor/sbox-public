@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -69,7 +70,7 @@ internal sealed partial class MeshRenderFeature
 	/// (<paramref name="boundsCenter"/>, <paramref name="boundsExtents"/>, as the CPU culls it) is kept with each mesh's slot: a
 	/// receiver mask tests the instances by it, as their base entries can't place their bounds (<see cref="TransformBuffer.SetSkinBounds"/>).
 	/// </summary>
-	void WriteBones( MeshObject obj, int lod, in Matrix objectToWorld, Vector3 boundsCenter, Vector3 boundsExtents, Color tint, TransformBuffer transforms )
+	void WriteBones( MeshObject obj, int lod, in Matrix objectToWorld, Vector3 boundsCenter, Vector3 boundsExtents, Color tint, TransformBuffer transforms, bool keepSkinBounds )
 	{
 		if ( skinJobsGeneration != transforms.Generation )
 		{
@@ -98,7 +99,7 @@ internal sealed partial class MeshRenderFeature
 			if ( skin is null )
 			{
 				var plain = obj.SkinSlots[m] = transforms.Add( objectToWorld, tint );
-				transforms.SetSkinBounds( plain, boundsCenter, boundsExtents );
+				if ( keepSkinBounds ) transforms.SetSkinBounds( plain, boundsCenter, boundsExtents );
 				continue;
 			}
 
@@ -106,24 +107,26 @@ internal sealed partial class MeshRenderFeature
 			if ( skin.BoneCount == 0 )
 			{
 				var rigid = obj.SkinSlots[m] = transforms.AddMorphable( objectToWorld, tint );
-				transforms.SetSkinBounds( rigid, boundsCenter, boundsExtents );
+				if ( keepSkinBounds ) transforms.SetSkinBounds( rigid, boundsCenter, boundsExtents );
 				if ( obj.IsDeformed || (skin.Morphs && obj.MorphSource is not null) ) skinJobs.Add( new SkinJob( obj, m, rigid, -1 ) { Morph = -1 } );
 				continue;
 			}
 
-			if ( skinScratch.Length < skin.BoneCount ) skinScratch = new Matrix3x4[Math.Max( skin.BoneCount, skinScratch.Length * 2 )];
-			for ( int b = 0; b < skin.BoneCount; b++ )
+			if ( !transforms.TryReuseSkinned( obj, m, skin, tint, out var slot ) )
 			{
-				// Posed bones, or the bind pose at the object's transform
-				var master = skin.MasterBones[b];
-				var world = (uint)master < (uint)worldBones.Length ? worldBones[master]
-					: (uint)master < (uint)bindPose.Length ? Matrix3x4.Concat( objectMatrix, bindPose[master] ) : objectMatrix;
-				skinScratch[b] = Matrix3x4.Concat( world, skin.InverseBindPoses[b] );
+				if ( skinScratch.Length < skin.BoneCount ) skinScratch = new Matrix3x4[Math.Max( skin.BoneCount, skinScratch.Length * 2 )];
+				for ( int b = 0; b < skin.BoneCount; b++ )
+				{
+					// Posed bones, or the bind pose at the object's transform.
+					var master = skin.MasterBones[b];
+					var world = (uint)master < (uint)worldBones.Length ? worldBones[master]
+						: (uint)master < (uint)bindPose.Length ? Matrix3x4.Concat( objectMatrix, bindPose[master] ) : objectMatrix;
+					skinScratch[b] = Matrix3x4.Concat( world, skin.InverseBindPoses[b] );
+				}
+				slot = transforms.AddSkinPose( obj, m, skin, tint, skinScratch.AsSpan( 0, skin.BoneCount ) );
 			}
-
-			var slot = transforms.AddSkinned( obj, m, tint, skin.BlendWeightCount, skinScratch.AsSpan( 0, skin.BoneCount ) );
 			obj.SkinSlots[m] = slot;
-			transforms.SetSkinBounds( slot, boundsCenter, boundsExtents );
+			if ( keepSkinBounds ) transforms.SetSkinBounds( slot, boundsCenter, boundsExtents );
 
 			// Deformation and morphs require compute skinning even with one weight.
 			if ( skin.UsesVertexCache || obj.IsDeformed || (skin.Morphs && obj.MorphSource is not null) ) skinJobs.Add( new SkinJob( obj, m, slot, -1 ) { Morph = -1 } );
@@ -136,12 +139,12 @@ internal sealed partial class MeshRenderFeature
 	internal override void BeforeUpload( GpuContext context, TransformBuffer transforms )
 	{
 		frameTransforms = transforms;
+		skinningError = null;
+		failedSkinSlots.Clear();
 		if ( skinJobsGeneration != transforms.Generation ) skinJobs.Clear();
 
 		var jobs = CollectionsMarshal.AsSpan( skinJobs );
 		var morphs = false;
-		var roomless = false;
-		skinnedRoom.Clear();
 		for ( int i = 0; i < jobs.Length; i++ )
 		{
 			ref var job = ref jobs[i];
@@ -149,19 +152,11 @@ internal sealed partial class MeshRenderFeature
 			job.VertexCacheOffset = GpuContext.AllocateVertexCache( skin.VertexCount );
 			if ( job.VertexCacheOffset < 0 )
 			{
-				// No room left this frame (the cache grows as the next starts): not skinned, its draws read the same mesh's
-				// vertices skinned for another object, drawn over it, so it's missing for a frame rather than garbage
-				// shortcut: a mesh with no sibling skinned this frame reads the cache's first vertices (in bounds unless it's
-				// bigger than the whole cache), drawn wrong for a frame; hide its draws if that shows
-				job.VertexCacheOffset = skinnedRoom.GetValueOrDefault( (job.Object.Mesh, job.ModelMesh) );
-				transforms.SetVertexCacheOffset( job.Slot, job.VertexCacheOffset );
-				job.Morph = -1;
+				failedSkinSlots.Add( job.Slot );
 				job.Slot = -1;
-				roomless = true;
 				continue;
 			}
 
-			skinnedRoom.TryAdd( (job.Object.Mesh, job.ModelMesh), job.VertexCacheOffset );
 			transforms.SetVertexCacheOffset( job.Slot, job.VertexCacheOffset );
 
 			// Evaluate and queue morphs (FindOrAllocateTransforms).
@@ -169,7 +164,13 @@ internal sealed partial class MeshRenderFeature
 			morphs |= job.Morphed;
 		}
 
-		if ( roomless ) skinJobs.RemoveAll( job => job.Slot < 0 );
+		var roomless = failedSkinSlots.Count > 0;
+		if ( roomless )
+		{
+			if ( !skinCacheWasFull ) RenderHost.Current.Device.Warn( "Borealis vertex cache is full; affected mesh draws were skipped." );
+			skinJobs.RemoveAll( static job => job.Slot < 0 );
+		}
+		skinCacheWasFull = roomless;
 		if ( !morphs ) return;
 
 		// Composite before submission, then store atlas subrects.
@@ -187,8 +188,9 @@ internal sealed partial class MeshRenderFeature
 		}
 	}
 
-	// This frame's first vertex-cache offset per mesh skinned (BeforeUpload), for the jobs that found no room
-	readonly Dictionary<(RenderMesh Mesh, int ModelMesh), int> skinnedRoom = new();
+	// The base slots whose cached vertices this frame could not be allocated or written.
+	readonly HashSet<int> failedSkinSlots = new();
+	bool skinCacheWasFull, skinDispatchFailed;
 
 	/// <summary>
 	/// The fewest skinning jobs worth recording on a worker (<see cref="BeginSetupWork"/>): one dressed citizen's few
@@ -209,6 +211,9 @@ internal sealed partial class MeshRenderFeature
 	GpuContext skinningFrame;
 	JobHandle skinning;
 	bool skinningStarted;
+	readonly object skinningJoin = new();
+	volatile bool skinningPending;
+	ExceptionDispatchInfo skinningError;
 
 	/// <summary>
 	/// Compute-skin uploaded transforms before any render pass: on the frame's setup context, or, for many dispatches while
@@ -239,6 +244,7 @@ internal sealed partial class MeshRenderFeature
 
 		skinningContext ??= RenderHost.Current.Device.CreateContext( skinningFrame );
 		skinningStarted = true;
+		skinningPending = true;
 		skinning = JobDispatcher.Begin( 1, this, static ( feature, _ ) =>
 		{
 			using var rendering = RenderHost.Rendering( feature.Renderer.Host );
@@ -262,6 +268,63 @@ internal sealed partial class MeshRenderFeature
 		}
 	}
 
+	// The draw commands use the worker's result, not just the GPU writes it recorded.
+	void WaitForSkinning()
+	{
+		if ( skinningPending )
+		{
+			lock ( skinningJoin )
+			{
+				if ( skinningPending )
+				{
+					try { skinning.Join(); }
+					catch ( Exception error ) { skinningError = ExceptionDispatchInfo.Capture( error ); }
+					finally { skinningPending = false; }
+				}
+			}
+		}
+
+		skinningError?.Throw();
+	}
+
+	bool CanDrawCachedRange( int first, int count )
+	{
+		WaitForSkinning();
+		if ( failedSkinSlots.Count == 0 ) return true;
+		foreach ( var slot in frameTransforms.InstancesFrom( first )[..count] )
+		{
+			if ( failedSkinSlots.Contains( (int)slot ) ) return false;
+		}
+		return true;
+	}
+
+	// A failed command only removes the slots it writes, not the other objects sharing its draw run.
+	(int Draws, int Instances) DrawCachedRange( GpuContext context, GpuMaterial material, StringToken mode, RenderMesh mesh, in RenderMesh.Draw draw, int first, int count, int depthBias, float slopeBias, bool stripPixelShader, int textureSize )
+	{
+		WaitForSkinning();
+		if ( failedSkinSlots.Count == 0 )
+			return context.DrawVertexCache( material, mode, mesh, draw, first, count, depthBias, slopeBias, stripPixelShader, textureSize ) ? (1, count) : default;
+
+		var slots = frameTransforms.InstancesFrom( first )[..count];
+		var (draws, instances) = (0, 0);
+		for ( int i = 0; i < count; )
+		{
+			if ( failedSkinSlots.Contains( (int)slots[i] ) )
+			{
+				i++;
+				continue;
+			}
+
+			var start = i++;
+			while ( i < count && !failedSkinSlots.Contains( (int)slots[i] ) ) i++;
+			var length = i - start;
+			if ( !context.DrawVertexCache( material, mode, mesh, draw, first + start, length, depthBias, slopeBias, stripPixelShader, textureSize ) ) continue;
+			draws++;
+			instances += length;
+		}
+		return (draws, instances);
+	}
+
 	/// <summary>
 	/// Join the worker's skinning, and submit it after the frame's setup context, or discard it with a frame that isn't
 	/// submitted.
@@ -278,7 +341,7 @@ internal sealed partial class MeshRenderFeature
 		skinningStarted = false;
 		try
 		{
-			skinning.Join();
+			WaitForSkinning();
 		}
 		catch
 		{
@@ -362,6 +425,7 @@ internal sealed partial class MeshRenderFeature
 		var anchorBuffer = skinningAnchors;
 
 		context.BarrierVertexCacheToWrite();
+		var dispatchFailed = false;
 		for ( int first = 0; first < jobs.Length; )
 		{
 			var mesh = jobs[first].Object.Mesh;
@@ -382,11 +446,17 @@ internal sealed partial class MeshRenderFeature
 				count++;
 			}
 
-			context.DispatchSkinning( skinningShader, mesh, modelMesh, frameTransforms.Current, batchSlots.AsSpan( 0, count ), batchOffsets.AsSpan( 0, count ), mesh.SkinFor( modelMesh ).BlendWeightCount,
-				deformed ? volumeBuffer : null, batchVolumeOffsets.AsSpan( 0, count ), batchVolumeCounts.AsSpan( 0, count ), anchorBuffer, batchAnchorOffsets.AsSpan( 0, count ), morphed );
+			if ( !context.DispatchSkinning( skinningShader, mesh, modelMesh, frameTransforms.Current, batchSlots.AsSpan( 0, count ), batchOffsets.AsSpan( 0, count ), mesh.SkinFor( modelMesh ).BlendWeightCount,
+				deformed ? volumeBuffer : null, batchVolumeOffsets.AsSpan( 0, count ), batchVolumeCounts.AsSpan( 0, count ), anchorBuffer, batchAnchorOffsets.AsSpan( 0, count ), morphed ) )
+			{
+				for ( int i = 0; i < count; i++ ) failedSkinSlots.Add( batchSlots[i] );
+				dispatchFailed = true;
+			}
 			first += count;
 		}
 		context.BarrierVertexCacheToRead();
+		if ( dispatchFailed && !skinDispatchFailed ) RenderHost.Current.Device.Warn( "Borealis skinning compute could not record; affected mesh draws were skipped." );
+		skinDispatchFailed = dispatchFailed;
 	}
 
 	/// <summary>

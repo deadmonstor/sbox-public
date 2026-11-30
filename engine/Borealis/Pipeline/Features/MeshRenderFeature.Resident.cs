@@ -18,7 +18,7 @@ internal sealed partial class MeshRenderFeature
 	internal bool ResidentCandidate( MeshObject obj, GpuDevice device )
 	{
 		if ( obj.Mesh is not { } model || obj.IsSkinned || obj.MorphSource is not null ) return false;
-		if ( obj.Attributes is not null || obj.AttributesFrom is not null || obj.Callbacks is not null || obj.LayerMatch != LayerMatch.None || obj.ShadowTwoSided ) return false;
+		if ( obj.AttributesFrom is not null || obj.Attributes?.WatchResidentBindings() == true || obj.Callbacks is not null || obj.LayerMatch != LayerMatch.None || obj.ShadowTwoSided ) return false;
 		if ( obj.Tint.a < 1 || !obj.DepthPrepass || !obj.DrawsOpaque || obj.Overlay || obj.Bloom || obj.Decal || obj.AfterUI || (obj.WantsFrameBufferCopy && NoGpuDrivenReaders) ) return false;
 
 		// What needs a stencil is prepared, so its view's depth gets one (MeshRenderFeature.WantsStencil)
@@ -69,7 +69,7 @@ internal sealed partial class MeshRenderFeature
 	internal bool ResidentOverlayCandidate( MeshObject obj, GpuDevice device )
 	{
 		if ( obj.LayerMatch != LayerMatch.StaticOverlay || obj.Mesh is not { } model || obj.IsSkinned || obj.MorphSource is not null ) return false;
-		if ( obj.Attributes is not null || obj.AttributesFrom is not null || obj.Callbacks is not null || obj.WantsFrameBufferCopy || obj.WantsStencil ) return false;
+		if ( obj.AttributesFrom is not null || obj.Attributes?.WatchResidentBindings() == true || obj.Callbacks is not null || obj.WantsFrameBufferCopy || obj.WantsStencil ) return false;
 		if ( !UseMeshMaterials || model.LodCount != 1 ) return false;
 
 		if ( obj.MaterialOverride is { } materialOverride ) return device.TakesOverlay( materialOverride );
@@ -89,7 +89,7 @@ internal sealed partial class MeshRenderFeature
 	internal bool OverlayDrawnAfter( MeshObject obj, GpuDevice device )
 	{
 		if ( obj.LayerMatch != LayerMatch.StaticOverlay || obj.Mesh is not { } model || obj.AttributesFrom is not null || obj.Callbacks is not null ) return false;
-		if ( obj.Attributes is not null || obj.IsSkinned || obj.MorphSource is not null || obj.WantsFrameBufferCopy ) return true;
+		if ( obj.Attributes?.WatchResidentBindings() == true || obj.IsSkinned || obj.MorphSource is not null || obj.WantsFrameBufferCopy ) return true;
 
 		if ( obj.MaterialOverride is { } materialOverride ) return !device.TakesOverlay( materialOverride );
 		for ( int lod = 0; lod < model.LodCount; lod++ )
@@ -104,13 +104,13 @@ internal sealed partial class MeshRenderFeature
 	}
 
 	/// <summary>
-	/// A resident overlay's place in the static overlay list as <see cref="AddToLists"/> sorts it: render order, then its
-	/// bin's material bits (<see cref="OpaqueKey"/>), then its world index.
+	/// A resident overlay's render order and material tie-break, as <see cref="AddToLists"/> packs them. The caller
+	/// breaks exact ties on world index.
 	/// </summary>
-	internal static ulong ResidentOverlayKey( MeshObject obj, ShaderParameters probe, int index )
+	internal static ulong ResidentOverlayKey( MeshObject obj, ShaderParameters probe )
 	{
-		var batchKey = OpaqueKey( obj.Mesh, 0, obj.MaterialOverride, obj.Attributes, obj.LightmapAttributes, probe );
-		return (ulong)(uint)(obj.RenderOrder ^ int.MinValue) << 32 | (batchKey >> 24 & 0xFFFF) << 16 | (uint)index & 0xFFFF;
+		var batchKey = OpaqueKey( obj.Mesh, 0, obj.MaterialOverride, null, obj.LightmapAttributes?.CanonicalForBatching(), probe?.CanonicalForBatching() );
+		return OverlaySortKey( obj.RenderOrder, batchKey );
 	}
 
 	/// <summary>A resident mesh's light probe attributes in main views, as <see cref="Classify"/> picks them; null for none.</summary>

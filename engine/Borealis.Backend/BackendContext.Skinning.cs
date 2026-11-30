@@ -103,8 +103,7 @@ internal sealed partial class BackendContext
 				attributes.SetById( SkinningIds.TangentSpaceOffset, vb.TangentOffset );
 				attributes.SetById( SkinningIds.UncompressedTangentFrame, vb.CompressedTangentFrame ? 0 : 1 );
 
-				// InstanceParams_t, as native fills it
-				instances.AsSpan().Clear();
+				// InstanceParams_t: the shader only reads InstanceCount records; every field it uses is set below.
 				var parameters = MemoryMarshal.Cast<byte, uint>( instances.AsSpan() );
 				for ( int n = 0; n < count; n++ )
 				{

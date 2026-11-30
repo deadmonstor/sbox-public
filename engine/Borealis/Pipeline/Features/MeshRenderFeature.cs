@@ -171,6 +171,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		/// Lists requiring a frame copy in translucent layers.
 		/// </summary>
 		public MeshRuns FrameBufferReads;
+		public MeshRuns SceneDepthReads;
 
 		/// <summary>Where the readers of <see cref="FrameBufferReads"/> are on the view's screen.</summary>
 		public FrameBufferReadArea ReadArea = FrameBufferReadArea.Empty;
@@ -214,9 +215,6 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		/// <summary>Each static overlay run's render order, by run (<see cref="StaticOverlay"/>).</summary>
 		public readonly List<int> OverlayOrders = new();
 
-		/// <summary>The view's visible objects its resident list doesn't draw, which it prepares (AggregateRenderFeature.Resident.cs).</summary>
-		public readonly List<int> Unheld = new();
-
 		/// <summary>The view's visible <see cref="InstancedMeshObject"/>s its resident list doesn't draw, which it culls and draws itself.</summary>
 		public readonly List<int> Instanced = new();
 
@@ -234,6 +232,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 			Custom = 0;
 			Callbacks = 0;
 			FrameBufferReads = 0;
+			SceneDepthReads = 0;
 			ReadArea = FrameBufferReadArea.Empty;
 			Receivers.Clear();
 			Stencil = false;
@@ -292,10 +291,12 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 	/// </summary>
 	Classified[] classified = new Classified[256];
 
+	bool[] classifyingHolds;
+
 	/// <summary>
 	/// The view <see cref="Classify"/> is working on while it runs.
 	/// </summary>
-	(RenderWorld World, ViewPass Pass, List<int> Visible, Vector3 Camera, float TanHalfFov, float ScreenWidth, Vector3 SortCamera, List<LightProbeVolume> Volumes, long VolumesKey, int Generation, TextureSizes Textures) classifying;
+	(RenderWorld World, ViewPass Pass, List<int> Visible, Vector3 Camera, float TanHalfFov, float ScreenWidth, Vector3 SortCamera, List<LightProbeVolume> Volumes, long VolumesKey, int Generation, TextureSizes Textures, int LevelsVersion) classifying;
 
 	/// <summary>
 	/// The frame (<see cref="TransformBuffer.Generation"/>) each object's LOD in <see cref="lods"/> was chosen in, by world index:
@@ -369,6 +370,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 
 		/// <summary>A static mesh of a model without LODs of its own, which may draw at generated levels (<see cref="ChooseLevel"/>).</summary>
 		Levels = 16,
+		HasParameters = 32,
 	}
 
 	struct Classified
@@ -394,6 +396,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		/// A custom object, left for the main thread: it isn't classified like a mesh.
 		/// </summary>
 		public bool Custom;
+		public bool Instanced;
 
 		/// <summary>
 		/// A mesh with <see cref="DrawCallbacks"/>, in a view that runs them.
@@ -484,6 +487,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 	internal override void Prepare( RenderWorld world, ViewPass pass, TransformBuffer transforms )
 	{
 		using var zone = Zones.MeshPrepare.Start();
+		DropRemovedObjects( world );
 		preparedWorld = world;
 		var layers = pass.State<RunLists>( this );
 		layers.Clear();
@@ -495,29 +499,8 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		// What the view's resident list draws isn't prepared here (AggregateRenderFeature.Resident.cs). Instanced objects it
 		// doesn't draw go their own way: culled and drawn per placement (MeshRenderFeature.Instances.cs)
 		var holds = Aggregates?.ResidentMeshHolds( world, pass, transforms );
-		if ( holds is not null || world.InstancedObjects > 0 )
-		{
-			var unheld = layers.Unheld;
-			unheld.Clear();
-			var worldObjects = world.Objects;
-			var anyInstanced = world.InstancedObjects > 0;
-			foreach ( var index in CollectionsMarshal.AsSpan( visible ) )
-			{
-				var held = holds is not null && index < holds.Length && holds[index];
-				if ( anyInstanced && worldObjects[index] is InstancedMeshObject )
-				{
-					if ( !held ) layers.Instanced.Add( index );
-				}
-				else if ( !held )
-				{
-					unheld.Add( index );
-				}
-			}
-
-			visible = unheld;
-		}
-
-		if ( visible.Count == 0 && layers.Instanced.Count == 0 ) return;
+		SetClassifiedCount( visible.Count );
+		if ( visible.Count == 0 ) return;
 		tintReasons = pass.CullReasons;
 
 		var objects = world.Objects;
@@ -531,15 +514,17 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 			var render = Renderer.RenderNumber;
 			foreach ( var index in CollectionsMarshal.AsSpan( visible ) )
 			{
-				if ( objects[index] is MeshObject { AttributesFrom: not null } mesh ) mesh.RefreshAttributes( render );
+				if ( (holds is null || index >= holds.Length || !holds[index]) && objects[index] is MeshObject { AttributesFrom: not null } mesh )
+					mesh.RefreshAttributes( render );
 			}
 		}
 
-		// LOD uses a radius-0.5 sphere's pixel width. Shadows use the main view to match visible LODs.
+		// Cached local shadows choose from their light, not whichever camera caused the update.
 		var root = pass.Root;
-		var camera = root.Position;
-		var tanHalfFov = MathF.Tan( root.FieldOfView.DegreeToRadian() * 0.5f );
-		var screenWidth = root.Viewport.Width * root.LodScale;
+		var lodView = LodView( pass );
+		var camera = lodView.Position;
+		var tanHalfFov = MathF.Tan( lodView.FieldOfView.DegreeToRadian() * 0.5f );
+		var screenWidth = LodWidth( pass, lodView );
 
 		// Translucency sorts from the camera drawing it - a shadow view's own
 		var sortCamera = pass.View.Position;
@@ -561,18 +546,21 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		if ( classified.Length < visible.Count ) Array.Resize( ref classified, Math.Max( visible.Count, classified.Length * 2 ) );
 		var volumes = world.DrawnLightProbeVolumes;
 		var volumesKey = volumes.Count > 0 && !pass.IsShadow ? LightProbeVolume.Key( volumes, pass.View.SubWorlds ) : 0;
+		classifyingHolds = holds;
 
 		// Each object's LOD, probe, lists and sort keys are its own, so a big view classifies across threads
-		classifying = (world, pass, visible, camera, tanHalfFov, screenWidth, sortCamera, volumes, volumesKey, transforms.Generation, textureSizes);
+		classifying = (world, pass, visible, camera, tanHalfFov, screenWidth, sortCamera, volumes, volumesKey, transforms.Generation, textureSizes, Renderer.Host.Device.LevelsVersion);
 		if ( Parallel && visible.Count >= MinParallelClassify && JobDispatcher.MaxDegreeOfParallelism > 1 )
 			JobDispatcher.ForBatched( visible.Count, this, static ( feature, start, end ) =>
 			{
 				using var rendering = RenderHost.Rendering( feature.Renderer.Host );
+				using var allocations = Borealis.RendererAllocations.Measure();
 				feature.Classify( start, end );
 			} );
 		else
 			Classify( 0, visible.Count );
 		classifying = default;
+		classifyingHolds = null;
 
 		// Then into the buckets in visible order, whichever thread classified what. Buckets hold places in the visible list
 		var visibleSpan = CollectionsMarshal.AsSpan( visible );
@@ -589,6 +577,12 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 			var index = visibleSpan[k];
 			ref var c = ref classified[k];
 
+			if ( c.Instanced )
+			{
+				layers.Instanced.Add( index );
+				continue;
+			}
+
 			// Membership comes from MeshRenderFeature.Lists.cs.
 			if ( c.Custom )
 			{
@@ -603,6 +597,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 				AddToLists( customRuns, k, index, c.Bin.Key, customDistance, !custom.IsOpaque, custom.RenderOrder );
 				layers.Custom |= customRuns;
 				if ( !pass.IsShadow ) layers.Receivers.Add( (centers[index], extents[index]) );
+				if ( !pass.IsShadow && custom.ReadsSceneDepth ) layers.SceneDepthReads |= customRuns;
 				if ( custom.WantsFrameBufferCopy && !pass.IsShadow && (customRuns & FrameBufferCopyingLists) != 0 )
 				{
 					// Its shader may read anywhere
@@ -616,11 +611,21 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 
 			if ( c.Runs == 0 ) continue;
 
-			// Its bin, found here on the main thread the first time it's drawn as it is now, or if its bin went unused and was dropped
-			if ( c.Bin is not { Dropped: false } )
+			// Parameter wrappers may mutate without changing the object's draw version. Compare snapshots, not wrappers.
+			ref var keep = ref kept[index];
+			if ( (keep.Flags & KeptFlags.HasParameters) != 0 || keep.Probe is not null )
 			{
-				ref var keep = ref kept[index];
-				c.Bin = keep.Class.Bin = BinFor( (MeshObject)objects[index], keep.Lod, keep.Probe );
+				var obj = (MeshObject)objects[index];
+				var attributes = obj.Attributes?.CanonicalForBatching();
+				var lightmap = obj.LightmapAttributes?.CanonicalForBatching();
+				var probe = keep.Probe?.CanonicalForBatching();
+				if ( c.Bin is not { Dropped: false } bin || !ReferenceEquals( bin.Attributes, attributes )
+					|| !ReferenceEquals( bin.Lightmap, lightmap ) || !ReferenceEquals( bin.Probe, probe ) )
+					c.Bin = keep.Class.Bin = BinFor( obj, keep.Lod, attributes, lightmap, probe );
+			}
+			else if ( c.Bin is not { Dropped: false } )
+			{
+				c.Bin = keep.Class.Bin = BinFor( (MeshObject)objects[index], keep.Lod, null, null, null );
 			}
 
 			// Anything but the opaque list (which the prepass draws) and static overlays (on the surfaces it drew) is a receiver it doesn't hold
@@ -645,18 +650,20 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 			if ( buckets[bit].Count == 0 && (bit != 0 || layers.Instanced.Count == 0) ) continue;
 
 			// A batched list groups its objects by bin; the others sort theirs
-			if ( Lists[bit].Sort == ListSort.Batched ) GroupByBin( buckets[bit], Lists[bit].Draws );
+			ref readonly var list = ref Lists[bit];
+			if ( list.Sort == ListSort.Batched ) GroupByBin( buckets[bit], list.Draws );
+			else if ( list.Sort == ListSort.RenderOrder ) SortOverlayBucket( buckets[bit], visibleSpan );
 			else SortBucket( buckets[bit] );
 
-			Emit( buckets[bit], Lists[bit].Draws, layers.ByBit[bit], world, visibleSpan, transforms, bit == 0 && !pass.IsShadow ? Occlusion : null );
+			Emit( buckets[bit], list, layers.ByBit[bit], world, visibleSpan, transforms, bit == 0 && !pass.IsShadow ? Occlusion : null );
 			if ( bit == 0 && layers.Instanced.Count > 0 ) EmitInstances( world, pass, transforms, layers.Instanced, layers.ByBit[0], camera, tanHalfFov, screenWidth, textureSizes );
 			BuildItems( layers.ByBit[bit], layers.ItemsByBit[bit], Lists[bit].Sort == ListSort.Batched );
 			if ( Lists[bit].Runs == MeshRuns.StaticOverlay ) RenderOrders( buckets[bit], layers.ByBit[bit], layers.OverlayOrders );
 		}
 
-		// Static opaque draws go with the aggregates when the device draws them GPU-driven, as one run (so not while
-		// occlusion culls, which the aggregates' feature then draws batch by batch)
-		if ( Occlusion is null && RenderHost.Current?.Device is { DrawsMeshesGpuDriven: true } device ) TakeGpuDriven( layers, device.DrawsSkinnedGpuDriven, pass.IsShadow );
+		// Extract only when the aggregate pass will actually consume these items.
+		if ( Aggregates?.TakesMeshDraws( pass ) == true && RenderHost.Current?.Device is { DrawsMeshesGpuDriven: true } device )
+			TakeGpuDriven( layers, device.DrawsSkinnedGpuDriven, pass.IsShadow );
 		if ( (layers.Custom & MeshRuns.Opaque) != 0 ) TakeCustom( layers );
 	}
 
@@ -740,6 +747,11 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		{
 			first += run.Mesh.BlockForLod( run.Lod, draw.Mesh ) * run.Count;
 			vertexCache = UsesVertexCache( run, draw );
+			if ( vertexCache && !CanDrawCachedRange( first, run.Count ) )
+			{
+				batch = default;
+				return false;
+			}
 		}
 
 		batch = new GpuContext.GpuDrivenBatch( material, run.Mesh, draw, lighting, strip, -1, run.Count, first, (long)(draw.IndexCount / 3) * run.Count, null, Instances: true, TextureSize: textureSize, Skinned: run.Skinned, VertexCache: vertexCache, OwnAttributes: run.Skinned ? run.Attributes : null );
@@ -797,19 +809,20 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 	/// </summary>
 	void Classify( int start, int end )
 	{
-		var (world, pass, visible, camera, tanHalfFov, screenWidth, sortCamera, volumes, volumesKey, generation, textureSizes) = classifying;
+		var (world, pass, visible, camera, tanHalfFov, screenWidth, sortCamera, volumes, volumesKey, generation, textureSizes, levelsVersion) = classifying;
 		var objects = world.Objects;
 		var versions = world.DrawVersions;
+		var holds = classifyingHolds;
 		var centers = world.BoundsCenter;
 		var extents = world.BoundsExtents;
 		var shadow = pass.IsShadow;
 		var kept = KeptFor( pass );
-		var texelsPerUnit = pass.LodTexelsPerUnit;
+		var texelsPerUnit = LodTexels( pass );
+		var localShadow = pass.LightSphere is not null;
 
 		// Generated levels of static meshes without LODs of their own, where the device makes them
 		var device = RenderHost.Current.Device;
 		var levelPixels = device.LevelPixels;
-		var levelsVersion = device.LevelsVersion;
 
 		var made = 0;
 
@@ -817,6 +830,17 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		{
 			var index = visible[k];
 			ref var c = ref classified[k];
+			if ( holds is not null && index < holds.Length && holds[index] )
+			{
+				c = default;
+				continue;
+			}
+			if ( objects[index] is InstancedMeshObject )
+			{
+				c = default;
+				c.Instanced = true;
+				continue;
+			}
 			ref var keep = ref kept[index];
 
 			// Changed since it was kept, or never kept
@@ -830,10 +854,20 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 				continue;
 			}
 
-			// One LOD a frame, whichever view chooses it. Only a mesh with LODs needs its object for that. A view picking by its
-			// own texels has its own, which the others don't take
+			// Only root-camera LODs are shared. Shadow texels and local lights specify their own projection.
 			int lod;
-			if ( texelsPerUnit > 0 ) lod = (keep.Flags & KeptFlags.Lods) != 0 ? ChooseLodByTexels( (MeshObject)objects[index], texelsPerUnit ) : 0;
+			if ( texelsPerUnit > 0 )
+			{
+				lod = 0;
+				if ( (keep.Flags & KeptFlags.Lods) != 0 ) lod = ChooseLodByTexels( (MeshObject)objects[index], texelsPerUnit );
+				else if ( (keep.Flags & KeptFlags.Levels) != 0 && levelPixels > 0 && objects[index] is MeshObject { LodOverride: < 0 } obj )
+				{
+					var mesh = obj.Mesh;
+					mesh.RefreshLevels( levelsVersion );
+					lod = LevelUnder( mesh, mesh.LevelCount, 1, extents[index].Length * texelsPerUnit / levelPixels );
+				}
+			}
+			else if ( localShadow ) lod = (keep.Flags & KeptFlags.Lods) != 0 ? ChooseLod( (MeshObject)objects[index], centers[index], camera, tanHalfFov, screenWidth ) : 0;
 			else if ( lodFrames[index] == generation ) lod = lods[index];
 			else
 			{
@@ -886,7 +920,9 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 
 			c = keep.Class;
 			if ( (c.Runs & DistanceSortedLists) != 0 ) c.Distance = TranslucentSortDistance( centers[index], extents[index], sortCamera );
-			(c.TextureScale, c.TextureFallback) = textureSizes.ForObject( centers[index], extents[index], TextureSizes.LargestScale( objects[index].Transform ) );
+			(c.TextureScale, c.TextureFallback) = textureSizes.Enabled
+				? textureSizes.ForObject( centers[index], extents[index], TextureSizes.LargestScale( objects[index].Transform ) )
+				: (-1, ushort.MaxValue);
 		}
 
 		if ( made > 0 ) Interlocked.Add( ref objectsClassified, made );
@@ -918,6 +954,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		if ( model.LodCount == 1 && model.Geometry is not null && !model.IsSkinned && mesh.MorphSource is null ) keep.Flags |= KeptFlags.Levels;
 
 		if ( mesh.NeedsLightProbe ) keep.Flags |= KeptFlags.NeedsProbe;
+		if ( mesh.Attributes is not null || mesh.LightmapAttributes is not null ) keep.Flags |= KeptFlags.HasParameters;
 		return keep;
 	}
 
@@ -1062,8 +1099,8 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 				ListSort.BackToFront => (ulong)(uint.MaxValue - distance) << 32 | (uint)index,
 				ListSort.Full => FullSortKey( distance, onlyTranslucent, index ),
 				ListSort.NearestFirst => FullSortKey( distance, false, index ),
-				// Then by material, as native breaks sort key ties (SortLessFunc), and world index
-				_ => (ulong)(uint)(renderOrder ^ int.MinValue) << 32 | (batchKey >> 24 & 0xFFFF) << 16 | (uint)index & 0xFFFF,
+				// Explicit order and material go first. SortOverlayBucket breaks ties on the full world index.
+				_ => OverlaySortKey( renderOrder, batchKey ),
 			};
 
 			buckets[bit].Add( key, k );
@@ -1080,7 +1117,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		if ( obj.ProbeVolumesKey == volumesKey && obj.ProbeCenter.Equals( center ) && obj.ProbeExtents.Equals( extents ) && obj.ProbeOrigin.Equals( origin ) && obj.ProbeLightGroup == obj.LightGroup && obj.ProbeHandshake == obj.LightProbeHandshake )
 			return obj.ProbeChoice;
 
-		obj.ProbeChoice = LightProbeVolume.Choose( volumes, origin, center, extents, obj.LightGroup, obj.LightProbeHandshake, subWorlds );
+		obj.ProbeChoice = LightProbeVolume.Choose( volumes, origin, center, extents, obj.LightGroup, obj.LightProbeHandshake, subWorlds, obj.World );
 		obj.ProbeOrigin = origin;
 		obj.ProbeCenter = center;
 		obj.ProbeExtents = extents;
@@ -1167,11 +1204,38 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		BucketsSorted++;
 	}
 
+	static ulong OverlaySortKey( int order, ulong batchKey ) => (ulong)(uint)(order ^ int.MinValue) << 32 | (batchKey >> 24 & 0xFFFF) << 16;
+
+	readonly record struct OverlayKey( ulong Key, int WorldIndex ) : IComparable<OverlayKey>
+	{
+		public int CompareTo( OverlayKey other ) => Key == other.Key ? WorldIndex.CompareTo( other.WorldIndex ) : Key.CompareTo( other.Key );
+	}
+	OverlayKey[] overlayKeys = [];
+
+	void SortOverlayBucket( Bucket bucket, ReadOnlySpan<int> visible )
+	{
+		var items = bucket.Items.AsSpan( 0, bucket.Count );
+		if ( items.Length < 2 ) return;
+		if ( overlayKeys.Length < items.Length ) Array.Resize( ref overlayKeys, Math.Max( items.Length, overlayKeys.Length * 2 ) );
+		var keys = overlayKeys.AsSpan( 0, items.Length );
+		var sorted = true;
+		for ( int i = 0; i < items.Length; i++ )
+		{
+			var key = new OverlayKey( bucket.Keys[i], visible[items[i]] );
+			keys[i] = key;
+			sorted &= i == 0 || keys[i - 1].CompareTo( key ) <= 0;
+		}
+		if ( sorted ) return;
+		keys.Sort( items );
+		for ( int i = 0; i < keys.Length; i++ ) bucket.Keys[i] = keys[i].Key;
+		BucketsSorted++;
+	}
+
 	/// <summary>
 	/// Write a list's instance IDs in its order and make runs of neighbours in one bin. The bucket holds places in the visible
 	/// list, in draw order.
 	/// </summary>
-	void Emit( Bucket bucket, DrawFilter draws, List<Run> runs, RenderWorld world, ReadOnlySpan<int> visible, TransformBuffer transforms, OcclusionCuller occlusion )
+	void Emit( Bucket bucket, in ListDefinition list, List<Run> runs, RenderWorld world, ReadOnlySpan<int> visible, TransformBuffer transforms, OcclusionCuller occlusion )
 	{
 		var count = bucket.Count;
 		if ( count == 0 ) return;
@@ -1182,6 +1246,9 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		var centers = world.BoundsCenter;
 		var extents = world.BoundsExtents;
 		var used = mainPrepares;
+		var byOrder = list.Sort == ListSort.RenderOrder;
+		var backToFront = list.Sort == ListSort.BackToFront;
+		var keepSkinBounds = ShadowReceiverMasks.Enabled && ShadowReceiverMasks.Culls;
 
 		// Rigid meshes keep their entries between frames, but for debug tints, which are the frame's
 		var keep = DebugViews == DebugViews.None;
@@ -1191,16 +1258,18 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		Bin bin = null;
 		var start = 0;
 		var length = 0;
+		uint runOrder = 0;
 		var textureScale = -1.0f;
 		var textureFallback = 0.0f;
 		skinMembers.Clear();
 		tintedSlots.Clear();
 
-		foreach ( var k in items )
+		for ( int at = 0; at < items.Length; at++ )
 		{
+			var k = items[at];
 			var index = visible[k];
 			var classBin = classified[k].Bin;
-			var objBin = classBin.ForFilter( draws, this );
+			var objBin = classBin.ForFilter( list.Draws, this );
 
 			// A partially blended mesh's own bin is drawn with through its filter's: it's in use too, or the sweep drops it
 			// (and its kept entries make it again) every BinLifetime prepares
@@ -1213,18 +1282,21 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 				continue;
 			}
 
-			if ( objBin != bin || !bin.Joins )
+			// Drawing each submesh across a run would interleave depth-sorted objects. Explicit layer orders cannot share a run.
+			var order = byOrder ? (uint)(bucket.Keys[at] >> 32) : 0;
+			if ( objBin != bin || !bin.Joins || (backToFront && bin.Draws.Length > 1) || order != runOrder )
 			{
 				Flush();
 				bin = objBin;
 				bin.Used = used;
+				runOrder = order;
 			}
 
 			// Its bin says it's a mesh; a kept entry that's current reads nothing of the object itself
 			var obj = Unsafe.As<MeshObject>( objects[index] );
 			if ( bin.Skinned )
 			{
-				WriteBones( obj, bin.Lod, matrices[index], centers[index], extents[index], keep ? obj.Tint : TintFor( obj, bin.Lod, index ), transforms );
+				WriteBones( obj, bin.Lod, matrices[index], centers[index], extents[index], keep ? obj.Tint : TintFor( obj, bin.Lod, index ), transforms, keepSkinBounds );
 				skinMembers.Add( obj );
 			}
 			else if ( bin.Tinted )
@@ -1418,6 +1490,25 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 		return mesh.LodForScreenSize( screenSize * screenWidth, largest );
 	}
 
+	// The horizontal length of the orthographic projection of a world unit, in NDC.
+	internal static float OrthographicScale( RenderView view )
+	{
+		var p = view.UnjitteredViewToProjection;
+		// Match Cluster::Query: orthographic projection has constant, nonzero clip w.
+		if ( p.M44 == 0 ) return 0;
+		var scale = new Vector3( p.M11, p.M21, p.M31 ).Length / MathF.Abs( p.M44 );
+		return float.IsFinite( scale ) ? scale : 0;
+	}
+
+	internal static RenderView LodView( ViewPass pass ) => pass.LightSphere is not null ? pass.View : pass.Root;
+
+	internal static float LodWidth( ViewPass pass, RenderView view )
+		=> view.Viewport.Width * (pass.LightSphere is not null ? 1.0f : view.LodScale);
+
+	internal static float LodTexels( ViewPass pass ) => pass.LodTexelsPerUnit > 0
+		? pass.LodTexelsPerUnit
+		: pass.LightSphere is not null ? 0 : OrthographicScale( pass.Root ) * pass.Root.Viewport.Width * pass.Root.LodScale * 0.5f;
+
 	/// <summary>
 	/// <see cref="ChooseLod"/> for an orthographic view, by how many of its texels a world unit covers: the same anywhere in
 	/// it, so wherever the camera is.
@@ -1449,6 +1540,7 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 
 		defaultMaterial = null;
 		volumeRing.Dispose();
+		anchorRing.Dispose();
 		skinningContext?.Dispose();
 		skinningContext = null;
 	}
@@ -1488,6 +1580,9 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 	}
 
 	internal override bool ReadsFrameBuffer( ViewPass view, MeshRuns runs ) => (view.State<RunLists>( this ).FrameBufferReads & runs) != 0;
+
+	internal bool ReadsSceneDepth( ViewPass view, MeshLayer layer )
+		=> layer.DrawsCustomObjectsIn( view ) && (view.State<RunLists>( this ).SceneDepthReads & layer.Runs) != 0;
 
 	/// <summary>Where a prepared view's frame-buffer readers are on its screen.</summary>
 	internal FrameBufferReadArea ReadArea( ViewPass view ) => view.State<RunLists>( this ).ReadArea;
@@ -1737,10 +1832,12 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 
 			// What its textures need, which the bind tells texture streaming (CMeshDrawPrimitive_t::m_nRequiredTextureSize)
 			var textureSize = TextureSizes.ForDraw( draw.UvDensity, run.TextureScale, run.TextureFallback );
+			var (drawCount, instances) = (1, run.Count);
 
 			if ( vertexCache )
 			{
-				if ( !context.DrawVertexCache( material, mode, mesh, draw, first, run.Count, depthBias, slopeBias, stripPixelShader, textureSize ) ) continue;
+				(drawCount, instances) = DrawCachedRange( context, material, mode, mesh, draw, first, run.Count, depthBias, slopeBias, stripPixelShader, textureSize );
+				if ( drawCount == 0 ) continue;
 			}
 			else
 			{
@@ -1750,24 +1847,24 @@ internal sealed partial class MeshRenderFeature : RenderFeature
 				if ( !drawn ) continue;
 			}
 
-			stats.DrawnTriangles += (long)(draw.IndexCount / 3) * run.Count;
+			stats.DrawnTriangles += (long)(draw.IndexCount / 3) * instances;
 			if ( shadow )
 			{
-				stats.ShadowDraws++;
+				stats.ShadowDraws += drawCount;
 				continue;
 			}
 
 			if ( depth )
 			{
-				stats.DepthDraws++;
+				stats.DepthDraws += drawCount;
 				continue;
 			}
 
-			if ( translucentLayer ) stats.TranslucentDraws++;
+			if ( translucentLayer ) stats.TranslucentDraws += drawCount;
 
-			stats.Draws++;
-			stats.Instances += run.Count;
-			stats.Triangles += (long)(draw.IndexCount / 3) * run.Count;
+			stats.Draws += drawCount;
+			stats.Instances += instances;
+			stats.Triangles += (long)(draw.IndexCount / 3) * instances;
 		}
 
 		if ( open is { Counts: true } ) context.EndCount();

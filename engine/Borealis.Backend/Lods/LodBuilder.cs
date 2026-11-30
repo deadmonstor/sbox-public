@@ -1,4 +1,5 @@
 using Borealis.Backend.Meshlets;
+using System.Linq;
 using V3 = System.Numerics.Vector3;
 
 namespace Borealis.Backend.Lods;
@@ -84,11 +85,34 @@ internal static unsafe class LodBuilder
 		var count = indices.Length;
 		if ( count / 3 < Math.Max( config.MinRangeTriangles, 1 ) || !MeshOptimizer.Available ) return null;
 		scratch ??= ScratchPools.Shared;
+		using var remap = VertexRemap.Make( indices, scratch );
+		var positions = scratch.Rent<V3>( remap.Count );
+		try
+		{
+			for ( int v = 0; v < remap.Count; v++ ) positions[v] = position( baseVertex + (int)remap.Source( (uint)v ) );
+			int Source( int v ) => baseVertex + (int)remap.Source( (uint)v );
+			var uv = coordinates?.Select( read => (Func<int, System.Numerics.Vector2>)(v => read( Source( v ) )) ).ToArray();
+			var color = colors?.Select( read => (Func<int, System.Numerics.Vector4>)(v => read( Source( v ) )) ).ToArray();
+			Func<int, V3> packedNormal = normal is null ? null : v => normal( Source( v ) );
+			return Build( indices, positions, remap, config, uv, packedNormal, color, scratch );
+		}
+		finally
+		{
+			scratch.Return( positions );
+		}
+	}
+
+	internal static LodChain Build( ReadOnlySpan<uint> indices, V3[] positions, in VertexRemap remap, LodConfig config, Func<int, System.Numerics.Vector2>[] coordinates, Func<int, V3> normal, Func<int, System.Numerics.Vector4>[] colors, ScratchPools scratch )
+	{
+		if ( indices.Length % 3 != 0 ) throw new ArgumentException( "Not whole triangles", nameof( indices ) );
+		if ( config.MaxLevels is < 1 or > LodStore.MaxLevels ) throw new ArgumentOutOfRangeException( nameof( config ) );
+		var count = indices.Length;
+		if ( count / 3 < Math.Max( config.MinRangeTriangles, 1 ) || !MeshOptimizer.Available ) return null;
 		var canonical = scratch.Rent<uint>( count );
 		try
 		{
 			Canonical( indices, canonical.AsSpan( 0, count ), scratch );
-			return BuildCanonical( canonical.AsSpan( 0, count ), position, baseVertex, config, coordinates, normal, colors, scratch );
+			return BuildCanonical( canonical.AsSpan( 0, count ), positions, remap, config, coordinates, normal, colors, scratch );
 		}
 		finally
 		{
@@ -97,46 +121,34 @@ internal static unsafe class LodBuilder
 	}
 
 	// The levels of indices already in canonical order
-	static LodChain BuildCanonical( ReadOnlySpan<uint> indices, Func<int, V3> position, int baseVertex, LodConfig config, Func<int, System.Numerics.Vector2>[] coordinates, Func<int, V3> normal, Func<int, System.Numerics.Vector4>[] colors, ScratchPools scratch )
+	static LodChain BuildCanonical( ReadOnlySpan<uint> indices, V3[] positions, in VertexRemap remap, LodConfig config, Func<int, System.Numerics.Vector2>[] coordinates, Func<int, V3> normal, Func<int, System.Numerics.Vector4>[] colors, ScratchPools scratch )
 	{
 		var count = indices.Length;
 
-		uint min = uint.MaxValue, max = 0;
-		for ( int k = 0; k < count; k++ )
-		{
-			min = Math.Min( min, indices[k] );
-			max = Math.Max( max, indices[k] );
-		}
-
-		// Scratch from the shared pools (a map's thousands of ranges made hundreds of MiB of garbage a load); only the levels
-		// are new
-		var vertexCount = (int)(max - min + 1);
+		var vertexCount = remap.Count;
 		var sets = coordinates?.Length ?? 0;
 		var normals = normal is not null && config.NormalWeight > 0 ? 3 : 0;
 		var colorSets = config.ColorWeight > 0 ? colors?.Length ?? 0 : 0;
 		var stride = sets * 2 + normals + colorSets * 4;
-		var positions = scratch.Rent<V3>( vertexCount );
 		var current = scratch.Rent<uint>( count );
 		var destination = scratch.Rent<uint>( count );
 		var attributes = scratch.Rent<float>( Math.Max( vertexCount * stride, 1 ) );
 		try
 		{
-			return Build( indices, position, baseVertex, config, coordinates, normal, colors, min, vertexCount, sets, normals, colorSets, stride, positions, current, destination, attributes );
+			return Build( indices, remap, config, coordinates, normal, colors, vertexCount, sets, normals, colorSets, stride, positions, current, destination, attributes );
 		}
 		finally
 		{
-			scratch.Return( positions );
 			scratch.Return( current );
 			scratch.Return( destination );
 			scratch.Return( attributes );
 		}
 	}
 
-	static LodChain Build( ReadOnlySpan<uint> indices, Func<int, V3> position, int baseVertex, LodConfig config, Func<int, System.Numerics.Vector2>[] coordinates, Func<int, V3> normal, Func<int, System.Numerics.Vector4>[] colors,
-		uint min, int vertexCount, int sets, int normals, int colorSets, int stride, V3[] positions, uint[] current, uint[] destination, float[] attributes )
+	static LodChain Build( ReadOnlySpan<uint> indices, in VertexRemap remap, LodConfig config, Func<int, System.Numerics.Vector2>[] coordinates, Func<int, V3> normal, Func<int, System.Numerics.Vector4>[] colors,
+		int vertexCount, int sets, int normals, int colorSets, int stride, V3[] positions, uint[] current, uint[] destination, float[] attributes )
 	{
 		var count = indices.Length;
-		for ( int v = 0; v < vertexCount; v++ ) positions[v] = position( baseVertex + (int)min + v );
 
 		// The bounds of the vertices it uses: errors are kept as a fraction of their half diagonal, which the culls scale by
 		// a fragment's world bounds
@@ -144,7 +156,7 @@ internal static unsafe class LodBuilder
 		var hi = new V3( float.MinValue );
 		for ( int k = 0; k < count; k++ )
 		{
-			current[k] = indices[k] - min;
+			current[k] = (uint)remap.Local( indices[k] );
 			var p = positions[current[k]];
 			lo = V3.Min( lo, p );
 			hi = V3.Max( hi, p );
@@ -162,7 +174,7 @@ internal static unsafe class LodBuilder
 		{
 			for ( int v = 0; v < vertexCount; v++ )
 			{
-				var uv = coordinates[c]( baseVertex + (int)min + v );
+				var uv = coordinates[c]( v );
 				attributes[v * stride + c * 2] = float.IsFinite( uv.X ) ? uv.X : 0;
 				attributes[v * stride + c * 2 + 1] = float.IsFinite( uv.Y ) ? uv.Y : 0;
 			}
@@ -186,7 +198,7 @@ internal static unsafe class LodBuilder
 		// size (meshoptimizer's scale is its extent, so the weight is that fraction as it is)
 		for ( int v = 0; v < vertexCount && normals > 0; v++ )
 		{
-			var n = normal( baseVertex + (int)min + v );
+			var n = normal( v );
 			attributes[v * stride + sets * 2] = float.IsFinite( n.X ) ? n.X : 0;
 			attributes[v * stride + sets * 2 + 1] = float.IsFinite( n.Y ) ? n.Y : 0;
 			attributes[v * stride + sets * 2 + 2] = float.IsFinite( n.Z ) ? n.Z : 0;
@@ -200,7 +212,7 @@ internal static unsafe class LodBuilder
 			var at = sets * 2 + normals + c * 4;
 			for ( int v = 0; v < vertexCount; v++ )
 			{
-				var color = colors[c]( baseVertex + (int)min + v );
+				var color = colors[c]( v );
 				attributes[v * stride + at] = color.X;
 				attributes[v * stride + at + 1] = color.Y;
 				attributes[v * stride + at + 2] = color.Z;
@@ -214,8 +226,8 @@ internal static unsafe class LodBuilder
 		var errors = new List<float>();
 		var currentLength = count;
 		float total = 0;
-		// Borders aren't locked: a map's fragments are mostly open pieces, and locked they kept most ranges from simplifying at all
-		var options = MeshOptimizer.SimplifyOptions.ErrorAbsolute | (config.Permissive ? MeshOptimizer.SimplifyOptions.Permissive : 0);
+		// Draw ranges simplify independently: freeze boundary vertices so an adjoining range may choose any level.
+		var options = MeshOptimizer.SimplifyOptions.ErrorAbsolute | MeshOptimizer.SimplifyOptions.LockBorder | (config.Permissive ? MeshOptimizer.SimplifyOptions.Permissive : 0);
 		while ( levels.Count < config.MaxLevels && currentLength / 3 > config.MinTriangles )
 		{
 			var target = (nuint)Math.Min( Math.Max( (int)(currentLength / 3 * config.Ratio), config.MinTriangles ) * 3, currentLength );
@@ -240,7 +252,7 @@ internal static unsafe class LodBuilder
 			(current, destination) = (destination, current);
 			currentLength = (int)written;
 			var level = new uint[currentLength];
-			for ( int k = 0; k < level.Length; k++ ) level[k] = current[k] + min;
+			for ( int k = 0; k < level.Length; k++ ) level[k] = remap.Source( current[k] );
 			levels.Add( level );
 			errors.Add( total / radius );
 		}
