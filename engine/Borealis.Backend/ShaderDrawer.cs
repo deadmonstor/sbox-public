@@ -1005,12 +1005,29 @@ public sealed partial class ShaderDrawer : IDisposable
 	const int VariantMemos = 256;
 	readonly VariantMemo[] variantMemo = new VariantMemo[VariantMemos];
 
+	// The shader files' generation (ShaderLibrary.FilesGeneration) the lookups above were made in: a source written since can
+	// change a module's stages under the same ShaderFile (a Slang .shader edited while running), so they're made again
+	long variantsGeneration = -1;
+
+	void ForgetVariantsIfFilesChanged()
+	{
+		var generation = shaders.FilesGeneration;
+		if ( generation == variantsGeneration ) return;
+		variantsGeneration = generation;
+		variants.Clear();
+		packedVariants.Clear();
+		makingVariants.Clear();
+		waitedVariants.Clear();
+		Array.Clear( variantMemo );
+	}
+
 	/// <summary>
 	/// The shader's variant for its first mode (or <paramref name="mode"/>) and the attributes' dynamic combos.
 	/// </summary>
 	public ShaderVariant Variant( ShaderFile shader, ShaderAttributes attributes, string mode = null )
 	{
 		pendingVariant = false;
+		ForgetVariantsIfFilesChanged();
 		mode ??= shader.Modes[0].Name;
 		var material = MaterialOf( shader );
 		var materialVersion = material?.Version ?? 0;
