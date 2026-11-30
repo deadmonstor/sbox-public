@@ -178,6 +178,11 @@ static class StartupLoadProject
 			Step( $"Loading parent package ({parentPackage})" );
 			using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: ParentPackage" ) )
 			{
+				// A parent the launcher lists as a local project (worked on beside this addon) loads from its source, as
+				// InstallAsync does for any registered project, rather than its last published version
+				if ( Project.FindByIdent( parentPackage ) is null && new ProjectList().GetAll().FirstOrDefault( p => string.Equals( p.Config?.FullIdent, parentPackage, StringComparison.OrdinalIgnoreCase ) ) is { } local )
+					Project.AddFromFile( local.ConfigFilePath, active: false );
+
 				await PackageManager.InstallAsync( new PackageLoadOptions( parentPackage, "tools" ) );
 			}
 		}
