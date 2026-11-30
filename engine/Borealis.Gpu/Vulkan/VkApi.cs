@@ -1,6 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace Borealis.Gpu.Vulkan;
 
@@ -22,7 +23,7 @@ internal static unsafe class VkLoader
 
 	public static bool TryLoad()
 	{
-		if ( library != 0 ) return true;
+		if ( Volatile.Read( ref library ) != 0 ) return true;
 
 		lock ( loadLock )
 		{
@@ -41,10 +42,14 @@ internal static unsafe class VkLoader
 				foreach ( var path in Candidates( name ) )
 				{
 					if ( !NativeLibrary.TryLoad( path, out var handle ) ) continue;
-					if ( !NativeLibrary.TryGetExport( handle, "vkGetInstanceProcAddr", out var proc ) ) continue;
+					if ( !NativeLibrary.TryGetExport( handle, "vkGetInstanceProcAddr", out var proc ) )
+					{
+						NativeLibrary.Free( handle );
+						continue;
+					}
 
 					getInstanceProcAddr = (delegate* unmanaged< nint, byte*, nint >)proc;
-					library = handle;
+					Volatile.Write( ref library, handle );
 					return true;
 				}
 			}
@@ -65,7 +70,7 @@ internal static unsafe class VkLoader
 	}
 
 	/// <summary><c>vkGetInstanceProcAddr</c> itself, for libraries that load Vulkan from it.</summary>
-	public static nint InstanceProcAddr => (nint)getInstanceProcAddr;
+	public static nint InstanceProcAddr => TryLoad() ? (nint)getInstanceProcAddr : 0;
 
 	public static nint GetInstanceProcAddr( nint instance, string name )
 	{
@@ -119,18 +124,23 @@ internal static unsafe class VkGlobal
 	public static delegate* unmanaged< uint*, VkLayerProperties*, VkResult > vkEnumerateInstanceLayerProperties;
 	public static delegate* unmanaged< uint*, VkResult > vkEnumerateInstanceVersion;
 
+	static readonly object loadLock = new();
 	static bool loaded;
 
 	public static void Load()
 	{
-		if ( loaded ) return;
-		if ( !VkLoader.TryLoad() ) throw new GpuException( "No Vulkan loader (vulkan-1.dll, libvulkan.so.1, or libvulkan.1.dylib / KosmicKrisp / MoltenVK on macOS) was found" );
+		if ( Volatile.Read( ref loaded ) ) return;
+		lock ( loadLock )
+		{
+			if ( loaded ) return;
+			if ( !VkLoader.TryLoad() ) throw new GpuException( "No Vulkan loader (vulkan-1.dll, libvulkan.so.1, or libvulkan.1.dylib / KosmicKrisp / MoltenVK on macOS) was found" );
 
-		vkCreateInstance = (delegate* unmanaged< VkInstanceCreateInfo*, void*, nint*, VkResult >)VkLoader.GetInstanceProcAddr( 0, "vkCreateInstance" );
-		vkEnumerateInstanceExtensionProperties = (delegate* unmanaged< byte*, uint*, VkExtensionProperties*, VkResult >)VkLoader.GetInstanceProcAddr( 0, "vkEnumerateInstanceExtensionProperties" );
-		vkEnumerateInstanceLayerProperties = (delegate* unmanaged< uint*, VkLayerProperties*, VkResult >)VkLoader.GetInstanceProcAddr( 0, "vkEnumerateInstanceLayerProperties" );
-		vkEnumerateInstanceVersion = (delegate* unmanaged< uint*, VkResult >)VkLoader.GetInstanceProcAddr( 0, "vkEnumerateInstanceVersion" );
-		loaded = true;
+			vkCreateInstance = (delegate* unmanaged< VkInstanceCreateInfo*, void*, nint*, VkResult >)VkLoader.GetInstanceProcAddr( 0, "vkCreateInstance" );
+			vkEnumerateInstanceExtensionProperties = (delegate* unmanaged< byte*, uint*, VkExtensionProperties*, VkResult >)VkLoader.GetInstanceProcAddr( 0, "vkEnumerateInstanceExtensionProperties" );
+			vkEnumerateInstanceLayerProperties = (delegate* unmanaged< uint*, VkLayerProperties*, VkResult >)VkLoader.GetInstanceProcAddr( 0, "vkEnumerateInstanceLayerProperties" );
+			vkEnumerateInstanceVersion = (delegate* unmanaged< uint*, VkResult >)VkLoader.GetInstanceProcAddr( 0, "vkEnumerateInstanceVersion" );
+			Volatile.Write( ref loaded, true );
+		}
 	}
 }
 
@@ -150,6 +160,7 @@ internal sealed unsafe class VkInstanceApi
 	public readonly delegate* unmanaged< nint, VkPhysicalDeviceMemoryProperties*, void > vkGetPhysicalDeviceMemoryProperties;
 	public readonly delegate* unmanaged< nint, VkPhysicalDeviceMemoryProperties2*, void > vkGetPhysicalDeviceMemoryProperties2;
 	public readonly delegate* unmanaged< nint, VkFormat, VkFormatProperties*, void > vkGetPhysicalDeviceFormatProperties;
+	public readonly delegate* unmanaged< nint, VkFormat, int, int, uint, uint, VkImageFormatProperties*, VkResult > vkGetPhysicalDeviceImageFormatProperties;
 	public readonly delegate* unmanaged< nint, byte*, uint*, VkExtensionProperties*, VkResult > vkEnumerateDeviceExtensionProperties;
 	public readonly delegate* unmanaged< nint, VkDeviceCreateInfo*, void*, nint*, VkResult > vkCreateDevice;
 	public readonly delegate* unmanaged< nint, byte*, nint > vkGetDeviceProcAddr;
@@ -190,6 +201,7 @@ internal sealed unsafe class VkInstanceApi
 		vkGetPhysicalDeviceMemoryProperties = (delegate* unmanaged< nint, VkPhysicalDeviceMemoryProperties*, void >)Need( "vkGetPhysicalDeviceMemoryProperties" );
 		vkGetPhysicalDeviceMemoryProperties2 = (delegate* unmanaged< nint, VkPhysicalDeviceMemoryProperties2*, void >)Need( "vkGetPhysicalDeviceMemoryProperties2" );
 		vkGetPhysicalDeviceFormatProperties = (delegate* unmanaged< nint, VkFormat, VkFormatProperties*, void >)Need( "vkGetPhysicalDeviceFormatProperties" );
+		vkGetPhysicalDeviceImageFormatProperties = (delegate* unmanaged< nint, VkFormat, int, int, uint, uint, VkImageFormatProperties*, VkResult >)Need( "vkGetPhysicalDeviceImageFormatProperties" );
 		vkEnumerateDeviceExtensionProperties = (delegate* unmanaged< nint, byte*, uint*, VkExtensionProperties*, VkResult >)Need( "vkEnumerateDeviceExtensionProperties" );
 		vkCreateDevice = (delegate* unmanaged< nint, VkDeviceCreateInfo*, void*, nint*, VkResult >)Need( "vkCreateDevice" );
 		vkGetDeviceProcAddr = (delegate* unmanaged< nint, byte*, nint >)Need( "vkGetDeviceProcAddr" );
@@ -269,12 +281,14 @@ internal sealed unsafe class VkDeviceApi
 	public readonly delegate* unmanaged< nint, ulong, void*, void > vkDestroyPipelineLayout;
 
 	public readonly delegate* unmanaged< nint, VkDescriptorSetLayoutCreateInfo*, void*, ulong*, VkResult > vkCreateDescriptorSetLayout;
+	public readonly delegate* unmanaged< nint, VkDescriptorSetLayoutCreateInfo*, VkDescriptorSetLayoutSupport*, void > vkGetDescriptorSetLayoutSupport;
 	public readonly delegate* unmanaged< nint, ulong, void*, void > vkDestroyDescriptorSetLayout;
 	public readonly delegate* unmanaged< nint, VkDescriptorPoolCreateInfo*, void*, ulong*, VkResult > vkCreateDescriptorPool;
 	public readonly delegate* unmanaged< nint, ulong, void*, void > vkDestroyDescriptorPool;
 	public readonly delegate* unmanaged< nint, ulong, uint, VkResult > vkResetDescriptorPool;
 	public readonly delegate* unmanaged< nint, VkDescriptorSetAllocateInfo*, ulong*, VkResult > vkAllocateDescriptorSets;
-	public readonly delegate* unmanaged< nint, uint, VkWriteDescriptorSet*, uint, void*, void > vkUpdateDescriptorSets;
+	public readonly delegate* unmanaged< nint, ulong, uint, ulong*, VkResult > vkFreeDescriptorSets;
+	public readonly delegate* unmanaged< nint, uint, VkWriteDescriptorSet*, uint, VkCopyDescriptorSet*, void > vkUpdateDescriptorSets;
 
 	public readonly delegate* unmanaged< nint, VkCommandPoolCreateInfo*, void*, ulong*, VkResult > vkCreateCommandPool;
 	public readonly delegate* unmanaged< nint, ulong, void*, void > vkDestroyCommandPool;
@@ -428,12 +442,14 @@ internal sealed unsafe class VkDeviceApi
 		vkDestroyPipelineLayout = (delegate* unmanaged< nint, ulong, void*, void >)Need( "vkDestroyPipelineLayout" );
 
 		vkCreateDescriptorSetLayout = (delegate* unmanaged< nint, VkDescriptorSetLayoutCreateInfo*, void*, ulong*, VkResult >)Need( "vkCreateDescriptorSetLayout" );
+		vkGetDescriptorSetLayoutSupport = (delegate* unmanaged< nint, VkDescriptorSetLayoutCreateInfo*, VkDescriptorSetLayoutSupport*, void >)Need( "vkGetDescriptorSetLayoutSupport" );
 		vkDestroyDescriptorSetLayout = (delegate* unmanaged< nint, ulong, void*, void >)Need( "vkDestroyDescriptorSetLayout" );
 		vkCreateDescriptorPool = (delegate* unmanaged< nint, VkDescriptorPoolCreateInfo*, void*, ulong*, VkResult >)Need( "vkCreateDescriptorPool" );
 		vkDestroyDescriptorPool = (delegate* unmanaged< nint, ulong, void*, void >)Need( "vkDestroyDescriptorPool" );
 		vkResetDescriptorPool = (delegate* unmanaged< nint, ulong, uint, VkResult >)Need( "vkResetDescriptorPool" );
 		vkAllocateDescriptorSets = (delegate* unmanaged< nint, VkDescriptorSetAllocateInfo*, ulong*, VkResult >)Need( "vkAllocateDescriptorSets" );
-		vkUpdateDescriptorSets = (delegate* unmanaged< nint, uint, VkWriteDescriptorSet*, uint, void*, void >)Need( "vkUpdateDescriptorSets" );
+		vkFreeDescriptorSets = (delegate* unmanaged< nint, ulong, uint, ulong*, VkResult >)Need( "vkFreeDescriptorSets" );
+		vkUpdateDescriptorSets = (delegate* unmanaged< nint, uint, VkWriteDescriptorSet*, uint, VkCopyDescriptorSet*, void >)Need( "vkUpdateDescriptorSets" );
 
 		vkCreateCommandPool = (delegate* unmanaged< nint, VkCommandPoolCreateInfo*, void*, ulong*, VkResult >)Need( "vkCreateCommandPool" );
 		vkDestroyCommandPool = (delegate* unmanaged< nint, ulong, void*, void >)Need( "vkDestroyCommandPool" );

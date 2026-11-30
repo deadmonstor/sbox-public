@@ -652,6 +652,16 @@ internal unsafe struct VkImageCreateInfo
 }
 
 [StructLayout( LayoutKind.Sequential )]
+internal struct VkImageFormatProperties
+{
+	public VkExtent3D maxExtent;
+	public uint maxMipLevels;
+	public uint maxArrayLayers;
+	public uint sampleCounts;
+	public ulong maxResourceSize;
+}
+
+[StructLayout( LayoutKind.Sequential )]
 internal struct VkComponentMapping
 {
 	public int r;
@@ -1051,6 +1061,14 @@ internal unsafe struct VkDescriptorSetLayoutCreateInfo
 }
 
 [StructLayout( LayoutKind.Sequential )]
+internal unsafe struct VkDescriptorSetLayoutSupport
+{
+	public VkStructureType sType;
+	public void* pNext;
+	public uint supported;
+}
+
+[StructLayout( LayoutKind.Sequential )]
 internal unsafe struct VkDescriptorSetLayoutBindingFlagsCreateInfo
 {
 	public VkStructureType sType;
@@ -1116,6 +1134,20 @@ internal unsafe struct VkWriteDescriptorSet
 	public VkDescriptorImageInfo* pImageInfo;
 	public VkDescriptorBufferInfo* pBufferInfo;
 	public ulong* pTexelBufferView;
+}
+
+[StructLayout( LayoutKind.Sequential )]
+internal unsafe struct VkCopyDescriptorSet
+{
+	public VkStructureType sType;
+	public void* pNext;
+	public ulong srcSet;
+	public uint srcBinding;
+	public uint srcArrayElement;
+	public ulong dstSet;
+	public uint dstBinding;
+	public uint dstArrayElement;
+	public uint descriptorCount;
 }
 
 [StructLayout( LayoutKind.Sequential )]
@@ -1287,6 +1319,8 @@ internal unsafe struct VkDependencyInfo
 internal unsafe struct VkClearValue
 {
 	[FieldOffset( 0 )] public fixed float color[4];
+	[FieldOffset( 0 )] public fixed uint uintColor[4];
+	[FieldOffset( 0 )] public fixed int sintColor[4];
 	[FieldOffset( 0 )] public float depth;
 	[FieldOffset( 4 )] public uint stencil;
 }
@@ -1454,6 +1488,23 @@ internal unsafe struct VkPresentInfoKHR
 	public ulong* pSwapchains;
 	public uint* pImageIndices;
 	public VkResult* pResults;
+}
+
+[StructLayout( LayoutKind.Sequential )]
+internal unsafe struct VkPhysicalDeviceSwapchainMaintenance1Features
+{
+	public VkStructureType sType;
+	public void* pNext;
+	public uint swapchainMaintenance1;
+}
+
+[StructLayout( LayoutKind.Sequential )]
+internal unsafe struct VkSwapchainPresentFenceInfo
+{
+	public VkStructureType sType;
+	public void* pNext;
+	public uint swapchainCount;
+	public ulong* pFences;
 }
 
 [StructLayout( LayoutKind.Sequential )]

@@ -1,4 +1,5 @@
 using Borealis.Gpu.Vulkan;
+using System.Buffers;
 using System.Diagnostics;
 using System.Threading;
 using System.Runtime.CompilerServices;
@@ -37,6 +38,7 @@ public sealed unsafe class CommandList
 	internal static readonly long[] PageSizes = [256 << 10, 1 << 20, PageSize];
 
 	readonly Device device;
+	internal Device Owner => device;
 	readonly VkDeviceApi vk;
 	readonly ulong pool;
 
@@ -49,8 +51,64 @@ public sealed unsafe class CommandList
 	internal readonly nint Handle;
 	internal SyncPoint Submitted;
 
+	/// <summary>The submission of one recording, even after this command list is recycled.</summary>
+	public sealed class Submission
+	{
+		SyncPoint point;
+		int status;
+
+		/// <summary>The recording was abandoned without executing.</summary>
+		public bool Discarded => Volatile.Read( ref status ) < 0;
+
+		/// <summary>True once this recording has a queue completion point.</summary>
+		public bool TryGetPoint( out SyncPoint completed )
+		{
+			completed = Volatile.Read( ref status ) > 0 ? point : default;
+			return completed.IsValid;
+		}
+
+		internal void Record( SyncPoint value )
+		{
+			point = value;
+			Volatile.Write( ref status, value.IsValid ? 1 : -1 );
+		}
+	}
+
+	Submission submission;
+	List<Action> deferredReleases;
+
+	/// <summary>Keep a token for this recording's eventual completion point or discard.</summary>
+	public Submission TrackSubmission()
+	{
+		Recording();
+		return submission ??= new();
+	}
+
+	internal void ReportSubmission( SyncPoint point )
+	{
+		submission?.Record( point );
+		submission = null;
+	}
+
+	/// <summary>Release resources used by external commands after this recording finishes on the GPU or is discarded.</summary>
+	public void ReleaseOnRecycle( Action release )
+	{
+		Recording();
+		(deferredReleases ??= new()).Add( release );
+	}
+
+	void ReleaseExternalResources()
+	{
+		if ( deferredReleases is null ) return;
+		foreach ( var release in deferredReleases ) release();
+		deferredReleases.Clear();
+	}
+
 	/// <summary>The frame (<see cref="Device.FrameNumber"/>) it began in.</summary>
 	internal ulong Frame;
+
+	internal bool ConfinedUploads;
+	internal HashSet<(ulong Resource, bool Image)> UploadPins;
 
 	/// <summary>Its progress marker slot (<see cref="DeviceOptions.ProgressMarkers"/>), -1 without.</summary>
 	internal int MarkerSlot = -1;
@@ -59,6 +117,17 @@ public sealed unsafe class CommandList
 	// whether a scope is open in it
 	internal nint CounterList;
 	internal int CounterPass;
+	internal int CounterScope;
+	internal object CounterView;
+	internal int CounterSegment;
+
+	/// <summary>Give the active counter capture a stable view and segment identity for this list.</summary>
+	public void SetCounterIdentity( object view, int segment )
+	{
+		if ( CounterSession is null ) return;
+		CounterView = view;
+		CounterSegment = segment;
+	}
 	internal object CounterSession;
 	internal bool CounterSampleOpen;
 
@@ -104,6 +173,9 @@ public sealed unsafe class CommandList
 	// Suspended rendering scopes (RenderingFlags): whether anything that must not sit between a suspended scope and the one
 	// resuming it has been recorded yet, whether the scope open now suspends, and whether the last one ended suspended
 	bool acted;
+
+	/// <summary>Whether rendering could resume a suspended scope from the preceding list.</summary>
+	public bool CanResumeRendering => !acted;
 	bool suspending;
 	bool suspended;
 
@@ -123,6 +195,10 @@ public sealed unsafe class CommandList
 	VkImageMemoryBarrier2[] imageBarriers = new VkImageMemoryBarrier2[16];
 	VkBufferMemoryBarrier2[] bufferBarriers = new VkBufferMemoryBarrier2[16];
 	int imageBarrierCount, bufferBarrierCount;
+	(TextureHandle Texture, ImageLayout Layout)[] imageBarrierLayouts = new (TextureHandle, ImageLayout)[16];
+	Dictionary<ulong, int> pendingImages;
+	int[] nextImageBarrier;
+	const int ImageBarrierIndexThreshold = 16;
 	VkMemoryBarrier2 memoryBarrier;
 	bool hasMemoryBarrier;
 
@@ -144,6 +220,10 @@ public sealed unsafe class CommandList
 	VkRect2D lastScissor;
 	(float, float, float) lastDepthBias;
 	bool viewportSet, scissorSet, depthBiasSet;
+	byte stencilReference;
+	bool stencilReferenceSet;
+	bool stencilOpsSet;
+	ulong stencilOps;
 	const int MaxCachedVertexSlots = 8;
 	readonly ulong[] boundVertexBuffers = new ulong[MaxCachedVertexSlots];
 	readonly ulong[] boundVertexOffsets = new ulong[MaxCachedVertexSlots];
@@ -153,6 +233,7 @@ public sealed unsafe class CommandList
 	void ForgetDynamicState()
 	{
 		viewportSet = scissorSet = depthBiasSet = false;
+		stencilReferenceSet = stencilOpsSet = false;
 		Array.Clear( boundVertexBuffers );
 		boundIndexBuffer = 0;
 	}
@@ -169,21 +250,18 @@ public sealed unsafe class CommandList
 	PushConstantData pushConstantData;
 	uint pushConstantWords, graphicsPushConstantWords;
 	readonly ulong[] sets = new ulong[4];
-	readonly ulong[] setLayouts = new ulong[4];
+	readonly PipelineSetLayout[] setLayouts = new PipelineSetLayout[4];
 	const int MaxDynamicOffsets = 16;
 	readonly uint[] setOffsets = new uint[4 * MaxDynamicOffsets];
 	readonly int[] setOffsetCounts = new int[4];
 
-	// Each slot's last transient set written, and what it holds: the same bindings again reuse it rather than write another
-	readonly ulong[] writtenSets = new ulong[4];
-	readonly ulong[] writtenLayouts = new ulong[4];
-	readonly Binding[][] writtenBindings = [[], [], [], []];
-	readonly int[] writtenCounts = new int[4];
+	// Each slot remembers an index into the same store as the list-wide cache (zero means no set).
+	readonly int[] lastWritten = new int[4];
 
 	// Every transient set written in this list, found by a hash of its layout and bindings: the same bindings again, in any
 	// slot and after others, bind it rather than write another
 	readonly Dictionary<int, int> writtenByContent = new();
-	(ulong Set, ulong Layout, int Start, int Count)[] writtenList = new (ulong, ulong, int, int)[64];
+	(ulong Set, BindingLayoutHandle Layout, int Start, int Count, int Next)[] writtenList = new (ulong, BindingLayoutHandle, int, int, int)[64];
 	Binding[] writtenStore = new Binding[512];
 	int writtenListCount, writtenStoreUsed;
 
@@ -196,6 +274,7 @@ public sealed unsafe class CommandList
 	/// <summary>Whether draws are being skipped: the bound pipeline is one workers are still making.</summary>
 	public bool SkippingDraws => skippingDraws;
 	int skippedDraws;
+	ulong skipFrame;
 
 	// The dynamic render state last set (RenderStateBits), and whether any has been since the list began
 	ulong renderState;
@@ -225,13 +304,21 @@ public sealed unsafe class CommandList
 		vk.vkCreateCommandPool( vk.Device, &poolInfo, null, &commandPool ).Check( "vkCreateCommandPool" );
 		pool = commandPool;
 
-		var allocate = new VkCommandBufferAllocateInfo { sType = VkStructureType.CommandBufferAllocateInfo, commandPool = pool, commandBufferCount = 1 };
-		nint buffer;
-		vk.vkAllocateCommandBuffers( vk.Device, &allocate, &buffer ).Check( "vkAllocateCommandBuffers" );
-		Handle = buffer;
+		try
+		{
+			var allocate = new VkCommandBufferAllocateInfo { sType = VkStructureType.CommandBufferAllocateInfo, commandPool = pool, commandBufferCount = 1 };
+			nint buffer;
+			vk.vkAllocateCommandBuffers( vk.Device, &allocate, &buffer ).Check( "vkAllocateCommandBuffers" );
+			Handle = buffer;
+		}
+		catch
+		{
+			vk.vkDestroyCommandPool( vk.Device, pool, null );
+			throw;
+		}
 	}
 
-	internal void Begin( string name, bool gate = true )
+	internal void Begin( string name, bool gate = true, bool carryFrom = false, bool carryInto = false )
 	{
 		ResetPools();
 		Name = name;
@@ -266,17 +353,24 @@ public sealed unsafe class CommandList
 		acted = suspending = suspended = false;
 		StartsResumed = EndsSuspended = false;
 
-		MarkerSlot = device.ProgressMarkers ? device.TakeMarkerSlot( name ) : -1;
+		carriesFrom = carryFrom;
+		carriesInto = carryInto;
+		MarkerSlot = gate && device.ProgressMarkers ? device.TakeMarkerSlot( name ) : -1;
 		passMarkers = MarkerSlot >= 0 && device.PassMarkers;
 		openLabels.Clear();
-		Marker( "begin" );
+		if ( !carryFrom && MarkerSlot >= 0 )
+		{
+			Act();
+			device.WriteMarker( Handle, MarkerSlot, "begin" );
+		}
 		labelled = name is not null && device.Instance.vkCmdBeginDebugUtilsLabelEXT != null;
 		if ( labelled ) BeginLabel( name );
-		device.Counters?.ListBegan( this );
+		if ( gate ) device.Counters?.ListBegan( this );
 	}
 
 	// Ended by End and not submitted since: a submission takes it as it is
 	bool endedUnsubmitted;
+	internal bool IsUnsubmitted => recording || endedUnsubmitted;
 
 	/// <summary>
 	/// End it for a submission: now, or not at all where it was ended already (ended where it was recorded) and not submitted
@@ -294,7 +388,10 @@ public sealed unsafe class CommandList
 	/// <see cref="Device.SubmitLater"/> later, which take it as it is: the driver's end of the command buffer is done here
 	/// rather than in turn with the queue's other submissions.
 	/// </summary>
-	public void Close() => End();
+	public void Close()
+	{
+		lock ( device.QueueFor( Queue ).SubmitLock ) End();
+	}
 
 	internal void End()
 	{
@@ -306,11 +403,16 @@ public sealed unsafe class CommandList
 			FlushBarriers( work: false );
 			device.Counters?.ListEnded( this );
 			if ( labelled ) EndLabel();
-			Marker( "end" );
+			if ( !carriesInto && MarkerSlot >= 0 )
+			{
+				Act();
+				device.WriteMarker( Handle, MarkerSlot, "end" );
+			}
 			EndsSuspended = suspended;
 			vk.vkEndCommandBuffer( Handle ).Check( "vkEndCommandBuffer" );
 			recording = false;
 			endedUnsubmitted = true;
+			CountSkippedDraws();
 		}
 		catch
 		{
@@ -327,6 +429,8 @@ public sealed unsafe class CommandList
 	{
 		lock ( device.QueueFor( Queue ).SubmitLock )
 		{
+			device.Counters?.ListDiscarded( this );
+			ReportSubmission( default );
 			// Ended already (closed where it was recorded, BackendContext.FinishRecording): only the gate is left to leave
 			if ( !recording )
 			{
@@ -335,9 +439,8 @@ public sealed unsafe class CommandList
 				return;
 			}
 
-			device.Counters?.ListEnded( this );
-			if ( rendering ) vk.vkCmdEndRendering( Handle );
-			vk.vkEndCommandBuffer( Handle );
+			// This buffer won't execute. Resetting its pool abandons the recording, even with active queries.
+			CountSkippedDraws();
 			rendering = recording = false;
 			ClearPendingBarriers();
 			LeaveGate();
@@ -374,7 +477,15 @@ public sealed unsafe class CommandList
 	internal void Recycle( bool resetOnBegin = false )
 	{
 		if ( recording ) throw new InvalidOperationException( "A recording command list can't be recycled" );
+		device.ReleaseMarkerSlot( MarkerSlot );
+		MarkerSlot = -1;
+		ConfinedUploads = false;
+		UploadPins?.Clear();
+		device.Counters?.ListDiscarded( this );
+		endedUnsubmitted = false;
 		LeaveGate();
+		ReportSubmission( default );
+		ReleaseExternalResources();
 
 		// One pool stays with the list (most lists use one); the rest go back to the device's spares for any list
 		for ( int i = descriptorPools.Count - 1; i >= 1; i-- )
@@ -389,23 +500,12 @@ public sealed unsafe class CommandList
 
 		descriptorPool = 0;
 		descriptorPoolHasSets = false;
-		writtenSets.AsSpan().Clear();
+		Array.Clear( lastWritten );
 		writtenByContent.Clear();
 		writtenListCount = writtenStoreUsed = 0;
 		TransientSetsWritten = 0;
 
-		foreach ( var p in pages )
-		{
-			if ( p.Class >= 0 )
-			{
-				p.Used = 0;
-				device.FreePages[p.Class].Add( p );
-			}
-			else
-			{
-				device.ReturnBigPage( p );
-			}
-		}
+		foreach ( var p in pages ) ReturnPage( p );
 
 		pages.Clear();
 		page = null;
@@ -456,18 +556,22 @@ public sealed unsafe class CommandList
 
 	void ResetNow( bool begin )
 	{
-		var begun = false;
+		var next = ResetPending;
 		try
 		{
-			using var _ = device.Enter( "reset command list" );
+			using var _ = begin ? default( Device.Doing ) : device.Enter( "reset command list" );
 			vk.vkResetCommandPool( vk.Device, pool, 0 ).Check( "vkResetCommandPool" );
-			if ( descriptorPools.Count > 0 ) vk.vkResetDescriptorPool( vk.Device, descriptorPools[0], 0 );
-			if ( begin ) BeginBuffer();
-			begun = begin;
+			if ( descriptorPools.Count > 0 ) vk.vkResetDescriptorPool( vk.Device, descriptorPools[0], 0 ).Check( "vkResetDescriptorPool" );
+			next = ResetDone;
+			if ( begin )
+			{
+				BeginBuffer();
+				next = BegunAhead;
+			}
 		}
 		finally
 		{
-			Volatile.Write( ref resetState, begun ? BegunAhead : ResetDone );
+			Volatile.Write( ref resetState, next );
 		}
 	}
 
@@ -481,7 +585,11 @@ public sealed unsafe class CommandList
 	{
 		using var _ = device.Enter( "destroy command list" );
 		ResetPools( reset: false );
+		device.ReleaseMarkerSlot( MarkerSlot );
+		MarkerSlot = -1;
 		LeaveGate();
+		ReportSubmission( default );
+		ReleaseExternalResources();
 		foreach ( var p in descriptorPools ) vk.vkDestroyDescriptorPool( vk.Device, p, null );
 		descriptorPools.Clear();
 		foreach ( var p in pages ) device.Destroy( p.Buffer );
@@ -577,11 +685,17 @@ public sealed unsafe class CommandList
 	public void WriteTimestamp( TimestampQueries queries, int index, PipelineStage stage = PipelineStage.AllCommands )
 	{
 		Recording();
+		if ( device.TimestampValidBits( Queue ) == 0 ) throw new InvalidOperationException( "This queue cannot write timestamps" );
+		const PipelineStage graphics = PipelineStage.VertexInput | PipelineStage.VertexShader | PipelineStage.FragmentShader
+			| PipelineStage.EarlyFragmentTests | PipelineStage.LateFragmentTests | PipelineStage.ColorTargetOutput
+			| PipelineStage.AllGraphics | PipelineStage.PreRasterizationShaders;
+		var supported = ComputeQueueStages;
+		if ( Queue == QueueType.Graphics )
+			supported |= (ulong)(graphics | (device.Capabilities.MeshShaders ? PipelineStage.TaskShader | PipelineStage.MeshShader : 0));
+		if ( !System.Numerics.BitOperations.IsPow2( (ulong)stage ) || ((ulong)stage & supported) == 0 )
+			throw new ArgumentException( "A timestamp needs one stage supported by its queue", nameof( stage ) );
 		if ( !rendering ) Act();
 		FlushBarriers( work: false );
-
-		// A graphics stage on the async compute queue: when everything before it has finished
-		if ( Queue == QueueType.Compute && ((ulong)stage & ComputeQueueStages) == 0 ) stage = PipelineStage.AllCommands;
 		vk.vkCmdWriteTimestamp2( Handle, (ulong)stage, queries.Pool, (uint)index );
 	}
 
@@ -635,6 +749,7 @@ public sealed unsafe class CommandList
 	public void BeginQuery( PipelineStatistics queries, int index )
 	{
 		Recording();
+		if ( Queue != QueueType.Graphics ) throw new InvalidOperationException( "These pipeline statistics require a graphics queue" );
 		if ( !rendering ) Act();
 		FlushBarriers( work: false );
 		vk.vkCmdBeginQuery( Handle, queries.Pool, (uint)index, 0 );
@@ -644,6 +759,7 @@ public sealed unsafe class CommandList
 	public void EndQuery( PipelineStatistics queries, int index )
 	{
 		Recording();
+		if ( Queue != QueueType.Graphics ) throw new InvalidOperationException( "These pipeline statistics require a graphics queue" );
 		if ( !rendering ) Act();
 		vk.vkCmdEndQuery( Handle, queries.Pool, (uint)index );
 	}
@@ -652,13 +768,15 @@ public sealed unsafe class CommandList
 	// Debug labels
 	//
 
+	bool carriesFrom, carriesInto;
+
 	/// <summary>
 	/// A progress marker (<see cref="DeviceOptions.ProgressMarkers"/>): after the device is lost, its report says whether the
 	/// GPU reached it and finished the work before it. Labels write one at either end. Nothing without markers.
 	/// </summary>
 	public void Marker( string name )
 	{
-		if ( MarkerSlot < 0 ) return;
+		if ( MarkerSlot < 0 || (!rendering && (carriesFrom && !acted || carriesInto && suspended)) ) return;
 		Recording();
 		if ( !rendering ) Act();
 		device.WriteMarker( Handle, MarkerSlot, name );
@@ -770,14 +888,15 @@ public sealed unsafe class CommandList
 	public void Barrier( in TextureBarrier barrier )
 	{
 		OutsideRendering();
-		ref var record = ref device.Get( barrier.Texture );
+		RecordTextureBarrier( barrier, in device.Get( barrier.Texture ) );
+	}
 
-		// Where it leaves the texture, for the device to follow once the list is submitted (Device.ApplyLayouts)
-		if ( !record.External )
-		{
-			if ( LayoutChangeCount == layoutChanges.Length ) Array.Resize( ref layoutChanges, layoutChanges.Length * 2 );
-			layoutChanges[LayoutChangeCount++] = barrier;
-		}
+	void RecordTextureBarrier( in TextureBarrier barrier, in TextureRecord record )
+	{
+
+		// Validation wants each originally requested old layout. Otherwise track the folded ranges at flush.
+		var tracked = record.External ? default : barrier.Texture;
+		if ( tracked.IsValid && device.ValidatesBarrierLayouts ) TrackLayout( barrier );
 
 		var mips = barrier.MipCount > 0 ? (uint)barrier.MipCount : Vulkan.Vk.RemainingMipLevels;
 		var layers = barrier.LayerCount > 0 ? (uint)barrier.LayerCount : Vulkan.Vk.RemainingArrayLayers;
@@ -787,7 +906,7 @@ public sealed unsafe class CommandList
 		// Disjoint subresources of one image can transition together. Overlapping transitions must be ordered, except
 		// when a second move continues the first (starts in the layout it ends in): exactly the same subresources fold into
 		// the first, and overlapping mips of the same layers fold where they overlap (FoldAlongMips).
-		for ( int i = 0; i < imageBarrierCount; i++ )
+		for ( int i = FirstImageBarrier( record.Image ); (uint)i < (uint)imageBarrierCount; i = NextImageBarrier( i ) )
 		{
 			ref var pending = ref imageBarriers[i];
 			if ( pending.image != record.Image ) continue;
@@ -799,6 +918,7 @@ public sealed unsafe class CommandList
 			if ( range.baseMipLevel == baseMip && range.levelCount == mips && range.baseArrayLayer == baseLayer && range.layerCount == layers && range.aspectMask == record.Aspect && pending.newLayout == barrier.OldLayout.ToVk() )
 			{
 				pending.newLayout = barrier.NewLayout.ToVk();
+				imageBarrierLayouts[i].Layout = barrier.NewLayout;
 				pending.srcStageMask |= (ulong)barrier.SourceStage;
 				pending.srcAccessMask |= (ulong)barrier.SourceAccess;
 				pending.dstStageMask |= (ulong)barrier.DestinationStage;
@@ -826,7 +946,7 @@ public sealed unsafe class CommandList
 			dstQueueFamilyIndex = Vulkan.Vk.QueueFamilyIgnored,
 			image = record.Image,
 			subresourceRange = new VkImageSubresourceRange { aspectMask = record.Aspect, baseMipLevel = baseMip, levelCount = mips, baseArrayLayer = baseLayer, layerCount = layers },
-		} );
+		}, tracked, barrier.NewLayout );
 	}
 
 	/// <summary>
@@ -851,8 +971,9 @@ public sealed unsafe class CommandList
 		var movedEnd = mips == Vulkan.Vk.RemainingMipLevels ? totalMips : baseMip + mips;
 
 		// Pending moves before this one don't overlap the barrier (Barrier stops at the first that does); later ones mustn't
-		for ( int j = index + 1; j < imageBarrierCount; j++ )
+		for ( int j = FirstImageBarrier( image ); (uint)j < (uint)imageBarrierCount; j = NextImageBarrier( j ) )
 		{
+			if ( j == index ) continue;
 			var other = imageBarriers[j].subresourceRange;
 			if ( imageBarriers[j].image == image && Overlaps( baseMip, mips, other.baseMipLevel, other.levelCount ) && Overlaps( baseLayer, layers, other.baseArrayLayer, other.layerCount ) ) return false;
 		}
@@ -875,12 +996,14 @@ public sealed unsafe class CommandList
 		both.dstStageMask |= pending.dstStageMask;
 		both.dstAccessMask |= pending.dstAccessMask;
 		imageBarriers[index] = WithMips( both, start, end );
+		var (texture, oldLayout) = imageBarrierLayouts[index];
+		imageBarrierLayouts[index].Layout = barrier.NewLayout;
 
 		// Below and above that only one of them moves each mip, as it would have alone
-		if ( range.baseMipLevel < start ) AddImageBarrier( WithMips( pending, range.baseMipLevel, start ) );
-		else if ( baseMip < start ) AddImageBarrier( WithMips( moved, baseMip, start ) );
-		if ( pendingEnd > end ) AddImageBarrier( WithMips( pending, end, pendingEnd ) );
-		else if ( movedEnd > end ) AddImageBarrier( WithMips( moved, end, movedEnd ) );
+		if ( range.baseMipLevel < start ) AddImageBarrier( WithMips( pending, range.baseMipLevel, start ), texture, oldLayout );
+		else if ( baseMip < start ) AddImageBarrier( WithMips( moved, baseMip, start ), texture, barrier.NewLayout );
+		if ( pendingEnd > end ) AddImageBarrier( WithMips( pending, end, pendingEnd ), texture, oldLayout );
+		else if ( movedEnd > end ) AddImageBarrier( WithMips( moved, end, movedEnd ), texture, barrier.NewLayout );
 		return true;
 	}
 
@@ -891,10 +1014,43 @@ public sealed unsafe class CommandList
 		return barrier;
 	}
 
-	void AddImageBarrier( in VkImageMemoryBarrier2 barrier )
+	void AddImageBarrier( in VkImageMemoryBarrier2 barrier, TextureHandle tracked, ImageLayout layout )
 	{
-		if ( imageBarrierCount == imageBarriers.Length ) Array.Resize( ref imageBarriers, imageBarriers.Length * 2 );
-		imageBarriers[imageBarrierCount++] = barrier;
+		if ( imageBarrierCount == imageBarriers.Length ) GrowImageBarriers();
+		imageBarriers[imageBarrierCount] = barrier;
+		imageBarrierLayouts[imageBarrierCount] = (tracked, layout);
+		if ( imageBarrierCount == ImageBarrierIndexThreshold )
+		{
+			pendingImages ??= new();
+			nextImageBarrier ??= new int[imageBarriers.Length];
+			for ( int i = 0; i < imageBarrierCount; i++ ) IndexImageBarrier( i, imageBarriers[i].image );
+		}
+		if ( imageBarrierCount >= ImageBarrierIndexThreshold ) IndexImageBarrier( imageBarrierCount, barrier.image );
+		imageBarrierCount++;
+	}
+
+	void GrowImageBarriers()
+	{
+		var length = imageBarriers.Length * 2;
+		// Grow the authoritative array last so a failed reservation leaves the existing capacity usable.
+		Array.Resize( ref imageBarrierLayouts, length );
+		if ( nextImageBarrier is not null ) Array.Resize( ref nextImageBarrier, length );
+		Array.Resize( ref imageBarriers, length );
+	}
+
+	void IndexImageBarrier( int at, ulong image )
+	{
+		nextImageBarrier[at] = pendingImages.GetValueOrDefault( image, -1 );
+		pendingImages[image] = at;
+	}
+
+	int FirstImageBarrier( ulong image ) => imageBarrierCount > ImageBarrierIndexThreshold ? pendingImages.GetValueOrDefault( image, -1 ) : 0;
+	int NextImageBarrier( int at ) => imageBarrierCount > ImageBarrierIndexThreshold ? nextImageBarrier[at] : at + 1;
+
+	void TrackLayout( in TextureBarrier barrier )
+	{
+		if ( LayoutChangeCount == layoutChanges.Length ) Array.Resize( ref layoutChanges, layoutChanges.Length * 2 );
+		layoutChanges[LayoutChangeCount++] = barrier;
 	}
 
 	// Compare against the distance between starts so VK_REMAINING_* counts cannot overflow.
@@ -942,8 +1098,10 @@ public sealed unsafe class CommandList
 	// What a compute-only queue's barriers may name: its stages, and the accesses those stages make
 	const ulong ComputeQueueStages = (ulong)(PipelineStage.TopOfPipe | PipelineStage.DrawIndirect | PipelineStage.ComputeShader | PipelineStage.Transfer
 		| PipelineStage.BottomOfPipe | PipelineStage.Host | PipelineStage.AllCommands);
-	const ulong ComputeQueueAccess = (ulong)(MemoryAccess.IndirectRead | MemoryAccess.UniformRead | MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite
-		| MemoryAccess.TransferRead | MemoryAccess.TransferWrite | MemoryAccess.HostRead | MemoryAccess.HostWrite | MemoryAccess.MemoryRead | MemoryAccess.MemoryWrite);
+	const MemoryAccess ComputeShaderAccess = MemoryAccess.UniformRead | MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite;
+	const MemoryAccess TransferAccess = MemoryAccess.TransferRead | MemoryAccess.TransferWrite;
+	const MemoryAccess HostAccess = MemoryAccess.HostRead | MemoryAccess.HostWrite;
+	const MemoryAccess GenericAccess = MemoryAccess.MemoryRead | MemoryAccess.MemoryWrite;
 
 	/// <summary>
 	/// On the async compute queue, a barrier keeps only the stages and accesses that queue has: the graphics stages a use
@@ -953,7 +1111,14 @@ public sealed unsafe class CommandList
 	static void ForComputeQueue( ref ulong stages, ref ulong access )
 	{
 		stages &= ComputeQueueStages;
-		access = stages == 0 ? 0 : access & ComputeQueueAccess;
+		var active = (PipelineStage)stages;
+		var supported = MemoryAccess.None;
+		if ( (active & (PipelineStage.DrawIndirect | PipelineStage.ComputeShader | PipelineStage.Transfer | PipelineStage.Host | PipelineStage.AllCommands)) != 0 ) supported |= GenericAccess;
+		if ( (active & (PipelineStage.DrawIndirect | PipelineStage.AllCommands)) != 0 ) supported |= MemoryAccess.IndirectRead;
+		if ( (active & (PipelineStage.ComputeShader | PipelineStage.AllCommands)) != 0 ) supported |= ComputeShaderAccess;
+		if ( (active & (PipelineStage.Transfer | PipelineStage.AllCommands)) != 0 ) supported |= TransferAccess;
+		if ( (active & (PipelineStage.Host | PipelineStage.AllCommands)) != 0 ) supported |= HostAccess;
+		access &= (ulong)supported;
 	}
 
 	// Vulkan's write accesses (VK_ACCESS_2_*_WRITE_BIT): shader, colour and depth targets, transfer, host, memory, storage
@@ -961,6 +1126,7 @@ public sealed unsafe class CommandList
 
 	void ClearPendingBarriers()
 	{
+		if ( imageBarrierCount > ImageBarrierIndexThreshold ) pendingImages.Clear();
 		imageBarrierCount = bufferBarrierCount = 0;
 		hasMemoryBarrier = false;
 	}
@@ -1007,7 +1173,7 @@ public sealed unsafe class CommandList
 		}
 
 		var timed = device.TimesBarriers ? Stopwatch.GetTimestamp() : 0;
-		CountBarriers();
+		var full = CountBarriers();
 
 		fixed ( VkImageMemoryBarrier2* images = imageBarriers )
 		fixed ( VkBufferMemoryBarrier2* buffers = bufferBarriers )
@@ -1028,10 +1194,24 @@ public sealed unsafe class CommandList
 		}
 
 		barriers++;
-		const ulong Full = (ulong)(PipelineStage.AllCommands | PipelineStage.AllGraphics);
-		var full = hasMemoryBarrier && (memoryBarrier.srcStageMask & Full) != 0;
-		for ( int i = 0; i < imageBarrierCount && !full; i++ ) full = (imageBarriers[i].srcStageMask & Full) != 0;
-		for ( int i = 0; i < bufferBarrierCount && !full; i++ ) full = (bufferBarriers[i].srcStageMask & Full) != 0;
+		if ( !device.ValidatesBarrierLayouts )
+		{
+			for ( int i = 0; i < imageBarrierCount; i++ )
+			{
+				var (texture, layout) = imageBarrierLayouts[i];
+				if ( !texture.IsValid ) continue;
+				var range = imageBarriers[i].subresourceRange;
+				TrackLayout( new TextureBarrier
+				{
+					Texture = texture,
+					NewLayout = layout,
+					BaseMip = (int)range.baseMipLevel,
+					MipCount = range.levelCount == Vulkan.Vk.RemainingMipLevels ? 0 : (int)range.levelCount,
+					BaseLayer = (int)range.baseArrayLayer,
+					LayerCount = range.layerCount == Vulkan.Vk.RemainingArrayLayers ? 0 : (int)range.layerCount,
+				} );
+			}
+		}
 		if ( full ) fullBarriers++;
 
 		ClearPendingBarriers();
@@ -1045,14 +1225,17 @@ public sealed unsafe class CommandList
 	/// Count the barriers about to be recorded by what they order (<see cref="BarrierCounts"/>): from a write, from nothing
 	/// (a texture's first use), or from reads, to reads or to a write.
 	/// </summary>
-	void CountBarriers()
+	bool CountBarriers()
 	{
+		const ulong Full = (ulong)(PipelineStage.AllCommands | PipelineStage.AllGraphics);
+		var sourceStages = hasMemoryBarrier ? memoryBarrier.srcStageMask : 0;
 		barrierDetail.Calls++;
 		if ( hasMemoryBarrier ) barrierDetail.Memory++;
 
 		for ( int i = 0; i < imageBarrierCount; i++ )
 		{
 			ref var b = ref imageBarriers[i];
+			sourceStages |= b.srcStageMask;
 			barrierDetail.Images++;
 			if ( b.oldLayout == VkImageLayout.Undefined ) barrierDetail.ImagesFromUndefined++;
 			else if ( (b.srcAccessMask & WriteAccess) != 0 ) barrierDetail.ImagesAfterWrite++;
@@ -1064,10 +1247,13 @@ public sealed unsafe class CommandList
 		for ( int i = 0; i < bufferBarrierCount; i++ )
 		{
 			ref var b = ref bufferBarriers[i];
+			sourceStages |= b.srcStageMask;
 			barrierDetail.Buffers++;
 			if ( (b.srcAccessMask & WriteAccess) != 0 ) barrierDetail.BuffersAfterWrite++;
 			else if ( (b.dstAccessMask & WriteAccess) == 0 ) barrierDetail.BuffersReadToRead++;
 		}
+
+		return (sourceStages & Full) != 0;
 	}
 
 	//
@@ -1087,18 +1273,19 @@ public sealed unsafe class CommandList
 	/// with no matching resume after it is ended there, and an unmatched resume loads the existing contents. A resume
 	/// that's not the list's first command begins an ordinary scope. Lists submitted apart
 	/// (<see cref="Device.Submit"/> and <see cref="Device.SubmitLater"/> both pair them) end and begin theirs on their own.
+	/// <paramref name="area"/> bounds rendering and attachment clears; it defaults to the whole attachment.
 	/// </remarks>
-	public void BeginRendering( ReadOnlySpan<ColorTarget> colors, in DepthTarget depth = default, RenderingFlags flags = RenderingFlags.None )
-		=> BeginRenderingCore( colors, depth, flags, 0, 0 );
+	public void BeginRendering( ReadOnlySpan<ColorTarget> colors, in DepthTarget depth = default, RenderingFlags flags = RenderingFlags.None, (int X, int Y, int Width, int Height)? area = null )
+		=> BeginRenderingCore( colors, depth, flags, 0, 0, area );
 
 	/// <summary>
 	/// Begin rasterization without color or depth attachments, for draws whose only output is an occlusion query.
 	/// The render area, viewport and scissor are <paramref name="width"/> by <paramref name="height"/>.
 	/// </summary>
 	public void BeginRenderingWithoutAttachments( int width, int height )
-		=> BeginRenderingCore( [], default, RenderingFlags.None, checked((uint)width), checked((uint)height) );
+		=> BeginRenderingCore( [], default, RenderingFlags.None, checked((uint)width), checked((uint)height), null );
 
-	void BeginRenderingCore( ReadOnlySpan<ColorTarget> colors, in DepthTarget depth, RenderingFlags flags, uint width, uint height )
+	void BeginRenderingCore( ReadOnlySpan<ColorTarget> colors, in DepthTarget depth, RenderingFlags flags, uint width, uint height, (int X, int Y, int Width, int Height)? area )
 	{
 		Recording();
 		if ( rendering ) throw new InvalidOperationException( "BeginRendering isn't allowed while rendering: end rendering first" );
@@ -1140,11 +1327,11 @@ public sealed unsafe class CommandList
 			{
 				PrepareCarryLoad( color.Texture, record.Image, color.Mip, color.Layer, ImageLayout.ColorTarget, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetRead );
 				if ( color.Load == LoadOp.Clear )
-					clears[clearCount++] = new() { aspectMask = Vulkan.Vk.AspectColor, colorAttachment = (uint)i, clearValue = Unsafe.BitCast<System.Numerics.Vector4, VkClearValue>( color.ClearColor ) };
+					clears[clearCount++] = new() { aspectMask = Vulkan.Vk.AspectColor, colorAttachment = (uint)i, clearValue = ColorClear( record.Info.Format, color.ClearColor, color.ClearColorUint, color.ClearColorSint ) };
 			}
 			else if ( !carry && color.Load == LoadOp.Clear )
 			{
-				attachments[i].clearValue = Unsafe.BitCast<System.Numerics.Vector4, VkClearValue>( color.ClearColor );
+				attachments[i].clearValue = ColorClear( record.Info.Format, color.ClearColor, color.ClearColorUint, color.ClearColorSint );
 			}
 
 			if ( color.ResolveTarget.IsValid )
@@ -1200,12 +1387,26 @@ public sealed unsafe class CommandList
 
 		if ( width == 0 || height == 0 ) throw new ArgumentException( "Rendering needs an attachment or an explicit render area" );
 
+		var renderArea = new VkRect2D { extent = new VkExtent2D { width = width, height = height } };
+		if ( area is { } bounds )
+		{
+			if ( bounds.X < 0 || bounds.Y < 0 || bounds.Width <= 0 || bounds.Height <= 0 ||
+				(long)bounds.X + bounds.Width > width || (long)bounds.Y + bounds.Height > height )
+				throw new ArgumentOutOfRangeException( nameof( area ), "Render area must be inside the attachments" );
+
+			renderArea = new VkRect2D
+			{
+				offset = new VkOffset2D { x = bounds.X, y = bounds.Y },
+				extent = new VkExtent2D { width = (uint)bounds.Width, height = (uint)bounds.Height },
+			};
+		}
+
 		FlushBarriers();
 		var info = new VkRenderingInfo
 		{
 			sType = VkStructureType.RenderingInfo,
 			flags = (resume ? Vulkan.Vk.RenderingResuming : 0) | (suspend ? Vulkan.Vk.RenderingSuspending : 0),
-			renderArea = new VkRect2D { extent = new VkExtent2D { width = width, height = height } },
+			renderArea = renderArea,
 			layerCount = 1,
 			colorAttachmentCount = (uint)colors.Length,
 			pColorAttachments = attachments,
@@ -1216,12 +1417,12 @@ public sealed unsafe class CommandList
 		// What pairing the scope with another list's needs: its targets
 		if ( resume )
 		{
-			ResumedTargets.Set( attachments, colors.Length, hasDepth ? &depthAttachment : null, hasStencil, width, height );
+			ResumedTargets.Set( attachments, colors.Length, hasDepth ? &depthAttachment : null, hasStencil, renderArea );
 			StartsResumed = true;
 			resumed++;
 		}
 
-		if ( suspend ) SuspendedTargets.Set( attachments, colors.Length, hasDepth ? &depthAttachment : null, hasStencil, width, height );
+		if ( suspend ) SuspendedTargets.Set( attachments, colors.Length, hasDepth ? &depthAttachment : null, hasStencil, renderArea );
 
 		vk.vkCmdBeginRendering( Handle, &info );
 		if ( clearCount != 0 )
@@ -1235,15 +1436,15 @@ public sealed unsafe class CommandList
 		rendering = true;
 		RenderSize = (int.CreateTruncating( width ), int.CreateTruncating( height ));
 
-		SetViewport( 0, 0, width, height );
-		SetScissor( 0, 0, (int)width, (int)height );
+		SetViewport( renderArea.offset.x, renderArea.offset.y, renderArea.extent.width, renderArea.extent.height );
+		SetScissor( renderArea.offset.x, renderArea.offset.y, (int)renderArea.extent.width, (int)renderArea.extent.height );
 	}
 
 	/// <summary>A carried scope loading before a clear or discard also needs that load to see preceding writes.</summary>
 	void PrepareCarryLoad( TextureHandle texture, ulong image, int mip, int layer, ImageLayout layout, PipelineStage stage, MemoryAccess read )
 	{
 		var vkLayout = layout.ToVk();
-		for ( int i = 0; i < imageBarrierCount; i++ )
+		for ( int i = FirstImageBarrier( image ); (uint)i < (uint)imageBarrierCount; i = NextImageBarrier( i ) )
 		{
 			ref var pending = ref imageBarriers[i];
 			if ( pending.image != image || pending.newLayout != vkLayout ) continue;
@@ -1266,6 +1467,37 @@ public sealed unsafe class CommandList
 	public bool IsRendering => rendering;
 
 	static bool IsIntegerFormat( Format format ) => format.IsInteger();
+
+	static VkClearValue ColorClear( Format format, System.Numerics.Vector4 color, (uint R, uint G, uint B, uint A)? unsigned = null, (int R, int G, int B, int A)? signed = null )
+	{
+		VkClearValue value = default;
+		if ( format == Format.R32Sint && unsigned is null )
+		{
+			var (r, g, b, a) = signed ?? (int.CreateSaturating( color.X ), int.CreateSaturating( color.Y ), int.CreateSaturating( color.Z ), int.CreateSaturating( color.W ));
+			value.sintColor[0] = r;
+			value.sintColor[1] = g;
+			value.sintColor[2] = b;
+			value.sintColor[3] = a;
+		}
+		else if ( format != Format.R32Sint && IsIntegerFormat( format ) && signed is null )
+		{
+			var (r, g, b, a) = unsigned ?? (uint.CreateSaturating( color.X ), uint.CreateSaturating( color.Y ), uint.CreateSaturating( color.Z ), uint.CreateSaturating( color.W ));
+			value.uintColor[0] = r;
+			value.uintColor[1] = g;
+			value.uintColor[2] = b;
+			value.uintColor[3] = a;
+		}
+		else if ( unsigned is not null || signed is not null )
+		{
+			throw new ArgumentException( $"The integer clear type does not match {format}" );
+		}
+		else
+		{
+			value = Unsafe.BitCast<System.Numerics.Vector4, VkClearValue>( color );
+		}
+
+		return value;
+	}
 
 	/// <summary>Clear depth to zero in a render-area rectangle of the current depth attachment, without clearing stencil.</summary>
 	public void ClearDepthRegion( int x, int y, int width, int height )
@@ -1308,7 +1540,13 @@ public sealed unsafe class CommandList
 	/// <summary>Set the scissor rectangle.</summary>
 	public void SetScissor( int x, int y, int width, int height )
 	{
-		var rect = new VkRect2D { offset = new VkOffset2D { x = Math.Max( x, 0 ), y = Math.Max( y, 0 ) }, extent = new VkExtent2D { width = (uint)Math.Max( width, 0 ), height = (uint)Math.Max( height, 0 ) } };
+		var left = Math.Max( x, 0 );
+		var top = Math.Max( y, 0 );
+		var rect = new VkRect2D
+		{
+			offset = new VkOffset2D { x = left, y = top },
+			extent = new VkExtent2D { width = (uint)Math.Clamp( (long)x + width - left, 0, int.MaxValue - left ), height = (uint)Math.Clamp( (long)y + height - top, 0, int.MaxValue - top ) },
+		};
 		if ( scissorSet && lastScissor.offset.x == rect.offset.x && lastScissor.offset.y == rect.offset.y && lastScissor.extent.width == rect.extent.width && lastScissor.extent.height == rect.extent.height ) return;
 
 		lastScissor = rect;
@@ -1327,7 +1565,13 @@ public sealed unsafe class CommandList
 	}
 
 	/// <summary>Set the stencil reference, for pipelines that test stencil.</summary>
-	public void SetStencilReference( byte reference ) => vk.vkCmdSetStencilReference( Handle, 3, reference );
+	public void SetStencilReference( byte reference )
+	{
+		if ( stencilReferenceSet && stencilReference == reference ) return;
+		stencilReference = reference;
+		stencilReferenceSet = true;
+		vk.vkCmdSetStencilReference( Handle, 3, reference );
+	}
 
 	/// <summary>
 	/// Bind a pipeline. Changing to a pipeline whose sets differ keeps only the transient sets that still match.
@@ -1340,11 +1584,13 @@ public sealed unsafe class CommandList
 		FlushBarriers( work: false );
 
 		// One workers are still making (GraphicsPipelineInfo.SkipUntilReady): its draws are skipped until another is bound
-		var vkPipeline = Volatile.Read( ref record.Pipeline );
+		var vkPipeline = record.NativePipeline;
 		lastBindPoint = record.BindPoint;
 		if ( vkPipeline == 0 )
 		{
 			if ( record.BindPoint == Vulkan.Vk.BindPointCompute ) throw new InvalidOperationException( "Compute pipelines are always made whole" );
+			if ( Volatile.Read( ref record.Failure ) is { } failure )
+				throw new InvalidOperationException( $"Could not create graphics pipeline '{record.Name}'", failure );
 			skippingDraws = true;
 		}
 		else
@@ -1394,10 +1640,14 @@ public sealed unsafe class CommandList
 		if ( (changed & RenderStateBits.DepthWriteMask) != 0 ) vk.vkCmdSetDepthWriteEnable( Handle, (uint)Field( state, RenderStateBits.DepthWrite, 1 ) );
 		if ( (changed & RenderStateBits.DepthCompareMask) != 0 ) vk.vkCmdSetDepthCompareOp( Handle, Field( state, RenderStateBits.DepthCompare, 3 ) );
 		if ( (changed & RenderStateBits.StencilTestMask) != 0 ) vk.vkCmdSetStencilTestEnable( Handle, (uint)Field( state, RenderStateBits.StencilTest, 1 ) );
-		if ( (changed & RenderStateBits.ReadMaskMask) != 0 ) vk.vkCmdSetStencilCompareMask( Handle, 3, (uint)Field( state, RenderStateBits.ReadMask, 8 ) );
-		if ( (changed & RenderStateBits.WriteMaskMask) != 0 ) vk.vkCmdSetStencilWriteMask( Handle, 3, (uint)Field( state, RenderStateBits.WriteMask, 8 ) );
-		if ( (changed & RenderStateBits.StencilFrontMask) != 0 ) StencilOp( 1, Field( state, RenderStateBits.StencilFront, 12 ) );
-		if ( (changed & RenderStateBits.StencilBackMask) != 0 ) StencilOp( 2, Field( state, RenderStateBits.StencilBack, 12 ) );
+		if ( (state & RenderStateBits.StencilTestMask) == 0 ) return;
+		var stencilChanged = stencilOpsSet ? state ^ stencilOps : ulong.MaxValue;
+		stencilOps = state;
+		stencilOpsSet = true;
+		if ( (stencilChanged & RenderStateBits.ReadMaskMask) != 0 ) vk.vkCmdSetStencilCompareMask( Handle, 3, (uint)Field( state, RenderStateBits.ReadMask, 8 ) );
+		if ( (stencilChanged & RenderStateBits.WriteMaskMask) != 0 ) vk.vkCmdSetStencilWriteMask( Handle, 3, (uint)Field( state, RenderStateBits.WriteMask, 8 ) );
+		if ( (stencilChanged & RenderStateBits.StencilFrontMask) != 0 ) StencilOp( 1, Field( state, RenderStateBits.StencilFront, 12 ) );
+		if ( (stencilChanged & RenderStateBits.StencilBackMask) != 0 ) StencilOp( 2, Field( state, RenderStateBits.StencilBack, 12 ) );
 	}
 
 	void StencilOp( uint face, int ops ) => vk.vkCmdSetStencilOp( Handle, face, ops & 7, (ops >> 3) & 7, (ops >> 6) & 7, (ops >> 9) & 7 );
@@ -1435,49 +1685,58 @@ public sealed unsafe class CommandList
 		Recording();
 		if ( (uint)set >= ShaderAbi.BindlessSet ) throw new ArgumentOutOfRangeException( nameof( set ), "Transient sets are 0 to 3" );
 
-		var setLayout = device.Get( layout ).SetLayout;
+		ref var record = ref device.Get( layout );
 		ulong descriptorSet;
-		if ( device.ReusesTransientSets && writtenSets[set] != 0 && writtenLayouts[set] == setLayout && Same( bindings, writtenBindings[set].AsSpan( 0, writtenCounts[set] ) ) )
+		if ( device.ReusesTransientSets )
 		{
-			// Bound already, as it was: nothing to do
-			descriptorSet = writtenSets[set];
+			var at = lastWritten[set] - 1;
+			if ( at < 0 || !Matches( at, layout, bindings ) )
+			{
+				var hash = ContentHash( record.SetLayout, bindings );
+				var head = writtenByContent.GetValueOrDefault( hash ) - 1;
+				for ( at = head; at >= 0; at = writtenList[at].Next )
+					if ( Matches( at, layout, bindings ) ) break;
+
+				if ( at < 0 )
+				{
+					descriptorSet = AllocateSet( record.SetLayout );
+					device.WriteDescriptors( descriptorSet, bindings );
+					TransientSetsWritten++;
+					at = Remember( descriptorSet, layout, bindings, head );
+					writtenByContent[hash] = at + 1;
+				}
+				lastWritten[set] = at + 1;
+			}
+			descriptorSet = writtenList[at].Set;
 			if ( sets[set] == descriptorSet && setOffsetCounts[set] == 0 ) return;
 		}
 		else
 		{
-			var hash = device.ReusesTransientSets ? ContentHash( setLayout, bindings ) : 0;
-			if ( device.ReusesTransientSets && writtenByContent.TryGetValue( hash, out var at ) && writtenList[at].Layout == setLayout && Same( bindings, writtenStore.AsSpan( writtenList[at].Start, writtenList[at].Count ) ) )
-			{
-				// Written earlier in this list
-				descriptorSet = writtenList[at].Set;
-			}
-			else
-			{
-				descriptorSet = AllocateSet( setLayout );
-				device.WriteDescriptors( descriptorSet, bindings );
-				TransientSetsWritten++;
-				if ( device.ReusesTransientSets ) writtenByContent[hash] = Remember( descriptorSet, setLayout, bindings );
-			}
-
-			if ( writtenBindings[set].Length < bindings.Length ) writtenBindings[set] = new Binding[Math.Max( bindings.Length, 16 )];
-			bindings.CopyTo( writtenBindings[set] );
-			(writtenSets[set], writtenLayouts[set], writtenCounts[set]) = (descriptorSet, setLayout, bindings.Length);
+			descriptorSet = AllocateSet( record.SetLayout );
+			device.WriteDescriptors( descriptorSet, bindings );
+			TransientSetsWritten++;
 		}
 
 		sets[set] = descriptorSet;
 		setOffsetCounts[set] = 0;
-		setLayouts[set] = setLayout;
+		setLayouts[set] = new( record.SetLayout, layout, record.Slots );
 		dirty[0] |= 1 << set;
 		dirty[1] |= 1 << set;
 	}
 
+	bool Matches( int index, BindingLayoutHandle layout, ReadOnlySpan<Binding> bindings )
+	{
+		ref var item = ref writtenList[index];
+		return item.Layout == layout && Same( bindings, writtenStore.AsSpan( item.Start, item.Count ) );
+	}
+
 	/// <summary>Keep a set written in this list and what it holds, for <see cref="writtenByContent"/>; its index.</summary>
-	int Remember( ulong descriptorSet, ulong setLayout, ReadOnlySpan<Binding> bindings )
+	int Remember( ulong descriptorSet, BindingLayoutHandle setLayout, ReadOnlySpan<Binding> bindings, int previous )
 	{
 		if ( writtenListCount == writtenList.Length ) Array.Resize( ref writtenList, writtenList.Length * 2 );
 		if ( writtenStoreUsed + bindings.Length > writtenStore.Length ) Array.Resize( ref writtenStore, Math.Max( writtenStore.Length * 2, writtenStoreUsed + bindings.Length ) );
 		bindings.CopyTo( writtenStore.AsSpan( writtenStoreUsed ) );
-		writtenList[writtenListCount] = (descriptorSet, setLayout, writtenStoreUsed, bindings.Length);
+		writtenList[writtenListCount] = (descriptorSet, setLayout, writtenStoreUsed, bindings.Length, previous);
 		writtenStoreUsed += bindings.Length;
 		return writtenListCount++;
 	}
@@ -1520,12 +1779,12 @@ public sealed unsafe class CommandList
 		if ( (uint)set >= ShaderAbi.BindlessSet ) throw new ArgumentOutOfRangeException( nameof( set ), "Pipeline sets are 0 to 3" );
 		if ( dynamicOffsets.Length > MaxDynamicOffsets ) throw new ArgumentException( $"At most {MaxDynamicOffsets} dynamic offsets a set" );
 
-		ref var record = ref device.Get( bindingSet );
+		var record = device.GetBindingSetForRecording( bindingSet );
 		var changed = sets[set] != record.Set || setOffsetCounts[set] != dynamicOffsets.Length || !dynamicOffsets.SequenceEqual( setOffsets.AsSpan( set * MaxDynamicOffsets, dynamicOffsets.Length ) );
 		if ( !changed ) return;
 
 		sets[set] = record.Set;
-		setLayouts[set] = record.SetLayout;
+		setLayouts[set] = new( record.SetLayout, record.Layout, record.Slots );
 		dynamicOffsets.CopyTo( setOffsets.AsSpan( set * MaxDynamicOffsets ) );
 		setOffsetCounts[set] = dynamicOffsets.Length;
 		dirty[0] |= 1 << set;
@@ -1538,8 +1797,9 @@ public sealed unsafe class CommandList
 	/// </summary>
 	public void SetViewSet( BindingSetHandle bindingSet )
 	{
-		ref var record = ref device.Get( bindingSet );
-		if ( record.SetLayout != device.Get( device.ViewSetLayout ).SetLayout ) throw new ArgumentException( "A view set is laid out as Device.ViewSetLayout" );
+		var record = device.GetBindingSetForRecording( bindingSet );
+		if ( record.Layout != device.ViewSetLayout && !record.Slots.AsSpan().SequenceEqual( device.Get( device.ViewSetLayout ).Slots ) )
+			throw new ArgumentException( "A view set is laid out as Device.ViewSetLayout" );
 		if ( viewSet == record.Set ) return;
 
 		viewSet = record.Set;
@@ -1602,9 +1862,12 @@ public sealed unsafe class CommandList
 			{
 				if ( set < 4 )
 				{
-					var wanted = set switch { 0 => expected.First.Handle, 1 => expected.Second.Handle, 2 => expected.Third.Handle, _ => expected.Fourth.Handle };
-					if ( sets[set] != 0 && wanted == setLayouts[set] )
+					var wanted = set switch { 0 => expected.First, 1 => expected.Second, 2 => expected.Third, _ => expected.Fourth };
+					if ( sets[set] != 0 && wanted.Slots is { Length: > 0 } )
 					{
+						var supplied = setLayouts[set];
+						if ( wanted.Identity != supplied.Identity && !wanted.Slots.AsSpan().SequenceEqual( supplied.Slots ) )
+							throw new InvalidOperationException( $"Descriptor set {set} does not match the bound pipeline layout" );
 						descriptorSet = sets[set];
 						offsets = setOffsetCounts[set];
 						setBinds++;
@@ -1709,8 +1972,7 @@ public sealed unsafe class CommandList
 		if ( !rendering ) throw new InvalidOperationException( "Draws happen while rendering: call BeginRendering first" );
 		if ( skippingDraws )
 		{
-			skippedDraws++;
-			device.CountSkippedDraw();
+			if ( skippedDraws++ == 0 ) skipFrame = Frame;
 			return false;
 		}
 
@@ -1718,6 +1980,11 @@ public sealed unsafe class CommandList
 		FlushPushConstants( Vulkan.Vk.BindPointGraphics );
 		draws++;
 		return true;
+	}
+
+	void CountSkippedDraws()
+	{
+		if ( skippedDraws > 0 ) device.CountSkippedDraws( skippedDraws, skipFrame );
 	}
 
 	/// <summary>Draws skipped since the list began because their pipeline wasn't made yet.</summary>
@@ -1739,41 +2006,39 @@ public sealed unsafe class CommandList
 
 	/// <summary>Draw vertices with arguments from a buffer: <paramref name="count"/> draws, <paramref name="stride"/> bytes apart.</summary>
 	public void DrawIndirect( BufferHandle arguments, long offset, int count, int stride = 16 )
-	{
-		if ( !BeforeDraw() ) return;
-		var buffer = device.Get( arguments ).Buffer;
-		if ( !device.IndirectCounts.IsValid )
-		{
-			vk.vkCmdDrawIndirect( Handle, buffer, (ulong)offset, (uint)count, (uint)stride );
-			return;
-		}
-
-		// Counted, as Lavapipe would otherwise cap it at an earlier counted draw's count (Device.IndirectCounts)
-		var counts = device.Get( device.IndirectCounts ).Buffer;
-		for ( int done = 0; done < count; done += Device.IndirectCountWords - 1 )
-		{
-			var draws = Math.Min( count - done, Device.IndirectCountWords - 1 );
-			vk.vkCmdDrawIndirectCount( Handle, buffer, (ulong)(offset + (long)done * stride), counts, (ulong)draws * 4, (uint)draws, (uint)stride );
-		}
-	}
+		=> DrawIndirectCore( arguments, offset, count, stride, indexed: false );
 
 	/// <summary>Draw indexed vertices with arguments from a buffer: <paramref name="count"/> draws, <paramref name="stride"/> bytes apart.</summary>
 	public void DrawIndexedIndirect( BufferHandle arguments, long offset, int count, int stride = 20 )
+		=> DrawIndirectCore( arguments, offset, count, stride, indexed: true );
+
+	void DrawIndirectCore( BufferHandle arguments, long offset, int count, int stride, bool indexed )
 	{
+		if ( count == 0 ) return;
+		ArgumentOutOfRangeException.ThrowIfNegative( count );
 		if ( !BeforeDraw() ) return;
 		var buffer = device.Get( arguments ).Buffer;
 		if ( !device.IndirectCounts.IsValid )
 		{
-			vk.vkCmdDrawIndexedIndirect( Handle, buffer, (ulong)offset, (uint)count, (uint)stride );
+			// DrawIndex is relative to a native multi-draw. Splitting a plain public draw would change shader inputs.
+			if ( (uint)count > device.MaxDrawIndirectCount || (count > 1 && !device.MultiDrawIndirect) )
+				throw new ArgumentOutOfRangeException( nameof( count ), "This device cannot record that many draws in one indirect command" );
+
+			if ( indexed ) vk.vkCmdDrawIndexedIndirect( Handle, buffer, (ulong)offset, (uint)count, (uint)stride );
+			else vk.vkCmdDrawIndirect( Handle, buffer, (ulong)offset, (uint)count, (uint)stride );
 			return;
 		}
 
-		// Counted, as Lavapipe would otherwise cap it at an earlier counted draw's count (Device.IndirectCounts)
+		// Lavapipe can cap a plain indirect draw at an earlier counted draw's count. Supply a count explicitly.
 		var counts = device.Get( device.IndirectCounts ).Buffer;
-		for ( int done = 0; done < count; done += Device.IndirectCountWords - 1 )
+		var limit = (int)Math.Min( device.MaxDrawIndirectCount, Device.IndirectCountWords - 1u );
+		for ( int done = 0; done < count; )
 		{
-			var draws = Math.Min( count - done, Device.IndirectCountWords - 1 );
-			vk.vkCmdDrawIndexedIndirectCount( Handle, buffer, (ulong)(offset + (long)done * stride), counts, (ulong)draws * 4, (uint)draws, (uint)stride );
+			var draws = Math.Min( count - done, limit );
+			var start = (ulong)(offset + (long)done * stride);
+			if ( indexed ) vk.vkCmdDrawIndexedIndirectCount( Handle, buffer, start, counts, (ulong)draws * 4, (uint)draws, (uint)stride );
+			else vk.vkCmdDrawIndirectCount( Handle, buffer, start, counts, (ulong)draws * 4, (uint)draws, (uint)stride );
+			done += draws;
 		}
 	}
 
@@ -1850,6 +2115,7 @@ public sealed unsafe class CommandList
 
 	void NewPage( int size )
 	{
+		pages.EnsureCapacity( pages.Count + 1 );
 		// The next size up from the list's last page, or one that holds the request
 		var next = page is null ? 0 : Math.Min( page.Class < 0 ? PageSizes.Length - 1 : page.Class + 1, PageSizes.Length - 1 );
 		while ( next < PageSizes.Length - 1 && PageSizes[next] < size ) next++;
@@ -1875,6 +2141,16 @@ public sealed unsafe class CommandList
 
 		pages.Add( fresh );
 		page = fresh;
+	}
+
+	void ReturnPage( UploadPage upload )
+	{
+		if ( upload.Class < 0 ) device.ReturnBigPage( upload );
+		else
+		{
+			upload.Used = 0;
+			device.FreePages[upload.Class].Add( upload );
+		}
 	}
 
 	/// <summary>
@@ -1922,7 +2198,7 @@ public sealed unsafe class CommandList
 		ref var record = ref device.Get( buffer );
 		Interlocked.Add( ref device.UploadPageBytes, pageSize );
 		device.CountPage( record.Memory.Block, pageSize );
-		return new UploadPage { Buffer = buffer, VkBuffer = record.Buffer, Mapped = record.Memory.Mapped, Size = pageSize, Class = pageClass };
+		return new UploadPage { Buffer = buffer, Block = record.Memory.Block, VkBuffer = record.Buffer, Mapped = record.Memory.Mapped, Size = pageSize, Class = pageClass };
 	}
 
 	/// <summary>
@@ -1944,6 +2220,167 @@ public sealed unsafe class CommandList
 	/// </summary>
 	public void UpdateBuffer<T>( BufferHandle buffer, ReadOnlySpan<T> data, long offset = 0 ) where T : unmanaged => UpdateBuffer( buffer, MemoryMarshal.AsBytes( data ), offset );
 
+	/// <summary>Stage disjoint element ranges together and copy them to their respective offsets in one command per page.</summary>
+	public void UpdateBufferRegions<T>( BufferHandle destination, ReadOnlySpan<T> data, ReadOnlySpan<(int Start, int Count)> ranges, int firstElement ) where T : unmanaged
+	{
+		OutsideRendering();
+		if ( ranges.IsEmpty ) return;
+		FlushBarriers();
+		var target = device.Get( destination ).Buffer;
+		var size = System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+		Span<VkBufferCopy> regions = stackalloc VkBufferCopy[128];
+		while ( !ranges.IsEmpty )
+		{
+			var packed = ranges[0].Count * size;
+			var count = 1;
+			while ( count < Math.Min( regions.Length, ranges.Length ) )
+			{
+				var bytes = ranges[count].Count * size;
+				if ( packed + (long)bytes > PageSize ) break;
+				packed += bytes;
+				count++;
+			}
+
+			var allocation = AllocateUpload( packed, 16 );
+			var offset = 0;
+			for ( int i = 0; i < count; i++ )
+			{
+				var (start, length) = ranges[i];
+				var bytes = MemoryMarshal.AsBytes( data.Slice( start, length ) );
+				bytes.CopyTo( allocation.Data.Slice( offset, bytes.Length ) );
+				regions[i] = new VkBufferCopy
+				{
+					srcOffset = (ulong)(allocation.Offset + offset),
+					dstOffset = (ulong)((firstElement + (long)start) * size),
+					size = (ulong)bytes.Length
+				};
+				offset += bytes.Length;
+			}
+			fixed ( VkBufferCopy* copies = regions )
+				vk.vkCmdCopyBuffer( Handle, device.Get( allocation.Buffer ).Buffer, target, (uint)count, copies );
+			ranges = ranges[count..];
+		}
+	}
+
+	struct StagedTextureCopy
+	{
+		public ulong Buffer;
+		public VkBufferImageCopy Region;
+	}
+
+	internal void InitializeTexture( TextureHandle texture, ReadOnlySpan<byte[]> mips, ReadOnlySpan<int> offsets )
+	{
+		Recording();
+		if ( rendering ) throw new InvalidOperationException( "Texture initialization isn't allowed while rendering: end rendering first" );
+		ref readonly var record = ref device.Get( texture );
+		ref readonly var info = ref record.Info;
+		if ( record.Aspect != Vulkan.Vk.AspectColor || info.Samples != 1 ||
+			(info.Usage & (TextureUsage.Sampled | TextureUsage.CopyDestination)) != (TextureUsage.Sampled | TextureUsage.CopyDestination) )
+			throw new ArgumentException( "Texture initialization requires a sampled, single-sample color texture with copy destination usage", nameof( texture ) );
+		if ( mips.Length != info.Mips || !offsets.IsEmpty && offsets.Length != info.Mips )
+			throw new ArgumentException( "Texture initialization requires data and optional offsets for each mip", nameof( mips ) );
+
+		var volume = info.Dimension == TextureDimension.Texture3D;
+		Span<(int Width, int Height, int Slices, int SliceBytes, int PerCopy, int Offset)> layout = stackalloc (int, int, int, int, int, int)[info.Mips];
+		var copyCount = 0;
+		for ( int mip = 0; mip < mips.Length; mip++ )
+		{
+			var width = Math.Max( info.Width >> mip, 1 );
+			var height = Math.Max( info.Height >> mip, 1 );
+			var slices = volume ? VolumeDepth( in info, mip ) : record.ArrayLayers;
+			var sliceBytes = checked(info.Format.RowPitch( width ) * info.Format.Rows( height ));
+			var offset = offsets.IsEmpty ? 0 : offsets[mip];
+			var bytes = (long)sliceBytes * slices;
+			if ( mips[mip] is not { } data || offset < 0 || bytes > data.Length - (long)offset )
+				throw new System.IO.InvalidDataException( $"Texture mip {mip} requires {bytes} bytes at offset {offset}" );
+
+			// Keep whole layers/depth slices together, splitting large mips into page-sized chunks when possible.
+			var perCopy = (int)Math.Max( PageSize / sliceBytes, 1 );
+			layout[mip] = (width, height, slices, sliceBytes, perCopy, offset);
+			copyCount = checked(copyCount + 1 + (slices - 1) / perCopy);
+		}
+
+		// The first transition joins any pending barriers; the second is added after they have flushed.
+		if ( imageBarrierCount == imageBarriers.Length ) GrowImageBarriers();
+		if ( imageBarrierCount >= ImageBarrierIndexThreshold )
+		{
+			nextImageBarrier ??= new int[imageBarriers.Length];
+			(pendingImages ??= new()).EnsureCapacity( imageBarrierCount + 1 );
+		}
+		var changes = LayoutChangeCount + 2 + (device.ValidatesBarrierLayouts ? 0 : imageBarrierCount);
+		if ( changes > layoutChanges.Length ) Array.Resize( ref layoutChanges, Math.Max( changes, layoutChanges.Length * 2 ) );
+
+		var alignment = TextureUploadAlignment( info.Format );
+		StagedTextureCopy[] rented = null;
+		Span<StagedTextureCopy> copies = copyCount <= 32
+			? stackalloc StagedTextureCopy[copyCount]
+			: (rented = ArrayPool<StagedTextureCopy>.Shared.Rent( copyCount )).AsSpan( 0, copyCount );
+		try
+		{
+			var previous = page;
+			var used = previous?.Used ?? 0;
+			var pageCount = pages.Count;
+			try
+			{
+				var nextCopy = 0;
+				for ( int mip = 0; mip < layout.Length; mip++ )
+				{
+					var (width, height, slices, sliceBytes, perCopy, offset) = layout[mip];
+					var data = mips[mip].AsSpan();
+					for ( int first = 0; first < slices; )
+					{
+						var count = Math.Min( perCopy, slices - first );
+						var bytes = count * sliceBytes;
+						var upload = AllocateUpload( bytes, alignment );
+						data.Slice( offset + first * sliceBytes, bytes ).CopyTo( upload.Data );
+						copies[nextCopy++] = new StagedTextureCopy
+						{
+							Buffer = page.VkBuffer,
+							Region = new VkBufferImageCopy
+							{
+								bufferOffset = (ulong)upload.Offset,
+								imageSubresource = new VkImageSubresourceLayers { aspectMask = record.Aspect, mipLevel = (uint)mip, baseArrayLayer = volume ? 0u : (uint)first, layerCount = volume ? 1u : (uint)count },
+								imageOffset = new VkOffset3D { z = volume ? first : 0 },
+								imageExtent = new VkExtent3D { width = (uint)width, height = (uint)height, depth = volume ? (uint)count : 1u },
+							},
+						};
+						first += count;
+					}
+				}
+			}
+			catch
+			{
+				page = previous;
+				if ( previous is not null ) previous.Used = used;
+				while ( pages.Count > pageCount )
+				{
+					var unused = pages[^1];
+					pages.RemoveAt( pages.Count - 1 );
+					ReturnPage( unused );
+				}
+				throw;
+			}
+
+			// Everything below uses reserved storage and native void commands. Don't record any of it until all mips fit.
+			Act();
+			RecordTextureBarrier( TextureBarrier.Transition( texture, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ), in record );
+			FlushBarriers();
+			foreach ( ref readonly var copy in copies ) RecordTextureCopy( copy.Buffer, in record, in copy.Region );
+			RecordTextureBarrier( TextureBarrier.Transition( texture, ImageLayout.CopyDestination, ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.ShaderRead ), in record );
+		}
+		finally
+		{
+			if ( rented is not null ) ArrayPool<StagedTextureCopy>.Shared.Return( rented );
+		}
+	}
+
+	static int TextureUploadAlignment( Format format )
+	{
+		var block = format.BytesPerBlock();
+		// Least common multiple of the texel block size and the page's 16-byte alignment.
+		return 16 * (block >> Math.Min( 4, System.Numerics.BitOperations.TrailingZeroCount( (uint)block ) ));
+	}
+
 	/// <summary>
 	/// Copy tightly packed rows into a region of one mip and layer of a texture, which must be in
 	/// <see cref="ImageLayout.CopyDestination"/>.
@@ -1955,9 +2392,7 @@ public sealed unsafe class CommandList
 		// A volume larger than an upload page goes a page's worth of whole slices at a time, through recycled pages, rather
 		// than through an upload buffer of its own made (and its memory allocated) for it
 		ref var record = ref device.Get( texture );
-		var bytesPerBlock = record.Info.Format.BytesPerBlock();
-		// The GCD with 16 is the smaller power of two dividing the two alignments.
-		var alignment = 16 * (bytesPerBlock >> Math.Min( 4, System.Numerics.BitOperations.TrailingZeroCount( (uint)bytesPerBlock ) ));
+		var alignment = TextureUploadAlignment( record.Info.Format );
 		var depth = VolumeDepth( in record.Info, mip );
 		if ( data.Length > PageSize && depth > 1 && data.Length % depth == 0 )
 		{
@@ -1977,6 +2412,16 @@ public sealed unsafe class CommandList
 		var allocation = AllocateUpload( data.Length, alignment );
 		data.CopyTo( allocation.Data );
 		CopyBufferToTexture( allocation.Buffer, allocation.Offset, texture, mip, layer, width, height, x, y );
+	}
+
+	/// <summary>Upload one tightly packed band at a depth slice of a 3D mip in copy-destination layout.</summary>
+	public void UpdateTexture( TextureHandle texture, ReadOnlySpan<byte> data, int mip, int layer, int width, int height, int x, int y, int z, int slices )
+	{
+		OutsideRendering();
+		var alignment = TextureUploadAlignment( device.Get( texture ).Info.Format );
+		var allocation = AllocateUpload( data.Length, alignment );
+		data.CopyTo( allocation.Data );
+		CopyBufferToTexture( allocation.Buffer, allocation.Offset, texture, mip, layer, width, height, x, y, z, slices );
 	}
 
 	/// <summary>Copy bytes between buffers.</summary>
@@ -2012,12 +2457,21 @@ public sealed unsafe class CommandList
 			imageExtent = new VkExtent3D { width = (uint)width, height = (uint)height, depth = (uint)(slices < 0 ? VolumeDepth( in record.Info, mip ) : slices) },
 		};
 
-		vk.vkCmdCopyBufferToImage( Handle, device.Get( source ).Buffer, record.Image, VkImageLayout.TransferDstOptimal, 1, &region );
+		RecordTextureCopy( device.Get( source ).Buffer, in record, in region );
+	}
+
+	void RecordTextureCopy( ulong source, in TextureRecord record, in VkBufferImageCopy region )
+	{
+		fixed ( VkBufferImageCopy* copy = &region )
+			vk.vkCmdCopyBufferToImage( Handle, source, record.Image, VkImageLayout.TransferDstOptimal, 1, copy );
 
 		// NVIDIA's copy engine faults come at the copy, so the loss report names the last textures written
+		var width = (int)region.imageExtent.width;
+		var height = (int)region.imageExtent.height;
 		var depth = (int)region.imageExtent.depth;
+		var layers = (int)region.imageSubresource.layerCount;
 		device.RecordTextureUpload( record.Info.Name, record.Image, record.Memory.Block is not null, record.Memory.Block is { Dedicated: true }, record.Info.Mips, record.ArrayLayers,
-			width, height, depth, 1, 1, mip, record.Info.Format, (long)record.Info.Format.RowPitch( width ) * (record.Info.Format.IsCompressed() ? (height + 3) / 4 : height) * depth );
+			width, height, depth, 1, layers, (int)region.imageSubresource.mipLevel, record.Info.Format, (long)record.Info.Format.RowPitch( width ) * record.Info.Format.Rows( height ) * depth * layers );
 	}
 
 	/// <summary>A mip's depth: its slices for a volume, else 1.</summary>
@@ -2107,10 +2561,10 @@ public sealed unsafe class CommandList
 	}
 
 	/// <summary>
-	/// Copy a rectangle of mip 0, layer 0 between textures of the same format, from <see cref="ImageLayout.CopySource"/> to
+	/// Copy a rectangle of mip 0 between textures of the same format, from <see cref="ImageLayout.CopySource"/> to
 	/// <see cref="ImageLayout.CopyDestination"/>.
 	/// </summary>
-	public void CopyTextureRegion( TextureHandle source, TextureHandle destination, int sourceX, int sourceY, int destinationX, int destinationY, int width, int height )
+	public void CopyTextureRegion( TextureHandle source, TextureHandle destination, int sourceX, int sourceY, int destinationX, int destinationY, int width, int height, int sourceLayer = 0, int destinationLayer = 0 )
 	{
 		if ( width <= 0 || height <= 0 ) return;
 		OutsideRendering();
@@ -2119,9 +2573,9 @@ public sealed unsafe class CommandList
 		ref var dst = ref device.Get( destination );
 		var region = new VkImageCopy
 		{
-			srcSubresource = new VkImageSubresourceLayers { aspectMask = src.Aspect, layerCount = 1 },
+			srcSubresource = new VkImageSubresourceLayers { aspectMask = src.Aspect, baseArrayLayer = (uint)sourceLayer, layerCount = 1 },
 			srcOffset = new VkOffset3D { x = sourceX, y = sourceY },
-			dstSubresource = new VkImageSubresourceLayers { aspectMask = dst.Aspect, layerCount = 1 },
+			dstSubresource = new VkImageSubresourceLayers { aspectMask = dst.Aspect, baseArrayLayer = (uint)destinationLayer, layerCount = 1 },
 			dstOffset = new VkOffset3D { x = destinationX, y = destinationY },
 			extent = new VkExtent3D { width = (uint)width, height = (uint)height, depth = 1 },
 		};
@@ -2207,6 +2661,17 @@ public sealed unsafe class CommandList
 	/// Clear a whole colour texture, or depth and stencil, in <see cref="ImageLayout.CopyDestination"/>.
 	/// </summary>
 	public void ClearTexture( TextureHandle texture, System.Numerics.Vector4 color = default, float depth = 0, byte stencil = 0 )
+		=> ClearTexture( texture, color, depth, stencil, null, null );
+
+	/// <summary>Clear an unsigned integer texture exactly, in <see cref="ImageLayout.CopyDestination"/>.</summary>
+	public void ClearTextureUint( TextureHandle texture, uint red, uint green = 0, uint blue = 0, uint alpha = 0 )
+		=> ClearTexture( texture, default, 0, 0, (red, green, blue, alpha), null );
+
+	/// <summary>Clear a signed integer texture exactly, in <see cref="ImageLayout.CopyDestination"/>.</summary>
+	public void ClearTextureSint( TextureHandle texture, int red, int green = 0, int blue = 0, int alpha = 0 )
+		=> ClearTexture( texture, default, 0, 0, null, (red, green, blue, alpha) );
+
+	void ClearTexture( TextureHandle texture, System.Numerics.Vector4 color, float depth, byte stencil, (uint, uint, uint, uint)? unsigned, (int, int, int, int)? signed )
 	{
 		OutsideRendering();
 		FlushBarriers();
@@ -2216,16 +2681,14 @@ public sealed unsafe class CommandList
 
 		if ( record.Info.Format.IsDepth() )
 		{
+			if ( unsigned is not null || signed is not null ) throw new ArgumentException( "Depth textures cannot be cleared with integer colors" );
 			value.depth = depth;
 			value.stencil = stencil;
 			vk.vkCmdClearDepthStencilImage( Handle, record.Image, VkImageLayout.TransferDstOptimal, &value, 1, &range );
 		}
 		else
 		{
-			value.color[0] = color.X;
-			value.color[1] = color.Y;
-			value.color[2] = color.Z;
-			value.color[3] = color.W;
+			value = ColorClear( record.Info.Format, color, unsigned, signed );
 			vk.vkCmdClearColorImage( Handle, record.Image, VkImageLayout.TransferDstOptimal, &value, 1, &range );
 		}
 	}
@@ -2254,23 +2717,24 @@ internal sealed unsafe class RenderingTargets
 	readonly VkRenderingAttachmentInfo[] attachments = new VkRenderingAttachmentInfo[Max];
 	int colors;
 	bool depth, stencil;
-	uint width, height;
+	VkRect2D area;
 
-	public void Set( VkRenderingAttachmentInfo* colorInfos, int colorCount, VkRenderingAttachmentInfo* depthInfo, bool hasStencil, uint width, uint height )
+	public void Set( VkRenderingAttachmentInfo* colorInfos, int colorCount, VkRenderingAttachmentInfo* depthInfo, bool hasStencil, VkRect2D area )
 	{
 		for ( int i = 0; i < colorCount; i++ ) attachments[i] = colorInfos[i];
 		if ( depthInfo is not null ) attachments[colorCount] = *depthInfo;
 		colors = colorCount;
 		depth = depthInfo is not null;
 		stencil = hasStencil;
-		this.width = width;
-		this.height = height;
+		this.area = area;
 	}
 
 	/// <summary>Whether a scope on <paramref name="other"/> has the same rendering info apart from flags.</summary>
 	public bool Matches( RenderingTargets other )
 	{
-		if ( colors != other.colors || depth != other.depth || stencil != other.stencil || width != other.width || height != other.height ) return false;
+		if ( colors != other.colors || depth != other.depth || stencil != other.stencil ||
+			area.offset.x != other.area.offset.x || area.offset.y != other.area.offset.y ||
+			area.extent.width != other.area.extent.width || area.extent.height != other.area.extent.height ) return false;
 		for ( int i = 0; i < colors + (depth ? 1 : 0); i++ )
 		{
 			ref readonly var a = ref attachments[i];
@@ -2296,7 +2760,7 @@ internal sealed unsafe class RenderingTargets
 		{
 			sType = VkStructureType.RenderingInfo,
 			flags = flags,
-			renderArea = new VkRect2D { extent = new VkExtent2D { width = width, height = height } },
+			renderArea = area,
 			layerCount = 1,
 			colorAttachmentCount = (uint)colors,
 			pColorAttachments = into,
@@ -2304,4 +2768,16 @@ internal sealed unsafe class RenderingTargets
 			pStencilAttachment = stencil ? into + colors : null,
 		};
 	}
+}
+
+public sealed partial class Device
+{
+	internal bool ValidatesBarrierLayouts => checkBarrierLayouts;
+}
+
+public sealed partial class Device
+{
+	/// <summary>Start a graphics list whose rendering can be carried with its adjacent lists. List markers stay outside the group.</summary>
+	public CommandList BeginCarriedCommandList( string name, bool fromPrevious, bool intoNext )
+		=> BeginList( QueueType.Graphics, name, gate: true, carryFrom: fromPrevious, carryInto: intoNext );
 }

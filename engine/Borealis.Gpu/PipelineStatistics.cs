@@ -1,8 +1,11 @@
 using Borealis.Gpu.Vulkan;
+using System.Buffers;
+using System.Runtime.InteropServices;
 
 namespace Borealis.Gpu;
 
 /// <summary>What one pipeline statistics query counted between its begin and end.</summary>
+[StructLayout( LayoutKind.Sequential )]
 public readonly record struct PipelineCounts( ulong Primitives, ulong VertexInvocations, ulong ClippedPrimitives, ulong FragmentInvocations, ulong ComputeInvocations );
 
 /// <summary>
@@ -17,7 +20,7 @@ public sealed unsafe class PipelineStatistics : IDisposable
 	// Input assembly primitives, vertex shader invocations, clipping primitives, fragment shader invocations, compute
 	// shader invocations; results come in this order
 	const uint Counted = 0x2 | 0x4 | 0x40 | 0x80 | 0x400;
-	const int Values = 5;
+	const int ValueSize = 5 * sizeof( ulong );
 
 	readonly Device device;
 	internal ulong Pool { get; private set; }
@@ -47,19 +50,32 @@ public sealed unsafe class PipelineStatistics : IDisposable
 		if ( first < 0 || first + counts.Length > Count ) throw new ArgumentOutOfRangeException( nameof( first ) );
 		if ( counts.Length == 0 ) return true;
 
-		var values = new ulong[counts.Length * Values];
-		fixed ( ulong* data = values )
+		var storage = ArrayPool<PipelineCounts>.Shared.Rent( counts.Length );
+		try
+		{
+			var result = storage.AsSpan( 0, counts.Length );
+			if ( !TryReadInto( first, result ) ) return false;
+			result.CopyTo( counts );
+			return true;
+		}
+		finally
+		{
+			ArrayPool<PipelineCounts>.Shared.Return( storage );
+		}
+	}
+
+	/// <summary>Read directly into scratch storage, which may be partially written when queries are not ready.</summary>
+	public bool TryReadInto( int first, Span<PipelineCounts> counts )
+	{
+		if ( first < 0 || first + counts.Length > Count ) throw new ArgumentOutOfRangeException( nameof( first ) );
+		if ( counts.IsEmpty ) return true;
+
+		fixed ( PipelineCounts* data = counts )
 		{
 			// 64-bit results
-			var result = device.Vk.vkGetQueryPoolResults( device.Vk.Device, Pool, (uint)first, (uint)counts.Length, (nuint)(values.Length * 8), data, Values * 8, 1 );
+			var result = device.Vk.vkGetQueryPoolResults( device.Vk.Device, Pool, (uint)first, (uint)counts.Length, (nuint)counts.Length * ValueSize, data, ValueSize, 1 );
 			if ( result == VkResult.NotReady ) return false;
 			result.Check( "vkGetQueryPoolResults" );
-		}
-
-		for ( int i = 0; i < counts.Length; i++ )
-		{
-			var v = values.AsSpan( i * Values, Values );
-			counts[i] = new PipelineCounts( v[0], v[1], v[2], v[3], v[4] );
 		}
 
 		return true;
@@ -79,15 +95,18 @@ public sealed unsafe class PipelineStatistics : IDisposable
 	/// <summary>Destroy the pool once the GPU is done with the work recorded so far, as resources are.</summary>
 	public void Dispose()
 	{
-		if ( Pool == 0 ) return;
-		var pool = Pool;
-		Pool = 0;
-		device.DestroyQueryPool( pool );
+		lock ( device.QueryPoolLock )
+		{
+			if ( Pool == 0 ) return;
+			var pool = Pool;
+			Pool = 0;
+			device.DestroyQueryPool( pool, this );
+		}
 	}
 }
 
 public sealed partial class Device
 {
 	/// <summary>Make a pool of <paramref name="count"/> pipeline statistics queries.</summary>
-	public PipelineStatistics CreatePipelineStatistics( int count ) => KeepQueries( new PipelineStatistics( this, count ) );
+	public PipelineStatistics CreatePipelineStatistics( int count ) => KeepQueries( count, static ( device, count ) => new PipelineStatistics( device, count ) );
 }

@@ -81,6 +81,19 @@ internal sealed class LinkedParts( PipelinePart vertexInput, PipelinePart preRas
 	public readonly Format DepthFormat = depthFormat;
 }
 
+internal readonly record struct PipelineLinkKey( PipelinePart Input, PipelinePart PreRaster, PipelinePart Fragment, PipelinePart Output, ulong Layout, bool InitiallyOptimised );
+
+internal sealed class SharedPipelineLink( PipelineLinkKey key, LinkedParts parts )
+{
+	public readonly PipelineLinkKey Key = key;
+	public readonly LinkedParts Parts = parts;
+	public int Users = 1;
+	public ulong Pipeline;
+	public bool Ready;
+	public bool Optimised = key.InitiallyOptimised;
+	public Exception Failure;
+}
+
 /// <summary>The bytes of the pipeline info a part reads, compared whole.</summary>
 internal sealed class PartKey : IEquatable<PartKey>
 {
@@ -90,32 +103,52 @@ internal sealed class PartKey : IEquatable<PartKey>
 	public PartKey( ReadOnlySpan<byte> bytes )
 	{
 		this.bytes = bytes.ToArray();
-		var hasher = new HashCode();
-		hasher.AddBytes( bytes );
-		hash = hasher.ToHashCode();
+		hash = Hash( bytes );
 	}
 
 	public bool Equals( PartKey other ) => other is not null && hash == other.hash && bytes.AsSpan().SequenceEqual( other.bytes );
 	public override bool Equals( object obj ) => Equals( obj as PartKey );
 	public override int GetHashCode() => hash;
+
+	static int Hash( ReadOnlySpan<byte> bytes )
+	{
+		var hasher = new HashCode();
+		hasher.AddBytes( bytes );
+		return hasher.ToHashCode();
+	}
+
+	internal sealed class Comparer : IEqualityComparer<PartKey>, IAlternateEqualityComparer<ReadOnlySpan<byte>, PartKey>
+	{
+		public static readonly Comparer Instance = new();
+		public bool Equals( PartKey x, PartKey y ) => x.Equals( y );
+		public int GetHashCode( PartKey key ) => key.hash;
+		public bool Equals( ReadOnlySpan<byte> alternate, PartKey key ) => alternate.SequenceEqual( key.bytes );
+		public int GetHashCode( ReadOnlySpan<byte> alternate ) => Hash( alternate );
+		public PartKey Create( ReadOnlySpan<byte> alternate ) => new( alternate );
+	}
 }
 
 /// <summary>Writes the fields a part reads into its key.</summary>
 internal ref struct PartKeyWriter
 {
-	byte[] buffer;
+	Span<byte> buffer;
 	int length;
 
-	public PartKeyWriter( uint kind )
+	public PartKeyWriter( uint kind, Span<byte> scratch )
 	{
-		buffer = new byte[128];
+		buffer = scratch;
 		Add( kind );
 	}
 
 	public void Add( uint value )
 	{
-		if ( length + 4 > buffer.Length ) Array.Resize( ref buffer, buffer.Length * 2 );
-		BinaryPrimitives.WriteUInt32LittleEndian( buffer.AsSpan( length ), value );
+		if ( length + 4 > buffer.Length )
+		{
+			var grown = new byte[buffer.Length * 2];
+			buffer[..length].CopyTo( grown );
+			buffer = grown;
+		}
+		BinaryPrimitives.WriteUInt32LittleEndian( buffer[length..], value );
 		length += 4;
 	}
 
@@ -150,13 +183,13 @@ internal ref struct PartKeyWriter
 		}
 	}
 
-	public readonly PartKey Key() => new( buffer.AsSpan( 0, length ) );
+	public readonly ReadOnlySpan<byte> Bytes => buffer[..length];
 
 	/// <summary>A 128-bit hash of what was written.</summary>
 	public readonly UInt128 Hash()
 	{
 		Span<byte> digest = stackalloc byte[32];
-		System.Security.Cryptography.SHA256.HashData( buffer.AsSpan( 0, length ), digest );
+		System.Security.Cryptography.SHA256.HashData( buffer[..length], digest );
 		return new UInt128( BinaryPrimitives.ReadUInt64LittleEndian( digest ), BinaryPrimitives.ReadUInt64LittleEndian( digest[8..] ) );
 	}
 }
@@ -201,16 +234,21 @@ public sealed unsafe partial class Device
 
 	// Parts by what they read, one cache per kind, and the lock their fields and the swap of an optimised link change under
 	readonly object partLock = new();
-	readonly Dictionary<PartKey, PipelinePart> vertexInputParts = new(), preRasterizationParts = new(), fragmentParts = new(), outputParts = new();
+	readonly Dictionary<PartKey, PipelinePart> vertexInputParts = new( PartKey.Comparer.Instance ), preRasterizationParts = new( PartKey.Comparer.Instance ),
+		fragmentParts = new( PartKey.Comparer.Instance ), outputParts = new( PartKey.Comparer.Instance );
+	readonly Dictionary<UInt128, HashSet<PipelinePart>> partsByShader = new();
+	readonly Dictionary<PipelineLinkKey, SharedPipelineLink> sharedLinks = new();
 
 	// Optimised links waiting for the background threads, and how many are running
-	readonly Queue<(PipelineHandle Handle, LinkedParts Parts, ulong Layout)> optimiseQueue = new();
+	readonly Queue<SharedPipelineLink> optimiseQueue = new();
 	Thread[] optimisers;
 	int optimising;
 	bool stopOptimising;
 
 	int partsMade, linksMade, optimisedMade, guessesMade, guessesUsed;
 	long partTicks, linkTicks, optimiseTicks;
+	int partsFailed, linksFailed, optimisesFailed, optimisesCancelled;
+	readonly object partTiming = new();
 
 	/// <summary>
 	/// Parts made from guesses so far (<see cref="QueuePipelineParts"/> with speculative), and how many of them a pipeline
@@ -229,8 +267,15 @@ public sealed unsafe partial class Device
 		{
 			int pending;
 			lock ( optimiseQueue ) pending = optimiseQueue.Count + optimising;
-			static double Ms( long ticks ) => Volatile.Read( ref ticks ) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-			return new PipelineLibraryStats( Volatile.Read( ref partsMade ), Ms( partTicks ), Volatile.Read( ref linksMade ), Ms( linkTicks ), Volatile.Read( ref optimisedMade ), Ms( optimiseTicks ), pending );
+			static double Ms( long ticks ) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+			lock ( partTiming )
+				return new PipelineLibraryStats( partsMade, Ms( partTicks ), linksMade, Ms( linkTicks ), optimisedMade, Ms( optimiseTicks ), pending )
+				{
+					PartsFailed = partsFailed,
+					LinksFailed = linksFailed,
+					OptimisesFailed = optimisesFailed,
+					OptimisesCancelled = optimisesCancelled,
+				};
 		}
 	}
 
@@ -266,13 +311,14 @@ public sealed unsafe partial class Device
 	/// </summary>
 	public PipelineHandle CreateGraphicsPipeline( in GraphicsPipelineInfo info )
 	{
+		CheckMultisampleLines( info );
 		var layout = PipelineLayout( info.Sets, graphics: true );
 		if ( info.MeshShader.IsValid && !Capabilities.MeshShaders ) throw new InvalidOperationException( $"{info.Name}: the device has no mesh shaders" );
 		// One linked optimised at once is made on the builders too: that link takes as long as making the parts
 		if ( info.SkipUntilReady && SkipDrawsUntilReady && !(UsesLibraries( info ) && PartsReady( info, layout ) && !LinksOptimisedAtOnce( info )) ) return Defer( info, layout );
 
 		ulong pipeline;
-		LinkedParts parts = null;
+		SharedPipelineLink link = null;
 		var optimised = false;
 		var started = System.Diagnostics.Stopwatch.GetTimestamp();
 		using ( Zone( ZonePipeline ) )
@@ -284,30 +330,17 @@ public sealed unsafe partial class Device
 			}
 			else if ( UsesLibraries( info ) )
 			{
-				parts = AcquireParts( info, layout );
-				optimised = LinksOptimisedAtOnce( info );
-				try
-				{
-					var linkStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-					pipeline = Link( parts, layout, optimised );
-					Interlocked.Add( ref linkTicks, System.Diagnostics.Stopwatch.GetTimestamp() - linkStarted );
-					Interlocked.Increment( ref linksMade );
-					if ( optimised ) Interlocked.Increment( ref optimisedMade );
-				}
-				catch
-				{
-					ReleaseParts( parts );
-					throw;
-				}
+				link = AcquireLink( AcquireParts( info, layout ), layout, LinksOptimisedAtOnce( info ) );
+				pipeline = 0;
 			}
 			else
 			{
-				pipeline = MakeGraphics( info, PipelineParts.All, library: false, layout, null, 0, shaderStatistics ? CaptureStatistics : 0 );
+				pipeline = MakeGraphics( info, layout, shaderStatistics ? CaptureStatistics : 0 );
 			}
 		}
 
 		CountPipeline( started );
-		SetName( VkObjectType.Pipeline, pipeline, info.Name );
+		if ( link is null ) SetName( VkObjectType.Pipeline, pipeline, info.Name );
 		if ( shaderStatistics ) KeepStatistics( pipeline, info.Name );
 
 		var (index, generation) = Pipelines.Add( new PipelineRecord
@@ -316,14 +349,25 @@ public sealed unsafe partial class Device
 			Layout = layout,
 			BindPoint = Vulkan.Vk.BindPointGraphics,
 			RenderState = RenderStateBits.Pack( info ),
-			Parts = parts,
+			Link = link,
 			Optimised = optimised,
 			Name = info.Name,
 		} );
 
-		var handle = new PipelineHandle( index, generation );
-		if ( parts is not null && !optimised ) QueueOptimise( handle, parts, layout );
-		return handle;
+		return new PipelineHandle( index, generation );
+	}
+
+	int warnedMultisampleLines;
+
+	void CheckMultisampleLines( in GraphicsPipelineInfo info )
+	{
+		// Direct3D 10.1+ only changes its line algorithm. Never change the attachment sample count to emulate it.
+		if ( info.Samples <= 1 || info.MultisampleLines is not { } multisample
+			|| !(info.Wireframe || info.Topology is PrimitiveTopology.LineList or PrimitiveTopology.LineStrip) ) return;
+		var bit = multisample ? 1 : 2;
+		if ( (Interlocked.Or( ref warnedMultisampleLines, bit ) & bit) == 0 )
+			message?.Invoke( new DeviceMessage( MessageSeverity.Warning, "Borealis.Gpu.LineRasterizationFallback",
+				$"{info.Name}: Direct3D MultisampleEnable={multisample} line rasterization is not available; using the Vulkan device's line rasterizer" ) );
 	}
 
 	/// <summary>
@@ -370,7 +414,11 @@ public sealed unsafe partial class Device
 	/// <summary>Whether a pipeline's optimised link has replaced its fast one, for the tests.</summary>
 	internal bool IsOptimised( PipelineHandle pipeline )
 	{
-		lock ( partLock ) return Get( pipeline ).Optimised;
+		lock ( partLock )
+		{
+			ref var record = ref Get( pipeline );
+			return record.Link?.Optimised ?? record.Optimised;
+		}
 	}
 
 	/// <summary>Parts alive (in the caches or still used by pipelines), for the tests.</summary>
@@ -427,14 +475,8 @@ public sealed unsafe partial class Device
 			if ( shaders ) shaderUse.EnterReadLock();
 			try
 			{
-				var (cache, key) = kind switch
-				{
-					PipelineParts.PreRasterization => (preRasterizationParts, PreRasterizationKey( info, layout, out shader, out task )),
-					PipelineParts.FragmentShader => (fragmentParts, FragmentKey( info, layout, out shader )),
-					PipelineParts.VertexInput => (vertexInputParts, VertexInputKey( info )),
-					PipelineParts.FragmentOutput => (outputParts, OutputKey( info )),
-					_ => throw new ArgumentOutOfRangeException( nameof( kind ) ),
-				};
+				var key = new PartKeyWriter( (uint)kind, stackalloc byte[384] );
+				var cache = WritePartKey( kind, info, layout, ref key, out shader, out task );
 
 				lock ( partLock )
 				{
@@ -449,8 +491,14 @@ public sealed unsafe partial class Device
 						CheckPartShader( info.FragmentShader );
 					}
 
-					make = !cache.TryGetValue( key, out part );
-					if ( make ) cache[key] = part = new PipelinePart( key, (uint)kind, shader, task ) { Guessed = guess };
+					make = !cache.GetAlternateLookup<ReadOnlySpan<byte>>().TryGetValue( key.Bytes, out part );
+					if ( make )
+					{
+						var stored = new PartKey( key.Bytes );
+						cache[stored] = part = new PipelinePart( stored, (uint)kind, shader, task ) { Guessed = guess };
+						IndexPart( shader, part );
+						if ( task != shader ) IndexPart( task, part );
+					}
 					if ( use ) part.Users++;
 
 					// A guess's part linked: the guess was right (counted once)
@@ -502,7 +550,7 @@ public sealed unsafe partial class Device
 				lock ( partLogLock ) System.IO.File.AppendAllText( partLog, line );
 			}
 
-			if ( part.Failed is GpuException gpuError ) throw new GpuException( $"{info.Name} ({kind}): {gpuError.Message}" );
+			if ( part.Failed is GpuException { IsDeviceLost: false } gpuError ) throw new GpuException( $"{info.Name} ({kind}): {gpuError.Message}" );
 			if ( part.Failed is { } error ) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw( error );
 			return part;
 		}
@@ -530,7 +578,7 @@ public sealed unsafe partial class Device
 		Exception failed = null;
 		try
 		{
-			made = MakeGraphicsWithShaders( info, kind, library: true, layout, null, 0, 0 );
+			made = MakeGraphicsWithShaders( info, kind, library: true, layout, 0 );
 			SetName( VkObjectType.Pipeline, made, $"{info.Name} ({kind})" );
 		}
 		catch ( Exception e )
@@ -539,9 +587,16 @@ public sealed unsafe partial class Device
 		}
 		finally
 		{
-			Interlocked.Add( ref partTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started );
-			Interlocked.Increment( ref partsMade );
-			if ( part.Guessed ) Interlocked.Increment( ref guessesMade );
+			lock ( partTiming )
+			{
+				if ( failed is not null ) partsFailed++;
+				else
+				{
+					partTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+					partsMade++;
+					if ( part.Guessed ) Interlocked.Increment( ref guessesMade );
+				}
+			}
 
 			lock ( partLock )
 			{
@@ -551,7 +606,12 @@ public sealed unsafe partial class Device
 				if ( failed is not null )
 				{
 					// A destroy may have dropped this entry already. Don't evict a new maker's entry.
-					if ( cache.TryGetValue( part.Key, out var cached ) && cached == part ) cache.Remove( part.Key );
+					if ( cache.TryGetValue( part.Key, out var cached ) && cached == part )
+					{
+						cache.Remove( part.Key );
+						UnindexPart( part.Shader, part );
+						UnindexPart( part.Task, part );
+					}
 					part.Dropped = true;
 				}
 
@@ -577,12 +637,26 @@ public sealed unsafe partial class Device
 			return;
 		}
 
-		if ( PipelinePartManifest.Write( kind, info, shader, sets ) is { } line ) partManifest.Use( line, shader );
+		if ( PipelinePartManifest.Write( kind, info, shader, sets ) is not { } line || !partManifest.Use( line, shader ) ) return;
+		if ( shader != 0 ) WriteSpirv( kind == PipelineParts.PreRasterization ? info.VertexShader : info.FragmentShader, shader );
 	}
 
-	PartKey VertexInputKey( in GraphicsPipelineInfo info )
+	Dictionary<PartKey, PipelinePart> WritePartKey( PipelineParts kind, in GraphicsPipelineInfo info, ulong layout,
+		ref PartKeyWriter key, out UInt128 shader, out UInt128 task )
 	{
-		var key = new PartKeyWriter( Vulkan.Vk.LibraryVertexInput );
+		shader = task = 0;
+		switch ( kind )
+		{
+			case PipelineParts.VertexInput: VertexInputKey( info, ref key ); return vertexInputParts;
+			case PipelineParts.PreRasterization: PreRasterizationKey( info, layout, ref key, out shader, out task ); return preRasterizationParts;
+			case PipelineParts.FragmentShader: FragmentKey( info, layout, ref key, out shader ); return fragmentParts;
+			case PipelineParts.FragmentOutput: OutputKey( info, ref key ); return outputParts;
+			default: throw new ArgumentOutOfRangeException( nameof( kind ) );
+		}
+	}
+
+	void VertexInputKey( in GraphicsPipelineInfo info, ref PartKeyWriter key )
+	{
 		key.Add( (int)info.Topology );
 		key.Add( info.VertexBuffers?.Length ?? 0 );
 		foreach ( var buffer in info.VertexBuffers ?? [] )
@@ -599,15 +673,12 @@ public sealed unsafe partial class Device
 			key.Add( (int)attribute.Format );
 			key.Add( attribute.Offset );
 		}
-
-		return key.Key();
 	}
 
 	// A shader part is keyed by its SPIR-V and what its layout's sets hold, not by handles: a module or layout made again
 	// with the same contents (another variant, the part manifest's replay) finds the part made
-	PartKey PreRasterizationKey( in GraphicsPipelineInfo info, ulong layout, out UInt128 shader, out UInt128 task )
+	void PreRasterizationKey( in GraphicsPipelineInfo info, ulong layout, ref PartKeyWriter key, out UInt128 shader, out UInt128 task )
 	{
-		var key = new PartKeyWriter( Vulkan.Vk.LibraryPreRasterization );
 		var mesh = info.MeshShader.IsValid;
 		key.Add( mesh );
 		shader = ShaderHash( mesh ? info.MeshShader : info.VertexShader );
@@ -631,26 +702,22 @@ public sealed unsafe partial class Device
 		key.Add( LayoutHash( layout ) );
 		key.Add( info.Wireframe );
 		key.Add( info.DepthClamp );
-		return key.Key();
 	}
 
 	bool UsesFragmentWave32( in GraphicsPipelineInfo info ) => info.FragmentWave32 && Capabilities.FragmentWave32;
 
-	PartKey FragmentKey( in GraphicsPipelineInfo info, ulong layout, out UInt128 shader )
+	void FragmentKey( in GraphicsPipelineInfo info, ulong layout, ref PartKeyWriter key, out UInt128 shader )
 	{
-		var key = new PartKeyWriter( Vulkan.Vk.LibraryFragmentShader );
 		shader = ShaderHash( info.FragmentShader );
 		key.Add( shader );
 		key.Add( info.FragmentShader.IsValid ? info.FragmentEntry ?? "main" : null );
 		key.Add( info.FragmentShader.IsValid ? info.FragmentConstants : null );
 		key.Add( info.FragmentShader.IsValid && UsesFragmentWave32( info ) );
 		key.Add( LayoutHash( layout ) );
-		return key.Key();
 	}
 
-	PartKey OutputKey( in GraphicsPipelineInfo info )
+	void OutputKey( in GraphicsPipelineInfo info, ref PartKeyWriter key )
 	{
-		var key = new PartKeyWriter( Vulkan.Vk.LibraryFragmentOutput );
 		var colors = info.ColorFormats ?? [];
 		key.Add( colors.Length );
 		for ( int i = 0; i < colors.Length; i++ )
@@ -666,7 +733,7 @@ public sealed unsafe partial class Device
 		key.Add( (int)VkFormatOf( info.DepthFormat ) );
 		key.Add( Math.Max( info.Samples, 1 ) );
 		key.Add( info.AlphaToCoverage );
-		return key.Key();
+		key.Add( info.SampleMask ?? uint.MaxValue );
 	}
 
 	/// <summary>A shader's SPIR-V hash; zero for none.</summary>
@@ -674,6 +741,32 @@ public sealed unsafe partial class Device
 
 	static BlendState BlendOf( in GraphicsPipelineInfo info, int target ) => info.Blend is { Length: > 0 } ? info.Blend[Math.Min( target, info.Blend.Length - 1 )] : BlendState.Opaque;
 	static uint WriteMaskOf( BlendState blend ) => blend.WriteMask == 0 ? Vulkan.Vk.ColorComponentAll : (uint)blend.WriteMask & Vulkan.Vk.ColorComponentAll;
+
+	ulong LinkInitial( LinkedParts parts, ulong layout, bool optimise )
+	{
+		var start = System.Diagnostics.Stopwatch.GetTimestamp();
+		try
+		{
+			var pipeline = Link( parts, layout, optimise );
+			var ticks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+			lock ( partTiming )
+			{
+				linkTicks += ticks;
+				linksMade++;
+				if ( optimise )
+				{
+					optimiseTicks += ticks;
+					optimisedMade++;
+				}
+			}
+			return pipeline;
+		}
+		catch
+		{
+			lock ( partTiming ) linksFailed++;
+			throw;
+		}
+	}
 
 	/// <summary>
 	/// Link the parts into a pipeline (three for a mesh pipeline, four otherwise): fast, or optimised as a whole (slow, but
@@ -687,37 +780,64 @@ public sealed unsafe partial class Device
 		libraries[count++] = parts.PreRasterization.Pipeline;
 		libraries[count++] = parts.Fragment.Pipeline;
 		libraries[count++] = parts.Output.Pipeline;
-		var formats = new GraphicsPipelineInfo { ColorFormats = parts.ColorFormats, DepthFormat = parts.DepthFormat, Name = parts.Name };
-		return MakeGraphics( formats, PipelineParts.None, library: false, layout, libraries, count, optimise ? Vulkan.Vk.PipelineCreateLinkTimeOptimization : 0 );
+		var colorFormats = parts.ColorFormats.AsSpan();
+		var formats = stackalloc VkFormat[colorFormats.Length];
+		for ( int i = 0; i < colorFormats.Length; i++ ) formats[i] = VkFormatOf( colorFormats[i] );
+		var depth = VkFormatOf( parts.DepthFormat );
+		var rendering = new VkPipelineRenderingCreateInfo
+		{
+			sType = VkStructureType.PipelineRenderingCreateInfo,
+			colorAttachmentCount = (uint)colorFormats.Length,
+			pColorAttachmentFormats = formats,
+			depthAttachmentFormat = depth,
+			stencilAttachmentFormat = parts.DepthFormat.HasStencil() ? depth : VkFormat.Undefined,
+		};
+		var linked = new VkPipelineLibraryCreateInfoKHR
+		{
+			sType = VkStructureType.PipelineLibraryCreateInfoKhr,
+			pNext = &rendering,
+			libraryCount = (uint)count,
+			pLibraries = libraries,
+		};
+		var create = new VkGraphicsPipelineCreateInfo
+		{
+			sType = VkStructureType.GraphicsPipelineCreateInfo,
+			pNext = &linked,
+			layout = layout,
+			basePipelineIndex = -1,
+			flags = optimise ? Vulkan.Vk.PipelineCreateLinkTimeOptimization : 0,
+		};
+		return CreateNativeGraphics( &create, parts.Name, linked: true );
 	}
 
 	/// <summary>
-	/// Make a graphics pipeline, or with <paramref name="library"/> the library of the <paramref name="parts"/> of one, from
-	/// <paramref name="info"/> and any <paramref name="libraries"/> given.
+	/// Make a whole graphics pipeline from <paramref name="info"/>.
 	/// </summary>
-	ulong MakeGraphics( in GraphicsPipelineInfo info, PipelineParts parts, bool library, ulong layout, ulong* libraries, int libraryCount, uint flags )
+	ulong MakeGraphics( in GraphicsPipelineInfo info, ulong layout, uint flags )
 	{
-		// One made whole waits while another thread makes one the driver sees as the same (WholeKey)
-		var whole = parts == PipelineParts.All && !library && libraryCount == 0;
-		var key = whole ? WholeKey( info, layout, flags ) : 0;
-		if ( whole ) EnterWhole( key );
+		var key = WholeKey( info, layout, flags );
+		if ( flags == 0 && Volatile.Read( ref wholeWarmCount ) != 0 && TakeWholeAhead( info, layout, key ) is var warm and not 0 ) return warm;
+		return MakeWholeNative( info, layout, flags, key );
+	}
+
+	ulong MakeWholeNative( in GraphicsPipelineInfo info, ulong layout, uint flags, ulong key )
+	{
+		EnterWhole( key );
 		try
 		{
-			// A shader isn't destroyed while a pipeline is made from it on another thread (Destroy( ShaderHandle ) waits)
-			var shaders = (parts & (PipelineParts.PreRasterization | PipelineParts.FragmentShader)) != 0;
-			if ( shaders ) shaderUse.EnterReadLock();
+			shaderUse.EnterReadLock();
 			try
 			{
-				return MakeGraphicsWithShaders( info, parts, library, layout, libraries, libraryCount, flags );
+				return MakeGraphicsWithShaders( info, PipelineParts.All, library: false, layout, flags );
 			}
 			finally
 			{
-				if ( shaders ) shaderUse.ExitReadLock();
+				shaderUse.ExitReadLock();
 			}
 		}
 		finally
 		{
-			if ( whole ) ExitWhole( key );
+			ExitWhole( key );
 		}
 	}
 
@@ -770,6 +890,7 @@ public sealed unsafe partial class Device
 		Add( flags );
 		Add( (ulong)info.Topology | (info.FragmentWave32 ? 1ul << 16 : 0) | (info.Wireframe ? 1ul << 17 : 0) | (info.DepthClamp ? 1ul << 18 : 0) | (info.AlphaToCoverage ? 1ul << 19 : 0) );
 		Add( ((ulong)(uint)info.Samples << 32) | (uint)info.DepthFormat );
+		Add( info.SampleMask ?? uint.MaxValue );
 		foreach ( var buffer in info.VertexBuffers ?? [] ) Add( ((ulong)(uint)buffer.Stride << 32) | (uint)buffer.StepRate );
 		foreach ( var attribute in info.Attributes ?? [] ) Add( (ulong)attribute.GetHashCode() );
 		foreach ( var format in info.ColorFormats ?? [] ) Add( (uint)format );
@@ -777,15 +898,26 @@ public sealed unsafe partial class Device
 		return h;
 	}
 
+	static bool SameWholeRecipe( in GraphicsPipelineInfo a, in GraphicsPipelineInfo b )
+		=> a.VertexShader == b.VertexShader && a.FragmentShader == b.FragmentShader && a.MeshShader == b.MeshShader && a.TaskShader == b.TaskShader
+			&& a.VertexEntry == b.VertexEntry && a.FragmentEntry == b.FragmentEntry && a.MeshEntry == b.MeshEntry && a.TaskEntry == b.TaskEntry
+			&& a.VertexConstants.AsSpan().SequenceEqual( b.VertexConstants ) && a.FragmentConstants.AsSpan().SequenceEqual( b.FragmentConstants )
+			&& a.MeshConstants.AsSpan().SequenceEqual( b.MeshConstants ) && a.TaskConstants.AsSpan().SequenceEqual( b.TaskConstants )
+			&& a.Topology == b.Topology && a.FragmentWave32 == b.FragmentWave32 && a.Wireframe == b.Wireframe && a.DepthClamp == b.DepthClamp
+			&& a.AlphaToCoverage == b.AlphaToCoverage && a.Samples == b.Samples && a.DepthFormat == b.DepthFormat
+			&& (a.SampleMask ?? uint.MaxValue) == (b.SampleMask ?? uint.MaxValue)
+			&& a.VertexBuffers.AsSpan().SequenceEqual( b.VertexBuffers ) && a.Attributes.AsSpan().SequenceEqual( b.Attributes )
+			&& a.ColorFormats.AsSpan().SequenceEqual( b.ColorFormats ) && a.Blend.AsSpan().SequenceEqual( b.Blend );
+
 	readonly ReaderWriterLockSlim shaderUse = new();
 
-	ulong MakeGraphicsWithShaders( in GraphicsPipelineInfo info, PipelineParts parts, bool library, ulong layout, ulong* libraries, int libraryCount, uint flags )
+	ulong MakeGraphicsWithShaders( in GraphicsPipelineInfo info, PipelineParts parts, bool library, ulong layout, uint flags )
 	{
-		using var strings = new NativeStrings();
 		var vertexInputPart = (parts & PipelineParts.VertexInput) != 0;
 		var preRasterizationPart = (parts & PipelineParts.PreRasterization) != 0;
 		var fragmentPart = (parts & PipelineParts.FragmentShader) != 0;
 		var outputPart = (parts & PipelineParts.FragmentOutput) != 0;
+		using var strings = preRasterizationPart || (fragmentPart && info.FragmentShader.IsValid) ? new NativeStrings() : null;
 
 		var stages = stackalloc VkPipelineShaderStageCreateInfo[3];
 		var specializations = stackalloc VkSpecializationInfo[3];
@@ -861,10 +993,12 @@ public sealed unsafe partial class Device
 			lineWidth = 1,
 		};
 
+		uint* sampleMask = stackalloc uint[2] { info.SampleMask ?? uint.MaxValue, uint.MaxValue };
 		var multisample = new VkPipelineMultisampleStateCreateInfo
 		{
 			sType = VkStructureType.PipelineMultisampleStateCreateInfo,
 			rasterizationSamples = (uint)Math.Max( info.Samples, 1 ),
+			pSampleMask = info.SampleMask.HasValue ? sampleMask : null,
 			alphaToCoverageEnable = info.AlphaToCoverage ? 1u : 0u,
 		};
 
@@ -892,8 +1026,8 @@ public sealed unsafe partial class Device
 
 		var colorFormats = info.ColorFormats ?? [];
 		var vkColorFormats = stackalloc VkFormat[Math.Max( colorFormats.Length, 1 )];
-		var blends = stackalloc VkPipelineColorBlendAttachmentState[Math.Max( colorFormats.Length, 1 )];
-		for ( int i = 0; i < colorFormats.Length; i++ )
+		var blends = stackalloc VkPipelineColorBlendAttachmentState[outputPart ? Math.Max( colorFormats.Length, 1 ) : 0];
+		for ( int i = 0; outputPart && i < colorFormats.Length; i++ )
 		{
 			vkColorFormats[i] = VkFormatOf( colorFormats[i] );
 			var blend = BlendOf( info, i );
@@ -945,40 +1079,25 @@ public sealed unsafe partial class Device
 
 		var dynamic = new VkPipelineDynamicStateCreateInfo { sType = VkStructureType.PipelineDynamicStateCreateInfo, dynamicStateCount = dynamicCount, pDynamicStates = dynamicStates };
 
-		// Formats belong to the output part; the shader parts render to whatever it says. A link of parts gives its output
-		// part's again: the state is the part's, and a link without them says it renders to nothing
-		var linking = libraryCount > 0 && !library;
-		var formats = outputPart || linking;
-		var depthFormat = formats ? VkFormatOf( info.DepthFormat ) : VkFormat.Undefined;
+		// Formats belong to the output part; shader parts render to whatever the output part says.
+		var depthFormat = outputPart ? VkFormatOf( info.DepthFormat ) : VkFormat.Undefined;
 		var rendering = new VkPipelineRenderingCreateInfo
 		{
 			sType = VkStructureType.PipelineRenderingCreateInfo,
-			colorAttachmentCount = formats ? (uint)colorFormats.Length : 0,
+			colorAttachmentCount = outputPart ? (uint)colorFormats.Length : 0,
 			pColorAttachmentFormats = vkColorFormats,
 			depthAttachmentFormat = depthFormat,
-			stencilAttachmentFormat = formats && info.DepthFormat.HasStencil() ? depthFormat : VkFormat.Undefined,
+			stencilAttachmentFormat = outputPart && info.DepthFormat.HasStencil() ? depthFormat : VkFormat.Undefined,
 		};
 
 		var libraryParts = new VkGraphicsPipelineLibraryCreateInfoEXT { sType = VkStructureType.GraphicsPipelineLibraryCreateInfoExt, flags = (uint)parts };
-		var linked = new VkPipelineLibraryCreateInfoKHR { sType = VkStructureType.PipelineLibraryCreateInfoKhr, libraryCount = (uint)libraryCount, pLibraries = libraries };
-		void* next = null;
-		if ( parts != PipelineParts.None || linking )
-		{
-			rendering.pNext = next;
-			next = &rendering;
-		}
+		void* next = &rendering;
 
 		if ( library )
 		{
 			libraryParts.pNext = next;
 			next = &libraryParts;
 			flags |= Vulkan.Vk.PipelineCreateLibrary | Vulkan.Vk.PipelineCreateRetainLinkTimeOptimizationInfo;
-		}
-
-		if ( libraryCount > 0 )
-		{
-			linked.pNext = next;
-			next = &linked;
 		}
 
 		var create = new VkGraphicsPipelineCreateInfo
@@ -995,13 +1114,19 @@ public sealed unsafe partial class Device
 			pDepthStencilState = fragmentPart ? &depthStencil : null,
 			pColorBlendState = outputPart ? &colorBlend : null,
 			pDynamicState = dynamicCount > 0 ? &dynamic : null,
-			layout = preRasterizationPart || fragmentPart || libraryCount > 0 ? layout : 0,
+			layout = preRasterizationPart || fragmentPart ? layout : 0,
 			basePipelineIndex = -1,
 			flags = flags,
 		};
 
+		return CreateNativeGraphics( &create, info.Name, linked: false );
+	}
+
+	ulong CreateNativeGraphics( VkGraphicsPipelineCreateInfo* create, string name, bool linked )
+	{
 		ulong pipeline;
-		using ( Enter( "vkCreateGraphicsPipelines" ) ) using ( InCall( libraryCount > 0 ? "vkCreateGraphicsPipelines (link libraries)"u8 : "vkCreateGraphicsPipelines"u8, info.Name ) ) Vk.vkCreateGraphicsPipelines( Vk.Device, pipelineCache, 1, &create, null, &pipeline ).Check( $"vkCreateGraphicsPipelines ({info.Name ?? "link"})" );
+		using ( Enter( "vkCreateGraphicsPipelines" ) ) using ( InCall( linked ? "vkCreateGraphicsPipelines (link libraries)"u8 : "vkCreateGraphicsPipelines"u8, name ) )
+			Check( Vk.vkCreateGraphicsPipelines( Vk.Device, pipelineCache, 1, create, null, &pipeline ), $"vkCreateGraphicsPipelines ({name ?? "link"})" );
 		return pipeline;
 	}
 
@@ -1044,7 +1169,7 @@ public sealed unsafe partial class Device
 	ulong MakeWholeAtOnce( in GraphicsPipelineInfo info, ulong layout )
 	{
 		var started = System.Diagnostics.Stopwatch.GetTimestamp();
-		var pipeline = MakeGraphics( info, PipelineParts.All, library: false, layout, null, 0, 0 );
+		var pipeline = MakeGraphics( info, layout, 0 );
 		Interlocked.Add( ref wholeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started );
 		Interlocked.Increment( ref wholeMade );
 		return pipeline;
@@ -1072,19 +1197,80 @@ public sealed unsafe partial class Device
 	/// </summary>
 	internal bool OptimisesLinks { get; set; } = optimiseLinksByDefault;
 
-	void QueueOptimise( PipelineHandle handle, LinkedParts parts, ulong layout )
+	SharedPipelineLink AcquireLink( LinkedParts parts, ulong layout, bool optimised )
+	{
+		var key = new PipelineLinkKey( parts.VertexInput, parts.PreRasterization, parts.Fragment, parts.Output, layout, optimised );
+		SharedPipelineLink link;
+		lock ( partLock )
+		{
+			if ( sharedLinks.TryGetValue( key, out link ) )
+			{
+				ReleaseParts( parts );
+				link.Users++;
+				while ( !link.Ready ) Monitor.Wait( partLock );
+				if ( link.Failure is { } failure ) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw( failure );
+				return link;
+			}
+			sharedLinks.Add( key, link = new SharedPipelineLink( key, parts ) );
+		}
+
+		ulong pipeline = 0;
+		try
+		{
+			pipeline = LinkInitial( parts, layout, optimised );
+			SetName( VkObjectType.Pipeline, pipeline, parts.Name );
+		}
+		catch ( Exception failure )
+		{
+			if ( pipeline != 0 ) Vk.vkDestroyPipeline( Vk.Device, pipeline, null );
+			lock ( partLock )
+			{
+				sharedLinks.Remove( key );
+				ReleaseParts( parts );
+				link.Failure = failure;
+				link.Ready = true;
+				Monitor.PulseAll( partLock );
+			}
+			throw;
+		}
+
+		lock ( partLock )
+		{
+			link.Pipeline = pipeline;
+			link.Ready = true;
+			Monitor.PulseAll( partLock );
+		}
+		if ( !optimised ) QueueOptimise( link );
+		return link;
+	}
+
+	void ReleaseLink( SharedPipelineLink link )
+	{
+		lock ( partLock )
+		{
+			if ( --link.Users != 0 ) return;
+			sharedLinks.Remove( link.Key );
+			Defer( () =>
+			{
+				Vk.vkDestroyPipeline( Vk.Device, link.Pipeline, null );
+				ReleaseParts( link.Parts );
+			} );
+		}
+	}
+
+	void QueueOptimise( SharedPipelineLink link )
 	{
 		if ( !OptimisesLinks ) return;
-		lock ( partLock ) Use( parts );
+		lock ( partLock ) Use( link.Parts );
 		lock ( optimiseQueue )
 		{
 			if ( stopOptimising )
 			{
-				lock ( partLock ) ReleaseParts( parts );
+				ReleaseParts( link.Parts );
 				return;
 			}
 
-			optimiseQueue.Enqueue( (handle, parts, layout) );
+			optimiseQueue.Enqueue( link );
 			if ( optimisers is null )
 			{
 				// Few, and at the lowest priority: they compete with the work making first frames, not the frame
@@ -1108,7 +1294,7 @@ public sealed unsafe partial class Device
 
 		while ( true )
 		{
-			(PipelineHandle Handle, LinkedParts Parts, ulong Layout) job;
+			SharedPipelineLink job;
 			lock ( optimiseQueue )
 			{
 				while ( optimiseQueue.Count == 0 && !stopOptimising ) Monitor.Wait( optimiseQueue );
@@ -1121,31 +1307,43 @@ public sealed unsafe partial class Device
 			var started = System.Diagnostics.Stopwatch.GetTimestamp();
 			try
 			{
-				using ( Zone( ZonePipeline ) ) made = Link( job.Parts, job.Layout, optimise: true );
-				SetName( VkObjectType.Pipeline, made, job.Parts.Name );
+				if ( Volatile.Read( ref job.Users ) != 0 )
+				{
+					using ( Zone( ZonePipeline ) ) made = Link( job.Parts, job.Key.Layout, optimise: true );
+					SetName( VkObjectType.Pipeline, made, job.Parts.Name );
+				}
+				else
+				{
+					lock ( partTiming ) optimisesCancelled++;
+				}
 			}
 			catch ( GpuException e )
 			{
+				lock ( partTiming ) optimisesFailed++;
 				// The fast link stays
 				message?.Invoke( new DeviceMessage( MessageSeverity.Warning, "Borealis.Gpu.OptimisedLinkFailed", $"{job.Parts.Name}: {e.Message}; its fast link stays" ) );
 			}
 
-			Interlocked.Add( ref optimiseTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started );
+			var ticks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
 
 			lock ( partLock )
 			{
-				if ( made != 0 && Pipelines.IsAlive( job.Handle.Index, job.Handle.Generation ) )
+				if ( made != 0 && job.Users != 0 )
 				{
 					// Lists recording now may have bound the fast one: it goes with this frame's garbage
-					ref var record = ref Pipelines.Get( job.Handle.Index, job.Handle.Generation );
-					var fast = record.Pipeline;
-					Volatile.Write( ref record.Pipeline, made );
-					record.Optimised = true;
+					var fast = job.Pipeline;
+					Volatile.Write( ref job.Pipeline, made );
+					job.Optimised = true;
 					Defer( () => Vk.vkDestroyPipeline( Vk.Device, fast, null ) );
-					Interlocked.Increment( ref optimisedMade );
+					lock ( partTiming )
+					{
+						optimiseTicks += ticks;
+						optimisedMade++;
+					}
 				}
 				else if ( made != 0 )
 				{
+					lock ( partTiming ) optimisesCancelled++;
 					// Destroyed while it was made: nothing ever bound this one
 					Vk.vkDestroyPipeline( Vk.Device, made, null );
 				}
@@ -1178,7 +1376,11 @@ public sealed unsafe partial class Device
 		{
 			lock ( partLock )
 			{
-				while ( optimiseQueue.TryDequeue( out var job ) ) ReleaseParts( job.Parts );
+				while ( optimiseQueue.TryDequeue( out var job ) )
+				{
+					lock ( partTiming ) optimisesCancelled++;
+					ReleaseParts( job.Parts );
+				}
 			}
 
 			optimising = 0;
@@ -1225,7 +1427,7 @@ public sealed unsafe partial class Device
 	readonly Dictionary<UInt128, int> modulesAlive = new();
 
 	/// <summary>A module was made: the first alive with its SPIR-V queues the part manifest's parts for it.</summary>
-	void ShaderMade( ShaderHandle shader, UInt128 hash )
+	void ShaderMade( ShaderHandle shader, UInt128 hash, ReadOnlySpan<byte> spirv )
 	{
 		int alive;
 		lock ( partLock )
@@ -1234,7 +1436,7 @@ public sealed unsafe partial class Device
 			modulesAlive[hash] = ++alive;
 		}
 
-		if ( alive == 1 ) QueueRecordedParts( shader, hash );
+		if ( alive == 1 ) QueueRecordedParts( shader, hash, spirv );
 	}
 
 	/// <summary>
@@ -1251,54 +1453,74 @@ public sealed unsafe partial class Device
 		}
 
 		modulesAlive.Remove( shader );
-		Drop( preRasterizationParts, shader );
-		Drop( fragmentParts, shader );
-	}
-
-	void Drop( Dictionary<PartKey, PipelinePart> cache, UInt128 shader )
-	{
-		List<PipelinePart> dropped = null;
-		foreach ( var part in cache.Values )
+		if ( !partsByShader.Remove( shader, out var dropped ) ) return;
+		foreach ( var part in dropped )
 		{
-			if ( part.Shader == shader || part.Task == shader ) (dropped ??= new()).Add( part );
-		}
-
-		foreach ( var part in dropped ?? [] )
-		{
+			var cache = part.Kind == (uint)PipelineParts.PreRasterization ? preRasterizationParts : fragmentParts;
 			cache.Remove( part.Key );
+			UnindexPart( part.Shader, part );
+			UnindexPart( part.Task, part );
 			part.Dropped = true;
 			if ( part.Users == 0 && part.Ready ) DestroyPart( part );
 		}
 	}
 
+	void IndexPart( UInt128 shader, PipelinePart part )
+	{
+		if ( shader == 0 ) return;
+		if ( !partsByShader.TryGetValue( shader, out var parts ) ) partsByShader.Add( shader, parts = new() );
+		parts.Add( part );
+	}
+
+	void UnindexPart( UInt128 shader, PipelinePart part )
+	{
+		if ( shader == 0 || !partsByShader.TryGetValue( shader, out var parts ) ) return;
+		parts.Remove( part );
+		if ( parts.Count == 0 ) partsByShader.Remove( shader );
+	}
+
 	/// <summary>At shutdown, after the pipelines: every part still alive.</summary>
-	void DestroyParts( List<PipelineRecord> pipelines )
+	void DestroyParts()
 	{
 		StopBuilding();
 		StopOptimising();
 		DestroyComputeAhead();
+		DestroyWholeWarm();
 		var alive = new HashSet<PipelinePart>();
 		foreach ( var cache in (ReadOnlySpan<Dictionary<PartKey, PipelinePart>>)[vertexInputParts, preRasterizationParts, fragmentParts, outputParts] )
 		{
 			alive.UnionWith( cache.Values );
 			cache.Clear();
 		}
+		partsByShader.Clear();
 
-		foreach ( var record in pipelines )
+		foreach ( var link in sharedLinks.Values )
 		{
-			if ( record.Parts is not { } parts ) continue;
+			Vk.vkDestroyPipeline( Vk.Device, link.Pipeline, null );
+			var parts = link.Parts;
 			if ( parts.VertexInput is not null ) alive.Add( parts.VertexInput );
 			alive.Add( parts.PreRasterization );
 			alive.Add( parts.Fragment );
 			alive.Add( parts.Output );
 		}
+		sharedLinks.Clear();
 
 		foreach ( var part in alive ) DestroyPart( part );
 	}
 }
 
 /// <summary>What pipeline libraries made (<see cref="Device.PipelineLibraryCreation"/>).</summary>
-public readonly record struct PipelineLibraryStats( int Parts, double PartMs, int Links, double LinkMs, int Optimised, double OptimiseMs, int Pending );
+public readonly record struct PipelineLibraryStats( int Parts, double PartMs, int Links, double LinkMs, int Optimised, double OptimiseMs, int Pending )
+{
+	/// <summary>Native part creation attempts that failed.</summary>
+	public int PartsFailed { get; init; }
+	/// <summary>Initial links that failed.</summary>
+	public int LinksFailed { get; init; }
+	/// <summary>Background optimized links that failed.</summary>
+	public int OptimisesFailed { get; init; }
+	/// <summary>Background links skipped or discarded when their pipeline no longer had an owner.</summary>
+	public int OptimisesCancelled { get; init; }
+}
 
 /// <summary>Parts made from guesses (<see cref="Device.PartGuesses"/>) and how many of them a pipeline linked.</summary>
 public readonly record struct PartGuessStats( int Made, int Used )

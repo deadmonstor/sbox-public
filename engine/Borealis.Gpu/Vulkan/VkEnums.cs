@@ -60,9 +60,11 @@ internal enum VkStructureType
 	PipelineLayoutCreateInfo = 30,
 	SamplerCreateInfo = 31,
 	DescriptorSetLayoutCreateInfo = 32,
+	DescriptorSetLayoutSupport = 1000168001,
 	DescriptorPoolCreateInfo = 33,
 	DescriptorSetAllocateInfo = 34,
 	WriteDescriptorSet = 35,
+	CopyDescriptorSet = 36,
 	CommandPoolCreateInfo = 39,
 	CommandBufferAllocateInfo = 40,
 	CommandBufferBeginInfo = 42,
@@ -71,6 +73,8 @@ internal enum VkStructureType
 	PhysicalDeviceVulkan13Features = 53,
 	SwapchainCreateInfoKhr = 1000001000,
 	PresentInfoKhr = 1000001001,
+	PhysicalDeviceSwapchainMaintenance1Features = 1000275000,
+	SwapchainPresentFenceInfo = 1000275001,
 	XlibSurfaceCreateInfoKhr = 1000004000,
 	WaylandSurfaceCreateInfoKhr = 1000006000,
 	Win32SurfaceCreateInfoKhr = 1000009000,
@@ -160,6 +164,7 @@ internal enum VkFormat
 	R32G32B32Uint = 104,
 	R32G32B32Sfloat = 106,
 	R32G32B32A32Uint = 107,
+	R32G32B32A32Sint = 108,
 	R32G32B32A32Sfloat = 109,
 	B10G11R11UfloatPack32 = 122,
 	D16Unorm = 124,
@@ -364,6 +369,7 @@ internal static class Vk
 	// VkDescriptorSetLayoutCreateFlagBits, VkDescriptorPoolCreateFlagBits
 	public const uint SetLayoutPushDescriptor = 0x1;
 	public const uint SetLayoutUpdateAfterBindPool = 0x2;
+	public const uint PoolFreeDescriptorSet = 0x1;
 	public const uint PoolUpdateAfterBind = 0x2;
 
 	// VkCommandPoolCreateFlagBits, VkCommandBufferUsageFlagBits

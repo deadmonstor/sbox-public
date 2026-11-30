@@ -48,10 +48,12 @@ internal sealed class PipelinePartManifest
 	readonly int run;
 
 	// Each line (without its run) and the run that last used it; lines read back not yet made, by shader hash
-	readonly Dictionary<string, int> lines = new( StringComparer.Ordinal );
+	readonly record struct Retained( int Used, UInt128 Shader, bool Earlier );
+	readonly Dictionary<string, Retained> lines = new( StringComparer.Ordinal );
+	readonly PriorityQueue<string, (int Used, int Rank)> eviction = new();
 	readonly Dictionary<UInt128, List<Entry>> byShader = new();
 	readonly List<Entry> unshaded = new();
-	readonly HashSet<UInt128> earlierShaders = new();
+	readonly Dictionary<UInt128, int> earlierShaders = new();
 	bool dirty;
 
 	// Lines in the order this run first linked their parts
@@ -83,13 +85,14 @@ internal sealed class PipelinePartManifest
 					continue;
 				}
 
-				lines[line] = used;
+				lines[line] = new Retained( used, entry.Shader, true );
+				eviction.Enqueue( line, (used, -entry.Rank) );
 				if ( entry.Shader == 0 ) unshaded.Add( entry );
 				else
 				{
 					if ( !byShader.TryGetValue( entry.Shader, out var list ) ) byShader[entry.Shader] = list = new();
 					list.Add( entry );
-					earlierShaders.Add( entry.Shader );
+					earlierShaders[entry.Shader] = earlierShaders.GetValueOrDefault( entry.Shader ) + 1;
 				}
 
 				Loaded++;
@@ -99,6 +102,7 @@ internal sealed class PipelinePartManifest
 		{
 			// An unreadable file is an empty one
 			lines.Clear();
+			eviction.Clear();
 			byShader.Clear();
 			unshaded.Clear();
 			earlierShaders.Clear();
@@ -153,41 +157,63 @@ internal sealed class PipelinePartManifest
 	/// <summary>Whether an earlier run recorded parts made from a shader with this SPIR-V hash.</summary>
 	public bool Has( UInt128 shader )
 	{
-		lock ( gate ) return earlierShaders.Contains( shader );
+		lock ( gate ) return earlierShaders.ContainsKey( shader );
 	}
 
 	/// <summary>A pipeline linked a part described by <paramref name="line"/> (<see cref="Describe"/>'s form): kept for the next run.</summary>
-	public void Use( string line, UInt128 shader )
+	public bool Use( string line, UInt128 shader )
 	{
 		lock ( gate )
 		{
-			if ( lines.TryGetValue( line, out var used ) )
+			if ( lines.TryGetValue( line, out var record ) )
 			{
-				if ( used == run ) return;
-				lines[line] = run;
+				if ( record.Used == run ) return true;
+				lines[line] = record with { Used = run };
 				linked.Add( line );
 				dirty = true;
-				return;
+				return true;
 			}
 
-			if ( lines.Count >= MaxEntries ) return;
-			lines[line] = run;
+			while ( lines.Count >= MaxEntries )
+			{
+				if ( !eviction.TryDequeue( out var oldest, out _ ) ) return false;
+				if ( lines.TryGetValue( oldest, out var old ) && old.Used != run ) DropLocked( oldest );
+			}
+
+			lines[line] = new Retained( run, shader, false );
 			linked.Add( line );
 			dirty = true;
 			Recorded++;
+			return true;
 		}
 	}
 
 	/// <summary>Forget a line: its part failed to make.</summary>
-	public void Drop( string line )
+	public bool Drop( string line )
 	{
-		lock ( gate )
+		lock ( gate ) return DropLocked( line );
+	}
+
+	bool DropLocked( string line )
+	{
+		if ( !lines.Remove( line, out var record ) ) return false;
+		var exhausted = false;
+		if ( record.Used == run ) linked.Remove( line );
+		if ( record.Earlier && record.Shader != 0 )
 		{
-			if ( !lines.Remove( line ) ) return;
-			linked.Remove( line );
-			dirty = true;
-			Dropped++;
+			var remaining = earlierShaders[record.Shader] - 1;
+			if ( remaining == 0 ) exhausted = earlierShaders.Remove( record.Shader );
+			else earlierShaders[record.Shader] = remaining;
+
+			if ( byShader.TryGetValue( record.Shader, out var pending ) )
+			{
+				pending.RemoveAll( e => e.Line == line );
+				if ( pending.Count == 0 ) byShader.Remove( record.Shader );
+			}
 		}
+		dirty = true;
+		Dropped++;
+		return exhausted;
 	}
 
 	/// <summary>Write the file if anything changed since it was read or last written; false when nothing was written.</summary>
@@ -199,9 +225,9 @@ internal sealed class PipelinePartManifest
 			if ( !dirty ) return false;
 			snapshot = new List<string>( lines.Count + 1 ) { $"{Header}\t{run.ToString( CultureInfo.InvariantCulture )}" };
 			foreach ( var line in linked ) snapshot.Add( $"{run.ToString( CultureInfo.InvariantCulture )}\t{line}" );
-			foreach ( var (line, used) in lines )
+			foreach ( var (line, record) in lines )
 			{
-				if ( used != run ) snapshot.Add( $"{used.ToString( CultureInfo.InvariantCulture )}\t{line}" );
+				if ( record.Used != run ) snapshot.Add( $"{record.Used.ToString( CultureInfo.InvariantCulture )}\t{line}" );
 			}
 			dirty = false;
 		}
@@ -273,6 +299,7 @@ internal sealed class PipelinePartManifest
 				}
 
 				b.Append( '\t' ).Append( N( (int)info.DepthFormat ) ).Append( '\t' ).Append( N( Math.Max( info.Samples, 1 ) ) ).Append( '\t' ).Append( info.AlphaToCoverage ? '1' : '0' );
+				if ( info.SampleMask is { } mask && mask != uint.MaxValue ) b.Append( '\t' ).Append( mask.ToString( CultureInfo.InvariantCulture ) );
 				break;
 
 			default:
@@ -382,10 +409,15 @@ internal sealed class PipelinePartManifest
 					return true;
 				}
 
-			case "O" when p.Length == 5:
+			case "O" when p.Length is 5 or 6:
 				{
 					if ( !List( p[1], 9, out var targets ) || !Int( p[2], out var depth ) || !Int( p[3], out var samples ) || !Flag( p[4], out var coverage ) ) return false;
 					if ( !Enum.IsDefined( (Format)depth ) || samples is not (1 or 2 or 4 or 8) ) return false;
+					if ( p.Length == 6 )
+					{
+						if ( !uint.TryParse( p[5], NumberStyles.None, CultureInfo.InvariantCulture, out var mask ) ) return false;
+						info.SampleMask = mask;
+					}
 					var colors = new Format[targets.Count];
 					var blends = new BlendState[targets.Count];
 					for ( int i = 0; i < targets.Count; i++ )
@@ -458,12 +490,14 @@ internal sealed class PipelinePartManifest
 		if ( parts.Length > ShaderAbi.BindlessSet ) return false;
 		for ( int s = 0; s < parts.Length; s++ )
 		{
-			if ( !List( parts[s], 4, out var slots ) ) return false;
+			if ( !List( parts[s], 4, out var slots ) || slots.Count > 1024 ) return false;
 			sets[s] = new BindingSlot[slots.Count];
+			var bindings = new HashSet<int>();
 			for ( int i = 0; i < slots.Count; i++ )
 			{
 				var v = slots[i];
-				if ( v[0] < 0 || !Enum.IsDefined( (BindingType)v[1] ) || v[3] < 0 ) return false;
+				const ShaderStages Stages = ShaderStages.All | ShaderStages.Task | ShaderStages.Mesh;
+				if ( v[0] < 0 || !bindings.Add( v[0] ) || !Enum.IsDefined( (BindingType)v[1] ) || v[2] == 0 || (v[2] & ~(int)Stages) != 0 || v[3] < 0 ) return false;
 				sets[s][i] = new BindingSlot( v[0], (BindingType)v[1], (ShaderStages)v[2], v[3] );
 			}
 		}

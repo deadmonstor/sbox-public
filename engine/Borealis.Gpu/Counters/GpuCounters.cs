@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace Borealis.Gpu;
@@ -90,6 +92,7 @@ public sealed unsafe class GpuCounters
 		],
 	};
 
+	readonly Device device;
 	readonly nint context;
 	readonly object gate = new();
 	readonly int[] enabled;
@@ -104,7 +107,9 @@ public sealed unsafe class GpuCounters
 	/// A counter made of GPA's raw shader counters (exposed with hardware counters on): each event summed over every
 	/// workgroup processor (<c>SQWGP0_..SQWGPn_</c>), then put together with the GPU's busy cycles.
 	/// </summary>
-	internal sealed record Composite( string Name, GpuCounterUnit Unit, string Description, string[] Events, Func<double[], double, GpuCounters, double> Value )
+	internal delegate double CompositeValue( ReadOnlySpan<double> events, double busyCycles, GpuCounters gpu );
+
+	internal sealed record Composite( string Name, GpuCounterUnit Unit, string Description, string[] Events, CompositeValue Value )
 	{
 		static readonly System.Text.RegularExpressions.Regex Instance = new( @"^SQWGP(\d+)_(.+)$" );
 
@@ -173,6 +178,7 @@ public sealed unsafe class GpuCounters
 
 	internal GpuCounters( Device device, nint context, string selection, Action<string> note )
 	{
+		this.device = device;
 		this.context = context;
 		this.note = note;
 
@@ -308,6 +314,8 @@ public sealed unsafe class GpuCounters
 	}
 
 	// Sampling: one GPA session at a time records, a frame per pass; ended sessions wait for the GPU
+	readonly record struct ScopeKey( object View, int Segment, string List, int Index, string Name );
+
 	sealed class Session
 	{
 		public nint Id;
@@ -315,35 +323,54 @@ public sealed unsafe class GpuCounters
 		public int EndTries;
 		public int FramesWaiting;
 		public bool Broken;
-		public readonly Dictionary<(string, int), uint> Samples = new();
-		public readonly Dictionary<string, int> Occurrences = new();
+		public int Unsubmitted;
+		public ulong LastSubmission;
+		public readonly Dictionary<ScopeKey, uint> Samples = new();
+		public readonly HashSet<(ScopeKey Scope, int Pass)> Seen = new();
 		public readonly List<int> SampledPerPass = new();
 	}
 
 	Session recording;
 	readonly List<Session> waiting = new();
 	int sessionsToStart;
-	readonly Dictionary<(string Name, int Occurrence), (double[] Sum, int Count)> totals = new();
+	int decoding;
+	readonly object resultsGate = new();
+	int decoded;
 
-	/// <summary>Samples taken and read back since the last <see cref="Capture"/>; samples given up (the work changed between passes, or the GPU never finished it).</summary>
-	public (int Done, int Failed) Sessions { get; private set; }
+	[InlineArray( 4 )]
+	struct Readbacks
+	{
+		(Session Session, ulong[] Data) first;
+	}
+	readonly Dictionary<ScopeKey, (double[] Sum, int Count)> totals = new();
+
+	(int Done, int Failed) sessions;
+	/// <summary>Completed captures and failed sessions since the last <see cref="Capture"/>.</summary>
+	public (int Done, int Failed) Sessions { get { lock ( gate ) return sessions; } }
 
 	/// <summary>Whether a capture is still sampling or waiting for results.</summary>
 	public bool Capturing
 	{
-		get { lock ( gate ) return sessionsToStart > 0 || recording is not null || waiting.Count > 0; }
+		get { lock ( gate ) return sessionsToStart > 0 || recording is not null || waiting.Count > 0 || decoding != 0; }
 	}
 
 	/// <summary>
 	/// Forget earlier results and sample <paramref name="samples"/> times, each over <see cref="PassCount"/> frames, starting
 	/// at the next frame. <see cref="Capturing"/> goes false once they're all read.
+	/// Stop or finish any current capture before starting another.
 	/// </summary>
 	public void Capture( int samples )
 	{
 		lock ( gate )
 		{
-			totals.Clear();
-			Sessions = default;
+			if ( sessionsToStart != 0 || recording is not null || waiting.Count != 0 || decoding != 0 )
+				throw new InvalidOperationException( "A GPU counter capture is still active" );
+			lock ( resultsGate )
+			{
+				totals.Clear();
+				decoded = 0;
+			}
+			sessions = default;
 			sessionsToStart = Math.Max( 1, samples );
 		}
 	}
@@ -363,25 +390,44 @@ public sealed unsafe class GpuCounters
 	{
 		get
 		{
-			lock ( gate ) return GpuCounterResults.Build( Counters, totals.Select( t => (t.Key.Name, t.Key.Occurrence, t.Value.Sum, t.Value.Count) ), Sessions.Done );
+			lock ( resultsGate )
+				return GpuCounterResults.Build( Counters, totals.OrderBy( t => t.Key.Segment ).ThenBy( t => t.Key.List, StringComparer.Ordinal ).ThenBy( t => t.Key.Index )
+					.GroupBy( t => t.Key.Name ).SelectMany( scopes => scopes.Select( ( t, i ) => (scopes.Key, i, t.Value.Sum, t.Value.Count) ) ), decoded );
 		}
 	}
 
 	/// <summary>A frame starts (the pass timer's <c>BeginFrame</c>): move to the next pass, end and read sessions.</summary>
 	public void BeginFrame()
 	{
+		Readbacks ready = default;
+		int count;
 		lock ( gate )
 		{
-			ReadWaiting();
+			count = ReadWaiting( ref ready );
+			decoding += count;
 
 			if ( recording is { } r )
 			{
 				if ( r.Pass < PassCount ) r.Pass++;
-				r.Occurrences.Clear();
-				if ( r.Pass >= PassCount ) TryEnd( r );
+				if ( r.Pass >= PassCount || r.Broken ) TryEnd( r );
 			}
 
 			if ( recording is null && sessionsToStart > 0 && waiting.Count < 4 ) StartSession();
+		}
+
+		var done = 0;
+		try
+		{
+			for ( ; done < count; done++ ) Decode( ready[done].Session, ready[done].Data );
+		}
+		finally
+		{
+			for ( int i = 0; i < count; i++ ) ArrayPool<ulong>.Shared.Return( ready[i].Data );
+			lock ( gate )
+			{
+				decoding -= count;
+				sessions = sessions with { Done = sessions.Done + done };
+			}
 		}
 	}
 
@@ -411,17 +457,21 @@ public sealed unsafe class GpuCounters
 
 	void Fail( string why )
 	{
-		Sessions = Sessions with { Failed = Sessions.Failed + 1 };
-		if ( Sessions.Failed <= 3 ) note?.Invoke( why );
-		if ( Sessions.Failed >= 8 && Sessions.Done == 0 ) sessionsToStart = 0;
+		sessions = sessions with { Failed = sessions.Failed + 1 };
+		if ( sessions.Failed <= 3 ) note?.Invoke( why );
+		if ( sessions.Failed >= 8 && sessions.Done == 0 ) sessionsToStart = 0;
 	}
 
 	void TryEnd( Session r )
 	{
+		if ( r.Unsubmitted != 0 ) return;
+
 		// Every pass must have sampled the same scopes, or GPA can't put a sample's counters together
 		var consistent = !r.Broken && r.SampledPerPass.Count == PassCount && r.SampledPerPass.All( n => n == r.Samples.Count );
 		if ( !consistent )
 		{
+			// GPA owns queries used by the surviving lists of this session.
+			if ( !Finished( r ) ) return;
 			Gpa.AbortSession( r.Id );
 			Gpa.DeleteSession( r.Id );
 			recording = null;
@@ -437,22 +487,24 @@ public sealed unsafe class GpuCounters
 			return;
 		}
 
-		// Lists of the last pass still recording: try again next frame, a few times
-		if ( ++r.EndTries < 8 ) return;
+		// On a permanent error, keep any query pools until the lists that could write them have completed.
+		if ( ++r.EndTries < 8 || !Finished( r ) ) return;
 		Gpa.AbortSession( r.Id );
 		Gpa.DeleteSession( r.Id );
 		recording = null;
 		Fail( $"GpaEndSession failed: {Gpa.Status( status )}" );
 	}
 
-	void ReadWaiting()
+	bool Finished( Session session ) => session.LastSubmission == 0 || device.QueueFor( QueueType.Graphics ).CompletedSeen >= session.LastSubmission;
+
+	int ReadWaiting( ref Readbacks ready )
 	{
+		var count = 0;
 		for ( int i = waiting.Count - 1; i >= 0; i-- )
 		{
 			var s = waiting[i];
-			// Not ready yet, or never: a list of the sample's that was never submitted
 			var status = Gpa.IsSessionComplete( s.Id );
-			if ( status != Gpa.Ok && ++s.FramesWaiting < 600 ) continue;
+			if ( status != Gpa.Ok && (++s.FramesWaiting < 600 || !Finished( s )) ) continue;
 
 			waiting.RemoveAt( i );
 			if ( status != Gpa.Ok )
@@ -462,37 +514,63 @@ public sealed unsafe class GpuCounters
 				continue;
 			}
 
-			Read( s );
+			if ( ReadNative( s ) is { } values ) ready[count++] = (s, values);
 			Gpa.DeleteSession( s.Id );
 		}
+
+		return count;
 	}
 
-	void Read( Session s )
+	ulong[] ReadNative( Session s )
 	{
-		var values = new ulong[enabled.Length];
-		var raw = new double[enabled.Length];
-		var size = (nuint)(enabled.Length * sizeof( ulong ));
-		var read = 0;
-		foreach ( var (key, sample) in s.Samples )
+		if ( s.Samples.Count == 0 )
 		{
-			nuint needed;
-			if ( Gpa.GetSampleResultSize( s.Id, sample, &needed ) != Gpa.Ok || needed != size ) continue;
-			fixed ( ulong* p = values )
-			{
-				if ( Gpa.GetSampleResult( s.Id, sample, size, p ) != Gpa.Ok ) continue;
-			}
-
-			for ( int i = 0; i < raw.Length; i++ ) raw[i] = enabledFloat[i] ? BitConverter.UInt64BitsToDouble( values[i] ) : values[i];
-
-			if ( !totals.TryGetValue( key, out var total ) ) total = (new double[Counters.Count], 0);
-			for ( int c = 0; c < Counters.Count; c++ ) total.Sum[c] += Evaluate( c, raw );
-
-			totals[key] = (total.Sum, total.Count + 1);
-			read++;
+			Fail( "a counter sample contained no scopes" );
+			return null;
 		}
 
-		if ( read == 0 ) Fail( "a counter sample's results couldn't be read" );
-		else Sessions = Sessions with { Done = Sessions.Done + 1 };
+		var stride = enabled.Length;
+		var size = (nuint)stride * sizeof( ulong );
+		var values = ArrayPool<ulong>.Shared.Rent( checked(stride * s.Samples.Count) );
+		fixed ( ulong* data = values )
+		{
+			foreach ( var sample in s.Samples.Values )
+			{
+				nuint needed;
+				if ( Gpa.GetSampleResultSize( s.Id, sample, &needed ) == Gpa.Ok && needed == size && Gpa.GetSampleResult( s.Id, sample, size, data + sample * stride ) == Gpa.Ok )
+					continue;
+
+				ArrayPool<ulong>.Shared.Return( values );
+				Fail( "a counter sample's results couldn't all be read" );
+				return null;
+			}
+		}
+		return values;
+	}
+
+	void Decode( Session s, ulong[] values )
+	{
+		var raw = ArrayPool<double>.Shared.Rent( enabled.Length );
+		try
+		{
+			lock ( resultsGate )
+			{
+				foreach ( var (key, sample) in s.Samples )
+				{
+					var start = (int)sample * enabled.Length;
+					for ( int i = 0; i < enabled.Length; i++ ) raw[i] = enabledFloat[i] ? BitConverter.UInt64BitsToDouble( values[start + i] ) : values[start + i];
+
+					if ( !totals.TryGetValue( key, out var total ) ) total = (new double[Counters.Count], 0);
+					for ( int c = 0; c < Counters.Count; c++ ) total.Sum[c] += Evaluate( c, raw );
+					totals[key] = (total.Sum, total.Count + 1);
+				}
+				decoded++;
+			}
+		}
+		finally
+		{
+			ArrayPool<double>.Shared.Return( raw );
+		}
 	}
 
 	// A shown counter's value in a sample, from the enabled counters' raw values
@@ -501,7 +579,8 @@ public sealed unsafe class GpuCounters
 		var (position, composite, events) = sources[counter];
 		if ( composite is null ) return raw[position];
 
-		var sums = new double[events.Length];
+		Span<double> sums = stackalloc double[events.Length];
+		sums.Clear();
 		for ( int e = 0; e < events.Length; e++ ) foreach ( var p in events[e] ) sums[e] += raw[p];
 		return composite.Value( sums, busyCycles >= 0 ? raw[busyCycles] : 0, this );
 	}
@@ -509,9 +588,7 @@ public sealed unsafe class GpuCounters
 	/// <summary>A list begins: on the graphics queue while a sample records, it joins the sample's current pass.</summary>
 	internal void ListBegan( CommandList list )
 	{
-		list.CounterList = 0;
-		list.CounterSampleOpen = false;
-		if ( list.Queue != QueueType.Graphics ) return;
+		if ( list.Queue != QueueType.Graphics || Volatile.Read( ref recording ) is null ) return;
 
 		lock ( gate )
 		{
@@ -525,6 +602,10 @@ public sealed unsafe class GpuCounters
 				return;
 			}
 
+			r.Unsubmitted++;
+			list.CounterScope = 0;
+			list.CounterView = null;
+			list.CounterSegment = 0;
 			list.CounterList = id;
 			list.CounterPass = r.Pass;
 			list.CounterSession = r;
@@ -541,6 +622,30 @@ public sealed unsafe class GpuCounters
 			Gpa.EndCommandList( list.CounterList );
 			list.CounterList = 0;
 			list.CounterSampleOpen = false;
+		}
+	}
+
+	/// <summary>The completed recording was accepted by the graphics submission queue.</summary>
+	internal void ListSubmitted( CommandList list )
+	{
+		if ( list.CounterSession is not Session session ) return;
+		lock ( gate )
+		{
+			session.Unsubmitted--;
+			session.LastSubmission = Math.Max( session.LastSubmission, list.Submitted.Value );
+			list.CounterSession = null;
+		}
+	}
+
+	/// <summary>The recording will not execute. The session cannot complete successfully.</summary>
+	internal void ListDiscarded( CommandList list )
+	{
+		if ( list.CounterSession is not Session session ) return;
+		lock ( gate )
+		{
+			ListEnded( list );
+			session.Unsubmitted--;
+			session.Broken = true;
 			list.CounterSession = null;
 		}
 	}
@@ -556,20 +661,18 @@ public sealed unsafe class GpuCounters
 		{
 			if ( list.CounterSession is not Session r || r.Broken ) return false;
 			var pass = list.CounterPass;
-			r.Occurrences.TryGetValue( name, out var occurrence );
-			r.Occurrences[name] = occurrence + 1;
-			var key = (name, occurrence);
-
+			var key = new ScopeKey( list.CounterView, list.CounterSegment, list.Name, list.CounterScope++, name );
 			uint sample;
-			if ( pass == 0 )
+			if ( !r.Seen.Add( (key, pass) ) )
 			{
-				sample = (uint)r.Samples.Count;
-				if ( !r.Samples.TryAdd( key, sample ) ) return false;
+				r.Broken = true;
+				note?.Invoke( $"GPU counter scope {name} has an ambiguous command-list identity ({list.Name})" );
+				return false;
 			}
+			if ( pass == 0 ) r.Samples.Add( key, sample = (uint)r.Samples.Count );
 			else if ( !r.Samples.TryGetValue( key, out sample ) )
 			{
-				// A scope the first pass didn't have: the passes won't line up
-				r.Broken = r.Broken || pass < PassCount;
+				r.Broken = true;
 				return false;
 			}
 
@@ -619,29 +722,35 @@ public sealed unsafe class GpuCounters
 	}
 
 	// Process-wide: GPA initialises once, for the first device that asks
-	static int initialised;
+	static readonly object initialiseGate = new();
+	static bool initialised;
 
 	/// <summary>Load GPA and initialise it, before the instance is made; the reason it couldn't, or null.</summary>
 	internal static string Prepare()
 	{
-		if ( Interlocked.CompareExchange( ref initialised, 1, 0 ) != 0 ) return "GPUPerfAPI is already in use by another device in this process";
-		var why = Gpa.Load();
-		if ( why is null )
+		lock ( initialiseGate )
 		{
-			var status = Gpa.Initialize( 0 );
-			if ( status == Gpa.Ok ) return null;
-			why = $"GpaInitialize failed: {Gpa.Status( status )}";
-		}
+			if ( initialised ) return "GPUPerfAPI is already in use by another device in this process";
+			var why = Gpa.Load();
+			if ( why is not null ) return why;
 
-		Volatile.Write( ref initialised, 0 );
-		return why;
+			var status = Gpa.Initialize( 0 );
+			if ( status != Gpa.Ok ) return $"GpaInitialize failed: {Gpa.Status( status )}";
+
+			initialised = true;
+			return null;
+		}
 	}
 
 	/// <summary>Undo <see cref="Prepare"/> once the device and instance are gone.</summary>
 	internal static void Release()
 	{
-		if ( Interlocked.Exchange( ref initialised, 0 ) == 0 || Gpa.Destroy is null ) return;
-		Gpa.Destroy();
+		lock ( initialiseGate )
+		{
+			if ( !initialised ) return;
+			Gpa.Destroy();
+			initialised = false;
+		}
 	}
 
 	/// <summary>Open a context on a device made with GPA's extensions; null and a note if it can't.</summary>

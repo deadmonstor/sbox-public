@@ -106,17 +106,41 @@ internal static unsafe class Gpa
 		if ( library != 0 ) return null;
 		if ( !OperatingSystem.IsWindows() ) return "GPUPerfAPI is loaded on Windows only";
 
+		var failure = $"{LibraryName} wasn't found (set BOREALIS_GPA_PATH to its folder; RenderDoc ships one in plugins/amd/counters)";
 		foreach ( var path in Candidates() )
 		{
 			if ( !File.Exists( path ) || !NativeLibrary.TryLoad( path, out var handle ) ) continue;
-			library = handle;
-			LoadedFrom = path;
-			break;
+			try
+			{
+				var version = (delegate* unmanaged[Cdecl]< uint*, uint*, uint*, uint*, int >)NativeLibrary.GetExport( handle, "GpaGetVersion" );
+				uint major, minor, build, update;
+				if ( version( &major, &minor, &build, &update ) != Ok || major != 4 )
+				{
+					failure = $"{path}: expected GPUPerfAPI 4.x";
+					continue;
+				}
+
+				Bind( handle );
+				LoadedFrom = path;
+				library = handle;
+				return null;
+			}
+			catch ( EntryPointNotFoundException e )
+			{
+				failure = $"{path}: {e.Message}";
+			}
+			finally
+			{
+				if ( library != handle ) NativeLibrary.Free( handle );
+			}
 		}
 
-		if ( library == 0 ) return $"{LibraryName} wasn't found (set BOREALIS_GPA_PATH to its folder; RenderDoc ships one in plugins/amd/counters)";
+		return failure;
+	}
 
-		static nint Get( string name ) => NativeLibrary.GetExport( library, name );
+	static void Bind( nint handle )
+	{
+		nint Get( string name ) => NativeLibrary.GetExport( handle, name );
 		Initialize = (delegate* unmanaged[Cdecl]< uint, int >)Get( "GpaInitialize" );
 		Destroy = (delegate* unmanaged[Cdecl]< int >)Get( "GpaDestroy" );
 		OpenContext = (delegate* unmanaged[Cdecl]< void*, uint, nint*, int >)Get( "GpaOpenContext" );
@@ -152,7 +176,6 @@ internal static unsafe class Gpa
 		GetSampleResultSize = (delegate* unmanaged[Cdecl]< nint, uint, nuint*, int >)Get( "GpaGetSampleResultSize" );
 		GetSampleResult = (delegate* unmanaged[Cdecl]< nint, uint, nuint, void*, int >)Get( "GpaGetSampleResult" );
 		GetStatusAsStr = (delegate* unmanaged[Cdecl]< int, byte* >)Get( "GpaGetStatusAsStr" );
-		return null;
 	}
 
 	public static string Text( byte* text ) => text is null ? "" : Marshal.PtrToStringUTF8( (nint)text ) ?? "";

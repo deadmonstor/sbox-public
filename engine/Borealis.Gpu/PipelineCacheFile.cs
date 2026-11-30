@@ -52,7 +52,7 @@ internal static class PipelineCacheFile
 	{
 		if ( data.IsEmpty || data.Length > MaxBytes ) return false;
 
-		var temporary = $"{path}.{Environment.ProcessId}.tmp";
+		var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
 		try
 		{
 			Directory.CreateDirectory( Path.GetDirectoryName( path ) );
@@ -80,7 +80,7 @@ internal static class PipelineCacheFile
 			}
 			catch ( Exception cleanup ) when ( cleanup is IOException or UnauthorizedAccessException )
 			{
-				// Left for the next save to overwrite
+				// The store may no longer be writable.
 			}
 
 			return false;

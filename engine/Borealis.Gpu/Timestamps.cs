@@ -56,10 +56,13 @@ public sealed unsafe class TimestampQueries : IDisposable
 	/// <summary>Destroy the pool once the GPU is done with the work recorded so far, as resources are.</summary>
 	public void Dispose()
 	{
-		if ( Pool == 0 ) return;
-		var pool = Pool;
-		Pool = 0;
-		device.DestroyQueryPool( pool );
+		lock ( device.QueryPoolLock )
+		{
+			if ( Pool == 0 ) return;
+			var pool = Pool;
+			Pool = 0;
+			device.DestroyQueryPool( pool, this );
+		}
 	}
 }
 
@@ -69,32 +72,43 @@ public sealed partial class Device
 	/// Make a pool of <paramref name="count"/> timestamps, where <see cref="DeviceCapabilities.Timestamps"/> says the
 	/// graphics queue writes them.
 	/// </summary>
-	public TimestampQueries CreateTimestamps( int count ) => KeepQueries( new TimestampQueries( this, count ) );
+	public TimestampQueries CreateTimestamps( int count ) => KeepQueries( count, static ( device, count ) => new TimestampQueries( device, count ) );
 
 	// Query pools still alive, destroyed with the device if their owners haven't: an owner disposed after the device (a
 	// window closed after the renderer shut down) finds its pool gone rather than destroying it on a destroyed device
-	readonly List<WeakReference<IDisposable>> queryPools = new();
+	readonly HashSet<IDisposable> queryPools = new();
+	internal object QueryPoolLock => queryPools;
 
-	T KeepQueries<T>( T pool ) where T : class, IDisposable
+	T KeepQueries<T>( int count, Func<Device, int, T> make ) where T : class, IDisposable
 	{
-		lock ( queryPools )
+		if ( !TryLease() ) throw new ObjectDisposedException( nameof( Device ) );
+		try
 		{
-			queryPools.RemoveAll( p => !p.TryGetTarget( out _ ) );
-			queryPools.Add( new WeakReference<IDisposable>( pool ) );
+			var pool = make( this, count );
+			lock ( queryPools ) queryPools.Add( pool );
+			return pool;
 		}
-
-		return pool;
+		finally
+		{
+			EndLease();
+		}
 	}
 
 	/// <summary>Destroy a query pool once the GPU is done with the work recorded so far.</summary>
-	internal unsafe void DestroyQueryPool( ulong pool ) => Defer( () => Vk.vkDestroyQueryPool( Vk.Device, pool, null ) );
+	internal unsafe void DestroyQueryPool( ulong pool, IDisposable owner )
+	{
+		lock ( queryPools )
+		{
+			if ( queryPools.Remove( owner ) ) Defer( () => Vk.vkDestroyQueryPool( Vk.Device, pool, null ) );
+		}
+	}
 
 	void DestroyQueryPools()
 	{
 		lock ( queryPools )
 		{
-			foreach ( var pool in queryPools ) if ( pool.TryGetTarget( out var alive ) ) alive.Dispose();
-			queryPools.Clear();
+			IDisposable[] live = [.. queryPools];
+			foreach ( var pool in live ) pool.Dispose();
 		}
 	}
 }
