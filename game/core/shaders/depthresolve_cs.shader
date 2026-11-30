@@ -57,9 +57,9 @@ Mode( Default );
 	}
 
 	#if D_CONSERVATIVE_QUARTER
-		groupshared float2 s_minMax[ 16 * 16 ];
+		groupshared float2 s_minMax[ 8 * 16 ];
 
-		[numthreads( 16, 16, 1 )]
+		[numthreads( 8, 16, 1 )]
 		[shader( "compute" )] void MainCs( uint nGroupIndex : SV_GroupIndex, uint3 vThreadId : SV_DispatchThreadID, uint3 vGroupThreadId : SV_GroupThreadID )
 		{
 			float2 minMax = float2( 1, 0 );
@@ -71,14 +71,15 @@ Mode( Default );
 			s_minMax[ nGroupIndex ] = minMax;
 			GroupMemoryBarrierWithGroupSync();
 
-			if ( ( vGroupThreadId.x & 3 ) != 0 || ( vGroupThreadId.y & 3 ) != 0 )
+			if ( ( vGroupThreadId.x & 3 ) != 0 || ( vGroupThreadId.y & 3 ) != 0
+				|| any( vThreadId.xy >= uint2( g_vSourceSize ) ) )
 				return;
 
 			for ( uint y = 0; y < 4; y++ )
 			{
 				for ( uint x = 0; x < 4; x++ )
 				{
-					float2 d = s_minMax[ ( vGroupThreadId.y + y ) * 16 + vGroupThreadId.x + x ];
+					float2 d = s_minMax[ ( vGroupThreadId.y + y ) * 8 + vGroupThreadId.x + x ];
 					minMax = float2( min( minMax.x, d.x ), max( minMax.y, d.y ) );
 				}
 			}

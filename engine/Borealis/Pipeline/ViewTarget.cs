@@ -79,17 +79,28 @@ public sealed class ViewTarget : IDisposable
 	public static ViewTarget Create( Vector2Int size, int samples = 1, TextureFormat color = TextureFormat.RGBA16161616F, TextureFormat depth = TextureFormat.D24S8, string name = "Borealis" )
 	{
 		if ( size.x < 1 || size.y < 1 ) throw new ArgumentOutOfRangeException( nameof( size ) );
+		if ( color.IsDepth() || color == TextureFormat.None ) throw new ArgumentException( $"{color} isn't a colour format", nameof( color ) );
+		if ( !depth.IsDepth() ) throw new ArgumentException( $"{depth} isn't a depth format", nameof( depth ) );
 
 		var device = RenderHost.Current.Device;
-		// Multisampled, sampled too: the frame copy resolves it where it reads it
-		var colorTexture = device.CreateTexture( TextureDesc.Target( size.x, size.y, color, samples ) with { SampledMultisampled = samples > 1 }, $"{name} color" );
-		var depthTexture = device.CreateTexture( TextureDesc.Target( size.x, size.y, depth, samples ), $"{name} depth" );
+		GpuTexture colorTexture = null, depthTexture = null, resolved = null;
+		try
+		{
+			// Multisampled, sampled too: the frame copy resolves it where it reads it.
+			colorTexture = device.CreateTexture( TextureDesc.Target( size.x, size.y, color, samples ) with { SampledMultisampled = samples > 1 }, $"{name} color" );
+			depthTexture = device.CreateTexture( TextureDesc.Target( size.x, size.y, depth, samples ), $"{name} depth" );
+			if ( colorTexture.Samples > 1 )
+				resolved = device.CreateTexture( TextureDesc.Target( size.x, size.y, color ), $"{name} resolved" );
 
-		GpuTexture resolved = null;
-		if ( colorTexture.Samples > 1 )
-			resolved = device.CreateTexture( TextureDesc.Target( size.x, size.y, color ), $"{name} resolved" );
-
-		return new ViewTarget( colorTexture, depthTexture, resolved, true, name );
+			return new ViewTarget( colorTexture, depthTexture, resolved, true, name );
+		}
+		catch
+		{
+			resolved?.Dispose();
+			depthTexture?.Dispose();
+			colorTexture?.Dispose();
+			throw;
+		}
 	}
 
 	/// <summary>

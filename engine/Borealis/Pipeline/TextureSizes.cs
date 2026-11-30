@@ -27,20 +27,22 @@ internal readonly struct TextureSizes
 	// The root view's camera and frustum, which distances and screen sizes are measured from
 	readonly Vector3 camera;
 	readonly float tanHalfFov;
-	readonly float orthoWidth;
-	readonly bool orthographic;
+	readonly float orthoScale;
 	readonly bool enabled;
+
+	internal bool Enabled => enabled;
 
 	public TextureSizes( RenderView view, RenderView root )
 	{
 		var width = (float)(int)view.Viewport.Width;
-		viewAreaScale = root.Capture ? 0 : view.Orthographic ? -1 : width * root.TextureLodScale / (2.0f * MathF.Tan( view.FieldOfView.DegreeToRadian() * 0.5f ));
+		var viewOrthoScale = Features.MeshRenderFeature.OrthographicScale( view );
+		viewAreaScale = root.Capture ? 0 : viewOrthoScale > 0 ? -1
+			: width * root.TextureLodScale / (2.0f * MathF.Tan( view.FieldOfView.DegreeToRadian() * 0.5f ));
 		fallbackScale = root.Capture ? 0 : width * root.FallbackTextureLodScale;
 
 		camera = root.Position;
 		tanHalfFov = MathF.Tan( root.FieldOfView.DegreeToRadian() * 0.5f );
-		orthoWidth = root.OrthoSize.x;
-		orthographic = root.Orthographic;
+		orthoScale = ReferenceEquals( view, root ) ? viewOrthoScale : Features.MeshRenderFeature.OrthographicScale( root );
 		enabled = true;
 	}
 
@@ -79,7 +81,7 @@ internal readonly struct TextureSizes
 	/// </summary>
 	float ScreenSize( Vector3 center, float radius )
 	{
-		if ( orthographic ) return orthoWidth > 0 ? Math.Clamp( 2.0f * radius / orthoWidth, 0, 1 ) : 1;
+		if ( orthoScale > 0 ) return Math.Clamp( radius * orthoScale, 0, 1 );
 
 		var distance = center.Distance( camera );
 		return distance < radius ? 1.0f : Math.Clamp( radius / (distance * tanHalfFov), 0, 1 );

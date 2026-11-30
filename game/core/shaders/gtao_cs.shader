@@ -59,11 +59,11 @@ Mode( Forward );
                 return fromIds.xyz;
         }
 
-        const float3 c = Depth::GetWorldPosition( screenPos );
-        const float3 l = Depth::GetWorldPosition( max( screenPos - int2( 1, 0 ), 0 ) );
-        const float3 r = Depth::GetWorldPosition( min( screenPos + int2( 1, 0 ), limit ) );
-        const float3 u = Depth::GetWorldPosition( max( screenPos - int2( 0, 1 ), 0 ) );
-        const float3 d = Depth::GetWorldPosition( min( screenPos + int2( 0, 1 ), limit ) );
+        const float3 c = Depth::GetTexelWorldPosition( screenPos );
+        const float3 l = Depth::GetTexelWorldPosition( max( screenPos - int2( 1, 0 ), 0 ) );
+        const float3 r = Depth::GetTexelWorldPosition( min( screenPos + int2( 1, 0 ), limit ) );
+        const float3 u = Depth::GetTexelWorldPosition( max( screenPos - int2( 0, 1 ), 0 ) );
+        const float3 d = Depth::GetTexelWorldPosition( min( screenPos + int2( 0, 1 ), limit ) );
         return NormalFromNeighbours( screenPos, limit, c, l, r, u, d );
     }
 
@@ -76,18 +76,18 @@ Mode( Forward );
         const int x0 = max( p0.x - 1, 0 ), x1 = min( p0.x, limit.x ), x2 = min( p0.x + 1, limit.x ), x3 = min( p0.x + 2, limit.x );
         const int y0 = max( p0.y - 1, 0 ), y1 = min( p0.y, limit.y ), y2 = min( p0.y + 1, limit.y ), y3 = min( p0.y + 2, limit.y );
 
-        const float3 p10 = Depth::GetWorldPosition( int2( x1, y0 ) );
-        const float3 p20 = Depth::GetWorldPosition( int2( x2, y0 ) );
-        const float3 p01 = Depth::GetWorldPosition( int2( x0, y1 ) );
-        const float3 p11 = Depth::GetWorldPosition( int2( x1, y1 ) );
-        const float3 p21 = Depth::GetWorldPosition( int2( x2, y1 ) );
-        const float3 p31 = Depth::GetWorldPosition( int2( x3, y1 ) );
-        const float3 p02 = Depth::GetWorldPosition( int2( x0, y2 ) );
-        const float3 p12 = Depth::GetWorldPosition( int2( x1, y2 ) );
-        const float3 p22 = Depth::GetWorldPosition( int2( x2, y2 ) );
-        const float3 p32 = Depth::GetWorldPosition( int2( x3, y2 ) );
-        const float3 p13 = Depth::GetWorldPosition( int2( x1, y3 ) );
-        const float3 p23 = Depth::GetWorldPosition( int2( x2, y3 ) );
+        const float3 p10 = Depth::GetTexelWorldPosition( int2( x1, y0 ) );
+        const float3 p20 = Depth::GetTexelWorldPosition( int2( x2, y0 ) );
+        const float3 p01 = Depth::GetTexelWorldPosition( int2( x0, y1 ) );
+        const float3 p11 = Depth::GetTexelWorldPosition( int2( x1, y1 ) );
+        const float3 p21 = Depth::GetTexelWorldPosition( int2( x2, y1 ) );
+        const float3 p31 = Depth::GetTexelWorldPosition( int2( x3, y1 ) );
+        const float3 p02 = Depth::GetTexelWorldPosition( int2( x0, y2 ) );
+        const float3 p12 = Depth::GetTexelWorldPosition( int2( x1, y2 ) );
+        const float3 p22 = Depth::GetTexelWorldPosition( int2( x2, y2 ) );
+        const float3 p32 = Depth::GetTexelWorldPosition( int2( x3, y2 ) );
+        const float3 p13 = Depth::GetTexelWorldPosition( int2( x1, y3 ) );
+        const float3 p23 = Depth::GetTexelWorldPosition( int2( x2, y3 ) );
 
         n0 = NormalFromNeighbours( int2( x1, y1 ), limit, p11, p01, p21, p10, p12 );
         n1 = NormalFromNeighbours( int2( x2, y1 ), limit, p21, p11, p31, p20, p22 );

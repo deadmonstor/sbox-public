@@ -27,6 +27,9 @@ internal sealed class PassTimer : IDisposable
 	/// </summary>
 	public record struct Scope( string Name, ScopeKind Kind, int Begin, int End, int Query, Recorded Before, Recorded Recorded )
 	{
+		/// <summary>Bits the recording queue can represent in a raw timestamp.</summary>
+		public int TimestampBits { get; init; }
+
 		/// <summary>Whether it's a GPU counter sample too (<see cref="Device.Counters"/>).</summary>
 		public bool Sampled { get; init; }
 
@@ -70,6 +73,8 @@ internal sealed class PassTimer : IDisposable
 	readonly TimestampQueries timestamps;
 	readonly PipelineStatistics statistics;
 	readonly List<Scope>[] scopes = new List<Scope>[Slots];
+	readonly Dictionary<int, int>[] carried = new Dictionary<int, int>[Slots];
+	long instrumentationSplits;
 	readonly int[] usedTimestamps = new int[Slots];
 	readonly int[] usedQueries = new int[Slots];
 	readonly long[] frames = new long[Slots];
@@ -86,12 +91,19 @@ internal sealed class PassTimer : IDisposable
 		for ( int i = 0; i < Slots; i++ )
 		{
 			scopes[i] = new();
+			carried[i] = new();
 			frames[i] = -1;
 		}
 	}
 
 	/// <summary>Whether scopes count pipeline statistics too.</summary>
 	public bool Statistics => statistics is not null;
+
+	internal bool NeedsPassBoundaries => statistics is not null || counters is not null;
+
+	/// <summary>Planned rendering pairs not carried because per-pass GPU instrumentation was requested.</summary>
+	public long InstrumentationSplits => Volatile.Read( ref instrumentationSplits );
+	internal void CountInstrumentationSplit() => Interlocked.Increment( ref instrumentationSplits );
 
 	/// <summary>
 	/// Start timing frame <paramref name="frame"/>, in the slot of the frame <see cref="Slots"/> before, whose work the GPU
@@ -103,7 +115,11 @@ internal sealed class PassTimer : IDisposable
 		counters?.BeginFrame();
 		slot = (int)(frame % Slots);
 		WaitForSlot( slot );
-		lock ( scopes[slot] ) scopes[slot].Clear();
+		lock ( scopes[slot] )
+		{
+			scopes[slot].Clear();
+			carried[slot].Clear();
+		}
 		usedTimestamps[slot] = 0;
 		usedQueries[slot] = 0;
 		frames[slot] = frame;
@@ -155,9 +171,39 @@ internal sealed class PassTimer : IDisposable
 	/// </summary>
 	internal void ResetIn( CommandList list )
 	{
-		if ( slot < 0 || Interlocked.Exchange( ref resetPending, 0 ) == 0 ) return;
+		if ( slot < 0 || gpu.TimestampValidBits( list.Queue ) == 0 || Interlocked.Exchange( ref resetPending, 0 ) == 0 ) return;
 		list.ResetTimestamps( timestamps, slot * PerSlot, PerSlot );
 		if ( statistics is not null ) list.ResetQueries( statistics, slot * PerSlot / 2, PerSlot / 2 );
+	}
+
+	/// <summary>Time the first and last lists of a planned carried group without inserting actions between them.</summary>
+	internal void CarriedBoundary( CommandList list, int group, bool begin )
+	{
+		var s = slot;
+		if ( s < 0 ) return;
+		var bits = gpu.TimestampValidBits( list.Queue );
+		if ( bits == 0 ) return;
+		int tick;
+		lock ( scopes[s] )
+		{
+			// The workers need not finish or even start in GPU order.
+			if ( !carried[s].TryGetValue( group, out var index ) )
+			{
+				index = scopes[s].Count;
+				scopes[s].Add( new Scope( "Borealis carried rendering", ScopeKind.List, -1, -1, -1, default, default ) { TimestampBits = bits } );
+				carried[s].Add( group, index );
+			}
+			ref var used = ref usedTimestamps[s];
+			do
+			{
+				tick = Volatile.Read( ref used );
+				if ( tick >= PerSlot ) return;
+			}
+			while ( Interlocked.CompareExchange( ref used, tick + 1, tick ) != tick );
+			var current = scopes[s][index];
+			scopes[s][index] = begin ? current with { Begin = tick } : current with { End = tick };
+		}
+		list.WriteTimestamp( timestamps, s * PerSlot + tick, PipelineStage.AllCommands );
 	}
 
 	/// <summary>
@@ -168,6 +214,8 @@ internal sealed class PassTimer : IDisposable
 	public int Begin( CommandList list, string name, ScopeKind kind, bool count = true )
 	{
 		if ( slot < 0 || ListsOnly && kind != ScopeKind.List ) return -1;
+		var timestampBits = gpu.TimestampValidBits( list.Queue );
+		if ( timestampBits == 0 ) return -1;
 		ref var used = ref usedTimestamps[slot];
 		int begin;
 		do
@@ -204,7 +252,7 @@ internal sealed class PassTimer : IDisposable
 
 		lock ( scopes[slot] )
 		{
-			scopes[slot].Add( new Scope( name, kind, begin, -1, query, Recorded.Of( list ), default ) { Sampled = sampled, Nested = nested } );
+			scopes[slot].Add( new Scope( name, kind, begin, -1, query, Recorded.Of( list ), default ) { Sampled = sampled, Nested = nested, TimestampBits = timestampBits } );
 			return slot * PerSlot + scopes[slot].Count - 1;
 		}
 	}
@@ -284,26 +332,43 @@ internal sealed class PassTimer : IDisposable
 		var queries = Math.Min( usedQueries[s], PerSlot / 2 );
 		if ( readCounts.Length < queries ) readCounts = new PipelineCounts[PerSlot / 2];
 		var counts = readCounts.AsSpan( 0, queries );
-		if ( statistics is not null && !statistics.TryRead( s * PerSlot / 2, counts ) ) return false;
+		if ( statistics is not null && !statistics.TryReadInto( s * PerSlot / 2, counts ) ) return false;
 
-		var origin = ulong.MaxValue;
+		// Queue timestamps can wrap within a frame. Use their shared low precision for relative starts and the
+		// recording queue's full precision for each scope's duration.
+		ulong anchor = 0;
+		var commonBits = 0;
 		foreach ( var scope in readScopes )
 		{
-			if ( scope.End >= 0 && scope.Begin < used ) origin = Math.Min( origin, ticks[scope.Begin] );
+			if ( scope.Begin < 0 || scope.End < 0 || scope.End >= used ) continue;
+			if ( commonBits == 0 ) anchor = ticks[scope.Begin];
+			commonBits = commonBits == 0 ? scope.TimestampBits : Math.Min( commonBits, scope.TimestampBits );
+		}
+		if ( commonBits == 0 ) return true;
+
+		long origin = 0;
+		foreach ( var scope in readScopes )
+		{
+			if ( scope.Begin < 0 || scope.End < 0 || scope.End >= used ) continue;
+			origin = Math.Min( origin, Offset( ticks[scope.Begin], anchor, commonBits ) );
 		}
 
 		var period = gpu.Capabilities.TimestampPeriod / 1e6;
 		foreach ( var scope in readScopes )
 		{
-			if ( scope.End < 0 || scope.End >= used ) continue;
+			if ( scope.Begin < 0 || scope.End < 0 || scope.End >= used ) continue;
 			var c = scope.Query >= 0 && scope.Query < counts.Length ? counts[scope.Query] : default;
-			into.Add( new Timing( scope.Name, scope.Kind, (ticks[scope.Begin] - origin) * period, (ticks[scope.End] - origin) * period, c, scope.Recorded ) { Nested = scope.Nested } );
+			var start = ((double)Offset( ticks[scope.Begin], anchor, commonBits ) - origin) * period;
+			var duration = (ticks[scope.End] - ticks[scope.Begin]) & (ulong.MaxValue >> (64 - scope.TimestampBits));
+			into.Add( new Timing( scope.Name, scope.Kind, start, start + duration * period, c, scope.Recorded ) { Nested = scope.Nested } );
 			absolute?.Add( new TickTiming( scope.Name, scope.Kind, ticks[scope.Begin], ticks[scope.End], scope.Recorded.Draws ) );
 		}
 
 		into.Sort( ( a, b ) => a.Start.CompareTo( b.Start ) );
 		return true;
 	}
+
+	static long Offset( ulong value, ulong anchor, int bits ) => (long)((value - anchor) << (64 - bits)) >> (64 - bits);
 
 	public void Dispose()
 	{

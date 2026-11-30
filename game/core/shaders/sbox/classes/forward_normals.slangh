@@ -49,10 +49,7 @@ struct Normals
     /// </summary>
     static float3 SampleFromDepth( int2 screenPos )
     {
-        float3 posCenter = Depth::GetWorldPosition( screenPos );
-        float3 posRight = Depth::GetWorldPosition( screenPos + int2( 1, 0 ) );
-        float3 posUp = Depth::GetWorldPosition( screenPos + int2( 0, 1 ) );
-        return -normalize( cross( posRight - posCenter, posUp - posCenter ) );
+        return Depth::ReconstructNormal( screenPos );
     }
 
     /// <summary>
@@ -86,6 +83,43 @@ struct Roughness
     {
         float4 texel = Normals::Load( screenPos, msaaSampleIndex );
         return texel.a < 0.5 ? 1.0 : texel.z;
+    }
+};
+
+#include "sbox/classes/motion.slangh"
+
+Texture2D<float2> SSRPreviousDepth < Attribute( "SSRPreviousDepth" ); SrgbRead( false ); >;
+float2 SSRPreviousDepthRange < Attribute( "SSRPreviousDepthRange" ); >;
+float2 SSRPreviousViewportOffset < Attribute( "SSRPreviousViewportOffset" ); >;
+
+struct SSRHistory
+{
+    // The depth chain is viewport-local. Sky has no surface to match.
+    static bool MatchesDepth( float3 previous, out int2 texel )
+    {
+        texel = 0;
+        if ( !all( previous.xy >= 0 ) || !all( previous.xy < g_vViewportSize ) || !( previous.z > 0 && previous.z <= 1 ) )
+            return false;
+
+        texel = int2( previous.xy );
+        float raw = SSRPreviousDepth.Load( int3( texel, 0 ) ).r;
+        float stored = RemapValClamped( raw, SSRPreviousDepthRange.x, SSRPreviousDepthRange.y, 0.0f, 1.0f );
+        // Allow subpixel movement on a surface without confusing it with a different layer of reverse-Z depth.
+        return stored > 0 && abs( stored - previous.z ) <= max( stored, previous.z ) * 0.02f + 1e-6f;
+    }
+
+    // The previous opaque texel for this surface, or zero if it was occluded or off screen.
+    static float4 LoadSurface( int2 screenPos )
+    {
+        int2 texel;
+        if ( !MatchesDepth( Motion::Get( screenPos + 0.5f ), texel ) )
+            return 0;
+
+    #if D_MSAA_NORMALS
+        return g_tNormalsGBuffer.Load( texel + int2( SSRPreviousViewportOffset ), 0 );
+    #else
+        return g_tNormalsGBuffer.Load( int3( texel + int2( SSRPreviousViewportOffset ), 0 ) );
+    #endif
     }
 };
 #endif // NORMALS_HLSL

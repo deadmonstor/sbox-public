@@ -4,7 +4,7 @@ namespace Borealis;
 /// The visibility ids views (<see cref="ToolsViews.IdsViewOf"/>; docs/reference/borealis.md, "Visibility ids views"): the
 /// main view's depth prepass ids as a colour per triangle, instance or draw, over the unlit frame after post processing and
 /// before the tool overlays and UI. A pixel without an id shows the frame darkened. Where the view has no ids the frame is
-/// left unlit and the host says why (<see cref="LastResult"/>): Borealis draws no text.
+/// left unlit and the host says why (<see cref="RenderFrame.VisibilityIdsResult"/>): Borealis draws no text.
 /// </summary>
 internal sealed class IdsViewLayer : RenderLayer
 {
@@ -16,19 +16,10 @@ internal sealed class IdsViewLayer : RenderLayer
 	/// <summary><c>debug_show_texture</c>'s RGBA mode: blended over the frame by its alpha.</summary>
 	const int ShowRgba = 3;
 
-	static int lastResult;
-	static long lastAt;
-
 	public IdsViewLayer() : base( "Visibility Ids View" ) { }
 
 	/// <summary>The colours the last frame drew, for the tests (a transient: read it before the next frame).</summary>
 	internal GpuTexture LastDrawn { get; private set; }
-
-	/// <summary>What the last ids view drawn came to, for the host's text.</summary>
-	internal static IdsViewResult LastResult => (IdsViewResult)System.Threading.Volatile.Read( ref lastResult );
-
-	/// <summary>When the last ids view was drawn, in <see cref="Environment.TickCount64"/> milliseconds; 0 for never.</summary>
-	internal static long LastAt => System.Threading.Volatile.Read( ref lastAt );
 
 	// A camera's own view: not reflections, captures, the 3D skybox, or a child view drawn inside another's frame without stages
 	public override bool IsNeeded( RenderFrame frame ) => ToolsViews.IdsViewOf( frame.View ) != IdsView.None && !frame.IsSkybox && !frame.View.Reflection
@@ -56,8 +47,7 @@ internal sealed class IdsViewLayer : RenderLayer
 
 		var colors = frame.System.Transients.Get( TransientTextureRole.IdsView, TextureDesc.Target( width, height, TextureFormat.RGBA8888 ) with { Storage = true } );
 		var result = rc.ResolveIdsView( frame.MainPass, colors, viewport, ToolsViews.IdsViewOf( frame.View ) );
-		System.Threading.Volatile.Write( ref lastResult, (int)result );
-		System.Threading.Volatile.Write( ref lastAt, Environment.TickCount64 );
+		frame.VisibilityIdsResult = result;
 		LastDrawn = result == IdsViewResult.Drawn ? colors : null;
 		if ( result != IdsViewResult.Drawn ) return;
 

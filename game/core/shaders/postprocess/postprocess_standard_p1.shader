@@ -67,7 +67,7 @@ struct PixelInput
     // Averages the scene along the pixel's motion this frame, centred on the pixel
     float4 MotionBlurEx(float2 texCoords, float2 vPositionSs)
     {
-        float2 vMotion = texCoords - CalculateViewportUv( Motion::Get( vPositionSs ).xy );
+        float2 vMotion = texCoords - Motion::Get( vPositionSs - g_vViewportOffset ).xy * g_vInvViewportSize;
 
         float4 color = 0;
         float invSamples = 1.0f / (float)sMotionBlurSamples;

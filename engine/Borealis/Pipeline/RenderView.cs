@@ -101,9 +101,39 @@ public sealed class RenderView
 	public float ZFar { get; set; } = 10000.0f;
 
 	/// <summary>
-	/// Viewport in pixels, within the target.
+	/// Viewport in pixels, within the target. If never set, rendering uses the whole target.
 	/// </summary>
-	public Rect Viewport { get; set; }
+	public Rect Viewport
+	{
+		get => viewport;
+		set
+		{
+			requestedViewport = value;
+			viewport = value;
+		}
+	}
+
+	Rect viewport;
+	Rect? requestedViewport;
+
+	/// <summary>Clip and quantize the viewport once before any pass uses it.</summary>
+	internal bool SetTargetViewport( Vector2Int size )
+	{
+		var rect = requestedViewport ?? new Rect( 0, 0, size.x, size.y );
+		if ( !(rect.Width >= 1 && rect.Height >= 1) || !float.IsFinite( rect.Left ) || !float.IsFinite( rect.Top )
+			|| !float.IsFinite( rect.Right ) || !float.IsFinite( rect.Bottom ) )
+		{
+			viewport = default;
+			return false;
+		}
+
+		var left = (int)Math.Clamp( rect.Left, 0, size.x );
+		var top = (int)Math.Clamp( rect.Top, 0, size.y );
+		var right = (int)Math.Clamp( rect.Right, 0, size.x );
+		var bottom = (int)Math.Clamp( rect.Bottom, 0, size.y );
+		viewport = new Rect( left, top, right - left, bottom - top );
+		return right > left && bottom > top;
+	}
 
 	/// <summary>
 	/// The scale on the texture sizes this view's draws ask texture streaming for (<c>r_texture_lod_scale</c>), as native's
@@ -262,6 +292,9 @@ public sealed class RenderView
 	/// <summary>The cube face the host draws this view as, or -1. Borealis never reads it.</summary>
 	internal int HostCubeFace { get; set; } = -1;
 
+	/// <summary>Host identity of a capture whose target and view are shared with other captures.</summary>
+	internal object RefractionHistoryKey { get; set; }
+
 	/// <summary>
 	/// Minimum screen size (<c>CFrustum::ComputeScreenSize</c>). Defaults to 0.25%; zero disables size culling.
 	/// </summary>
@@ -309,7 +342,7 @@ public sealed class RenderView
 		var exclude = ExcludeTags;
 		if ( render.Length == 0 && exclude.Length == 0 ) return true;
 
-		return ShowsTags( obj.Tags, obj.IsWorld );
+		return ShowsTags( obj.TagData, obj.IsWorld );
 	}
 
 	/// <summary>The tag part of <see cref="Shows(RenderObject, int)"/>: whether an object with these tags (a world object, tagged <c>world</c>) passes.</summary>
@@ -378,6 +411,12 @@ public sealed class RenderView
 
 	bool _updated;
 
+	internal void InvalidateHistory() => _updated = false;
+
+	// Shared with the temporal upscaler: a one-frame jump of 256 inches or 45 degrees is a camera cut.
+	internal static bool PoseCutsHistory( Vector3 previousPosition, Rotation previousRotation, Vector3 position, Rotation rotation )
+		=> (position - previousPosition).LengthSquared > 256f * 256f || rotation.Distance( previousRotation ) > 45f;
+
 	/// <summary>
 	/// Rebuild the matrices and frustum from the camera. Run once per frame, before collecting.
 	/// </summary>
@@ -429,6 +468,8 @@ public sealed class RenderView
 
 		PreviousWorldToProjection = _updated ? previous : WorldToProjection;
 		PreviousUnjitteredWorldToProjection = _updated ? previousUnjittered : UnjitteredWorldToProjection;
+		viewToWorld = worldToView.Inverted;
+		viewToPreviousProjection = viewToWorld * PreviousWorldToProjection;
 		PreviousJitter = _updated ? appliedJitter : Jitter;
 		appliedJitter = Jitter;
 		_updated = true;
@@ -436,6 +477,7 @@ public sealed class RenderView
 
 	// The jitter the last update drew with, and the one before it
 	Vector2 appliedJitter;
+	Matrix viewToWorld, viewToPreviousProjection;
 	internal Vector2 PreviousJitter { get; private set; }
 
 	/// <summary><see cref="ViewToProjection"/> without <see cref="Jitter"/>.</summary>
@@ -460,7 +502,7 @@ public sealed class RenderView
 	internal void FillUpscaledConstants( ref ViewConstants c, Rect viewport, Vector2 targetSize )
 	{
 		FillProjectionConstants( ref c, UnjitteredViewToProjection, PreviousUnjitteredWorldToProjection );
-		FillViewportConstants( ref c, viewport, targetSize, 1, PreviousUnjitteredWorldToProjection, Vector2.Zero );
+		FillViewportConstants( ref c, viewport, targetSize, 1, viewToWorld * PreviousUnjitteredWorldToProjection, Vector2.Zero );
 	}
 
 	void FillProjectionConstants( ref ViewConstants c, in Matrix projection, in Matrix previous )
@@ -477,7 +519,7 @@ public sealed class RenderView
 		c.PrevProjectionToWorld = (previous * ReverseDepth).Inverted;
 	}
 
-	static void FillViewportConstants( ref ViewConstants c, Rect viewport, Vector2 targetSize, int samples, in Matrix previous, Vector2 jitterMotion )
+	static void FillViewportConstants( ref ViewConstants c, Rect viewport, Vector2 targetSize, int samples, in Matrix reprojection, Vector2 jitterMotion )
 	{
 		var invWidth = 1.0f / viewport.Width;
 		var invHeight = 1.0f / viewport.Height;
@@ -498,7 +540,7 @@ public sealed class RenderView
 			0, 0, 1, 0,
 			w, h, 0, 1 );
 		c.ViewToScreen = c.ViewToProjection * screen;
-		c.CurrFrameViewToPrevFrameProj = c.WorldToView.Inverted * previous * screen;
+		c.CurrFrameViewToPrevFrameProj = reprojection * screen;
 
 		// Last frame's jitter less this frame's, in pixels: how far a point that moves with the camera moved (Motion::Get's overlays)
 		c.PerViewConstantExtraData0 = new( jitterMotion.x * w, -jitterMotion.y * h, 0, 0 );
@@ -509,7 +551,7 @@ public sealed class RenderView
 	{
 		c.ViewportMinZ = minZ;
 		c.ViewportMaxZ = maxZ;
-		FillViewportConstants( ref c, viewport, targetSize, samples, PreviousWorldToProjection, PreviousJitter - appliedJitter );
+		FillViewportConstants( ref c, viewport, targetSize, samples, viewToPreviousProjection, PreviousJitter - appliedJitter );
 	}
 
 	/// <summary>

@@ -26,9 +26,7 @@ DynamicCombo( D_MSAA, 0..1, Sys( ALL ) );
 DynamicCombo( D_IDS_NORMALS, 0..1, Sys( ALL ) );
 DynamicCombo( D_OBJECT_MOTION, 0..1, Sys( ALL ) );
 
-// Right after a prepass call's ids, in a view that resolves object motion: each pixel whose sample 0 id is the call's gets
-// its sample 0 depth as the call left it, in the owner depth (BackendContext.RecordOwnerDepth)
-DynamicCombo( D_IDS_OWNER, 0..1, Sys( ALL ) );
+DynamicCombo( D_IDS_SORT_CALLS, 0..1, Sys( ALL ) );
 
 // The view's ids (vertex bit + 1, instance record: BorealisGpuDrivenIds) and depth, read at sample 0, which the depth
 // chain's first mip holds. The ids' format is unknown, as the mark's, so either ids target's view matches
@@ -43,7 +41,12 @@ DynamicCombo( D_IDS_OWNER, 0..1, Sys( ALL ) );
 // The calls that drew the ids this frame (BackendDevice.VisibilityView.IdsCalls): 16 bytes each, the frame chunk's bindless
 // slot, the first instance record and how many, and where their fragment words are as g_nBorealisVertexBases names them;
 // zeros past the last
+#if D_IDS_SORT_CALLS
+RWByteAddressBuffer g_Calls < Attribute( "BorealisIdsCalls" ); >;
+#else
 ByteAddressBuffer g_Calls < Attribute( "BorealisIdsCalls" ); >;
+#endif
+bool g_bIdsCallsSorted < Attribute( "BorealisIdsCallsSorted" ); >;
 
 // The normals, a texel per pixel of the viewport: the world-space normal of the pixel's triangle, facing the camera, and 1;
 // zeros where the pixel has none (no id, no table, or a triangle that isn't at its depth)
@@ -58,9 +61,8 @@ ByteAddressBuffer g_Calls < Attribute( "BorealisIdsCalls" ); >;
 #endif
 
 // Sample 0's depth as the ids call that wrote each pixel's id left it, at the ids target's size (VisibilityView.OwnerDepth):
-// written with D_IDS_OWNER, read by the object motion. Where the final depth isn't it, a later depth draw without ids
-// won the pixel, and the id's object isn't what shows there
-#if D_IDS_OWNER || D_OBJECT_MOTION
+// Written in the ID mark pass. A later depth draw without IDs changes the winning depth, so the old ID is not its owner.
+#if D_OBJECT_MOTION
 	RWTexture2D<float> g_OwnerDepth < Attribute( "BorealisIdsOwner" ); >;
 #endif
 
@@ -80,10 +82,6 @@ cbuffer BorealisIdsNormals_t
 	float4 g_nIdsWorldY;
 	float4 g_nIdsWorldZ;
 	float4 g_nIdsWorldW;
-	uint g_nIdsCallSlot;		// D_IDS_OWNER: the call's frame chunk (bindless slot), first instance record and how many
-	uint g_nIdsCallFirst;
-	uint g_nIdsCallInstances;
-	uint g_nIdsPad2;
 };
 
 static const uint None = 0xffffffffu;
@@ -169,6 +167,48 @@ float4 ObjectMotion( TransformBufferData_t current, uint2 vInstance, uint nVerte
 static float4 s_vMotion;
 static bool s_bOwner;
 
+// Once sorted by (chunk, first instance), the last range starting at or before this ID is its only possible owner.
+uint4 FindCall( uint chunk, uint instance )
+{
+	uint4 first = g_Calls.Load4( 0 );
+	if ( first.x == chunk && instance - first.y < first.z )
+		return first;
+	if ( first.z == 0 )
+		return 0;
+
+	if ( g_bIdsCallsSorted )
+	{
+		uint lo = 1, hi = g_nIdsCalls;
+		uint4 found = 0;
+		while ( lo < hi )
+		{
+			uint mid = ( lo + hi ) / 2;
+			uint4 entry = g_Calls.Load4( mid * 16 );
+			if ( entry.z != 0 && ( entry.x < chunk || ( entry.x == chunk && entry.y <= instance ) ) )
+			{
+				found = entry;
+				lo = mid + 1;
+			}
+			else
+				hi = mid;
+		}
+		if ( found.x == chunk && instance - found.y < found.z )
+			return found;
+		return 0;
+	}
+
+	// Preserve the resolve while the optional sort variant is being compiled.
+	for ( uint k = 1; k < g_nIdsCalls; k++ )
+	{
+		uint4 entry = g_Calls.Load4( k * 16 );
+		if ( entry.z == 0 )
+			break;
+		if ( entry.x == chunk && instance - entry.y < entry.z )
+			return entry;
+	}
+	return 0;
+}
+
 // The normal of the pixel's triangle and 1, or zeros. The id names its instance record (in a call's region of a frame chunk)
 // and its triangle's first corner: the call's fragment words give the vertex, the draw record its range, the range's
 // first-corner table its triangles, and of those the one sample 0's ray meets at its depth is the pixel's
@@ -179,22 +219,8 @@ float4 Resolve( uint2 vPixel, uint2 vId, float flDepth )
 
 	uint nChunk = vId.y >> 22;
 	uint nInstance = vId.y & 0x3fffff;
-	uint4 vCall = 0;
-	bool bFound = false;
-	for ( uint k = 0; k < g_nIdsCalls; k++ )
-	{
-		uint4 vEntry = g_Calls.Load4( k * 16 );
-		if ( vEntry.z == 0 )
-			break;
-		if ( vEntry.x == nChunk && nInstance - vEntry.y < vEntry.z )
-		{
-			vCall = vEntry;
-			bFound = true;
-			break;
-		}
-	}
-
-	if ( !bFound )
+	uint4 vCall = FindCall( nChunk, nInstance );
+	if ( vCall.z == 0 )
 		return 0;
 
 	// The instance record (transform slot, draw record) and its vertex base; skinned transforms move their vertices off the
@@ -220,15 +246,35 @@ float4 Resolve( uint2 vPixel, uint2 vId, float flDepth )
 	uint4 vDraw = BorealisGpuDrivenDraw( vInstance.y );
 	uint4 vRange = g_bindless_VertexBuffers[ g_nBorealisDraws ].Load4( vInstance.y * 32 + 16 );
 
-	// Its range's triangles whose first corner is the vertex: the corner run (data slot + 1, table, lowest value, values)
+	// The high bit of the data slot selects sparse keys; compaction still uses the corner bounds, not the table.
 	uint4 vCorners = g_bindless_VertexBuffers[ g_nIdsCorners ].Load4( vInstance.y * 16 );
 	uint nValue = nVertex - vRange.z - vCorners.z;
 	if ( vCorners.x == 0 || nValue >= vCorners.w )
 		return 0;
 
-	ByteAddressBuffer data = g_bindless_VertexBuffers[ NonUniformResourceIndex( vCorners.x - 1 ) ];
-	uint2 vRun = data.Load2( vCorners.y + nValue * 4 );
-	uint nTrianglesAt = vCorners.y + ( vCorners.w + 1 ) * 4;
+	ByteAddressBuffer data = g_bindless_VertexBuffers[ NonUniformResourceIndex( ( vCorners.x & 0x7fffffffu ) - 1 ) ];
+	uint nOffsetsAt = vCorners.y, nCount = vCorners.w;
+	if ( ( vCorners.x & 0x80000000u ) != 0 )
+	{
+		nCount = data.Load( vCorners.y );
+		uint key = nVertex - vRange.z;
+		uint lo = 0, hi = nCount;
+		uint nKeysAt = vCorners.y + 4;
+		while ( lo < hi )
+		{
+			uint mid = ( lo + hi ) / 2;
+			if ( data.Load( nKeysAt + mid * 4 ) < key )
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if ( lo == nCount || data.Load( nKeysAt + lo * 4 ) != key )
+			return 0;
+		nValue = lo;
+		nOffsetsAt = nKeysAt + nCount * 4;
+	}
+	uint2 vRun = data.Load2( nOffsetsAt + nValue * 4 );
+	uint nTrianglesAt = nOffsetsAt + ( nCount + 1 ) * 4;
 
 	float3 vNear = ClipToWorld( vNdc, 1.0 );
 	float3 vRay = ClipToWorld( vNdc, flZ ) - vNear;
@@ -281,6 +327,32 @@ float4 Resolve( uint2 vPixel, uint2 vId, float flDepth )
 	return float4( dot( vNormal, vRay ) > 0 ? -vNormal : vNormal, 1.0 );
 }
 
+#if D_IDS_SORT_CALLS
+// One range per lane. Ranking in the shared copy avoids a series of barriers or a reordering data race.
+groupshared uint4 s_Calls[16];
+
+[numthreads( 16, 1, 1 )]
+[shader( "compute" )] void MainCs( uint lane : SV_GroupIndex )
+{
+	uint4 entry = 0;
+	if ( lane < g_nIdsCalls )
+		entry = g_Calls.Load4( lane * 16 );
+	s_Calls[lane] = entry;
+	GroupMemoryBarrierWithGroupSync();
+
+	uint rank = 0;
+	for ( uint at = 0; at < g_nIdsCalls; at++ )
+	{
+		uint4 other = s_Calls[at];
+		bool earlier = other.z != 0
+			? entry.z == 0 || other.x < entry.x || ( other.x == entry.x && ( other.y < entry.y || ( other.y == entry.y && at < lane ) ) )
+			: entry.z == 0 && at < lane;
+		rank += earlier ? 1 : 0;
+	}
+	if ( lane < g_nIdsCalls )
+		g_Calls.Store4( rank * 16, entry );
+}
+#else
 [numthreads( 8, 8, 1 )]
 [shader( "compute" )] void MainCs( uint3 vThreadId : SV_DispatchThreadID )
 {
@@ -296,14 +368,6 @@ float4 Resolve( uint2 vPixel, uint2 vId, float flDepth )
 		float flDepth = g_tDepth.Load( int3( vAt, 0 ) );
 	#endif
 
-	#if D_IDS_OWNER
-		// The call's ids: an id with no record, or another call's, was written by its own call
-		bool bMine = vId.y != 0 && vId.y != None && ( vId.y >> 22 ) == g_nIdsCallSlot && ( vId.y & 0x3fffff ) - g_nIdsCallFirst < g_nIdsCallInstances;
-		if ( bMine )
-			g_OwnerDepth[vAt] = flDepth;
-		return;
-	#endif
-
 	s_vMotion = 0;
 	#if D_OBJECT_MOTION
 		s_bOwner = g_nIdsOwner != 0 && g_OwnerDepth[vAt] == flDepth;
@@ -316,5 +380,6 @@ float4 Resolve( uint2 vPixel, uint2 vId, float flDepth )
 		g_OutMotion[vThreadId.xy] = s_vMotion;
 	#endif
 }
+#endif
 
 #endif // CS

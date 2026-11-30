@@ -1,3 +1,4 @@
+using Borealis.Gpu;
 using System.Threading;
 
 namespace Borealis.Backend;
@@ -18,14 +19,14 @@ internal sealed class ObjectLayer
 	public string Combos = "";
 
 	object cacheIdentity;
-	readonly Dictionary<(uint Name, int Size, bool Dynamic), (long Frame, int Version, long Offset, MaterialObjectCache.Kept Kept)> constants = new();
+	readonly Dictionary<(uint Name, int Size, bool Dynamic), (long Frame, int Version, BufferHandle Buffer, long Offset, MaterialObjectCache.Kept Kept)> constants = new();
 
 	/// <summary>
 	/// Where constant buffer <paramref name="name"/> is this frame, copied at <paramref name="size"/>: in this frame's
 	/// pass region when <paramref name="dynamic"/> (bound at that dynamic offset), else in the material buffer, kept by
 	/// content.
 	/// </summary>
-	public long Constants( MaterialObjectCache cache, uint name, int size, byte[] data, bool dynamic, int version )
+	public (BufferHandle Buffer, long Offset) Constants( MaterialObjectCache cache, uint name, int size, byte[] data, bool dynamic, int version )
 	{
 		var frame = cache.Frame;
 		lock ( constants )
@@ -37,16 +38,20 @@ internal sealed class ObjectLayer
 			}
 
 			if ( constants.TryGetValue( (name, size, dynamic), out var found ) && found.Version == version
-				&& (dynamic ? found.Frame == frame : found.Kept.TryTouch( frame )) )
-				return found.Offset;
+				&& (found.Kept is null ? found.Frame == frame : found.Kept.TryTouch( frame )) )
+				return (found.Buffer, found.Offset);
 
 			var bytes = data.AsSpan( 0, Math.Min( data.Length, size ) );
 			MaterialObjectCache.Kept kept = null;
 
+			Span<byte> target = default;
+			var pass = dynamic ? cache.TryAllocatePassConstants( size, out target ) : -1;
+			BufferHandle buffer = default;
 			long offset;
-			if ( dynamic )
+			if ( pass >= 0 )
 			{
-				offset = cache.AllocatePassConstants( size, out var target );
+				buffer = cache.PassBuffer;
+				offset = pass;
 				bytes.CopyTo( target );
 				target[bytes.Length..].Clear();
 			}
@@ -56,8 +61,8 @@ internal sealed class ObjectLayer
 				offset = kept.Offset;
 			}
 
-			constants[(name, size, dynamic)] = (frame, version, offset, kept);
-			return offset;
+			constants[(name, size, dynamic)] = (frame, version, buffer, offset, kept);
+			return (buffer, offset);
 		}
 	}
 

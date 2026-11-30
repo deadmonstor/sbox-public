@@ -14,6 +14,7 @@ internal sealed class OcclusionCullLayer : RenderLayer
 	const GpuAccess Uploaded = GpuAccess.TransferWrite;
 
 	static readonly StringToken OcclusionDebugCombo = new( "D_OCCLUSION_DEBUG" );
+	static readonly StringToken GpuCountCombo = new( "D_GPU_COUNT" );
 
 	readonly bool early;
 
@@ -36,9 +37,21 @@ internal sealed class OcclusionCullLayer : RenderLayer
 	// The prepasses and OpaqueLayer read our output through indirect draws, which the planner can't see
 	public override bool HasSideEffects => true;
 
+	internal static bool CanRecord( RenderFrame frame, GpuContext rc, GpuMaterial shader )
+	{
+		using var lease = ParameterPool.Borrow( out var parameters );
+		parameters.SetCombo( GpuCountCombo, false );
+		parameters.SetCombo( OcclusionDebugCombo, false );
+		if ( !rc.CanDispatch( shader, parameters ) ) return false;
+		if ( frame.Settings.OcclusionDebugView == OcclusionDebugView.Off && (frame.DebugViews & DebugViews.CullReasons) == 0 ) return true;
+
+		parameters.SetCombo( OcclusionDebugCombo, true );
+		return rc.CanDispatch( shader, parameters );
+	}
+
 	public override void BeforeSegments( RenderFrame frame, GpuContext frameContext )
 	{
-		shader ??= RenderHost.Current.Device.MaterialFromShader( "shaders/occlusion_cull_cs.shader" );
+		shader ??= frame.System.OcclusionShader ?? frame.System.Device.MaterialFromShader( "shaders/occlusion_cull_cs.shader" );
 		if ( early ) return;
 
 		var history = frame.System.OcclusionHistory;
@@ -68,6 +81,7 @@ internal sealed class OcclusionCullLayer : RenderLayer
 		// The early cull never reads the current depth, but something has to be bound
 		OcclusionDepth.Bind( attributes, early ? culler.Previous : current, culler.Previous );
 		attributes.SetCombo( OcclusionDebugCombo, debug is not null );
+		attributes.SetCombo( GpuCountCombo, false );
 		debug?.Bind( attributes, frame.View.WorldToProjection );
 
 		attributes.Set( "OcclusionInstances", culler.Instances );
@@ -79,6 +93,8 @@ internal sealed class OcclusionCullLayer : RenderLayer
 		attributes.Set( "OcclusionPhaseStride", culler.PhaseStride );
 		attributes.Set( "OcclusionPass", early ? 0 : 1 );
 		attributes.Set( "OcclusionRejectEarly", culler.RejectEarly ? 1 : 0 );
+		attributes.Set( "OcclusionTracksEarly", culler.CullsEarly ? 1 : 0 );
+		if ( culler.CullsEarly ) attributes.Set( "OcclusionEarlyVisibility", culler.EarlyVisibility );
 
 		// Wait for the uploads, and in the late cull for the early cull and the prepass drawing from it
 		rc.BufferBarrier( culler.Instances, Transfer, Uploaded, Compute, Read );
@@ -86,8 +102,11 @@ internal sealed class OcclusionCullLayer : RenderLayer
 		rc.BufferBarrier( culler.Args, Transfer | Compute | DrawIndirect, Uploaded | Write, Compute, Read | Write );
 		rc.BufferBarrier( culler.Stats, Transfer | Compute, Uploaded | Write, Compute, Read | Write );
 		rc.BufferBarrier( culler.CulledIds, VertexInput | Compute, Write, Compute, Write );
+		if ( culler.CullsEarly )
+			rc.BufferBarrier( culler.EarlyVisibility, Compute, Write, Compute, early ? Write : Read );
 
-		rc.Dispatch( shader, culler.InstanceCount, 1, 1 );
+		if ( !rc.TryDispatch( shader, null, culler.InstanceCount, 1, 1 ) )
+			throw new InvalidOperationException( "Could not record the occlusion cull after selecting its compute shader." );
 
 		rc.BufferBarrier( culler.Args, Compute, Write, DrawIndirect, GpuAccess.IndirectCommandRead );
 		rc.BufferBarrier( culler.CulledIds, Compute, Write, VertexInput, GpuAccess.VertexAttributeRead );

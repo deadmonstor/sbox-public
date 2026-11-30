@@ -37,28 +37,33 @@ internal sealed partial class BackendContext
 
 	internal override bool TryDispatch( GpuMaterial computeShader, ShaderParameters parameters, int x, int y, int z ) => Dispatched( computeShader, parameters, x, y, z );
 
-	// Whether it was recorded: not without a shader with a compute stage, or while its variant isn't made
-	bool Dispatched( GpuMaterial computeShader, ShaderParameters parameters, int x, int y, int z )
+	internal override bool CanDispatch( GpuMaterial computeShader, ShaderParameters parameters )
+		=> DispatchVariant( computeShader, parameters as BackendParameters, out _, out _ )?.Compute?.Bytecode is not null;
+
+	ShaderVariant DispatchVariant( GpuMaterial material, BackendParameters given, out ShaderDrawer drawer, out ShaderAttributes attributes )
 	{
-		if ( recording is null || computeShader is not BackendMaterial { Shader: { } shader } ) return false;
-		if ( shader[ShaderProgramType.Compute] is null || shader.Modes.Count == 0 ) return false;
-		device.NoteUse( computeShader );
-		var given = parameters as BackendParameters;
-
-		object Value( StringToken token ) => given?.Get( token ) ?? Lookup( token );
-
-		var drawer = dispatchDrawer ??= new ShaderDrawer( device );
-
-		// Kept on the context and emptied for each dispatch: dispatches allocate nothing in steady state
-		var attributes = dispatchAttributes ??= new ShaderAttributes();
+		drawer = dispatchDrawer ??= new ShaderDrawer( device );
+		attributes = dispatchAttributes ??= new ShaderAttributes();
 		attributes.Clear();
+		if ( material is not BackendMaterial { Shader: { } shader } || shader[ShaderProgramType.Compute] is null || shader.Modes.Count == 0 ) return null;
+		device.NoteUse( material );
 		foreach ( var (id, token) in dispatchCombos.GetValue( shader, static s => [.. s[ShaderProgramType.Compute].DynamicCombos.Select( c => (AttributeIds.Of( c.Name ), Token( c.Name )) )] ) )
 		{
 			if ( (given?.GetCombo( token ) ?? LookupCombo( token )) is int value ) attributes.SetComboById( id, value );
 		}
 
-		var variant = drawer.Variant( shader, attributes );
+		return drawer.Variant( shader, attributes );
+	}
+
+	// Whether it was recorded: not without a shader with a compute stage, or while its variant isn't made.
+	bool Dispatched( GpuMaterial computeShader, ShaderParameters parameters, int x, int y, int z )
+	{
+		if ( recording is null ) return false;
+		var given = parameters as BackendParameters;
+		var variant = DispatchVariant( computeShader, given, out var drawer, out var attributes );
 		if ( variant?.Compute?.Bytecode is null ) return false;
+
+		object Value( StringToken token ) => given?.Get( token ) ?? Lookup( token );
 
 		var plan = dispatchPlans.GetValue( variant, DispatchPlan.Of );
 		Span<float> floats = stackalloc float[16];
@@ -112,7 +117,7 @@ internal sealed partial class BackendContext
 			else Transition( texture, ImageLayout.ShaderRead );
 		}
 
-		drawer.Dispatch( List, variant, attributes, x, y, z );
+		var dispatched = drawer.Dispatch( List, variant, attributes, x, y, z );
 		recording.Pipeline = default;
 		recording.Binder = null;
 
@@ -121,7 +126,7 @@ internal sealed partial class BackendContext
 			if ( written.Contains( texture ) ) List.Barrier( MipBarrier( texture.Handle, mip, ImageLayout.ShaderRead, ImageLayout.General ) );
 		}
 
-		return true;
+		return dispatched;
 	}
 
 	/// <summary>
@@ -182,6 +187,7 @@ internal sealed partial class BackendContext
 	static readonly StringToken MipLevel0 = new( "MipLevel0" ), MipLevel1 = new( "MipLevel1" ), TextureSize = new( "TextureSize" ), InvTextureSize = new( "InvTextureSize" ), DownsampleMethod = new( "D_DOWNSAMPLE_METHOD" );
 	static readonly StringToken MipRegion = new( "MipRegion" );
 	static readonly StringToken MaskOutput = new( "Output" ), MaskMip = new( "Mip" ), MaskSource = new( "MaskSource" ), MaskRegion = new( "MaskRegion" ), MaskCopies = new( "D_COPY" ), MaskSamples = new( "MaskSamples" );
+	static readonly StringToken MaskHistoryValid = new( "FrameCopyHistoryValid" );
 
 	/// <summary>The frame buffer copy's mask, copy and downsample parameters, kept between frames.</summary>
 	readonly BackendParameters maskParameters = new(), copyParameters = new(), mipParameters = new(), tailMipParameters = new();
@@ -196,6 +202,7 @@ internal sealed partial class BackendContext
 	bool CopyFrameBufferMasked( BackendTexture source, BackendTexture copy, Rect viewport )
 	{
 		if ( !device.FrameBufferCopyMasked || source is null || source.Format != copy.Format ) return false;
+		if ( (Gpu.InfoOf( source.Handle ).Usage & TextureUsage.Sampled) == 0 ) return false;
 		if ( source.Width < copy.Width || source.Height < copy.Height ) return false;
 		return MaskFrameBufferCopy( copy, viewport, source );
 	}
@@ -216,9 +223,11 @@ internal sealed partial class BackendContext
 		var parameters = source is null ? maskParameters : copyParameters;
 		parameters.Set( MaskOutput, copy, 0 );
 		parameters.Set( MaskMip, copy, 1 );
+		parameters.Set( MaskHistoryValid, frameBufferHistoryValid );
+		bool recorded;
 		if ( source is null )
 		{
-			Dispatch( mask, parameters, copy.Width, copy.Height, 1 );
+			recorded = TryDispatch( mask, parameters, copy.Width, copy.Height, 1 );
 		}
 		else
 		{
@@ -229,12 +238,12 @@ internal sealed partial class BackendContext
 			if ( samples > 1 ) parameters.Set( MaskSource, source );
 			else parameters.Set( MaskSource, source, 0 );
 			if ( samples > 1 && samples != 4 ) parameters.Set( MaskSamples, (float)samples );
-			Dispatch( mask, parameters, x1 - x0, y1 - y0, 1 );
+			recorded = TryDispatch( mask, parameters, x1 - x0, y1 - y0, 1 );
 		}
 
-		List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
+		if ( recorded ) List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
 		EndGpuScope( scope );
-		return true;
+		return recorded;
 	}
 
 	/// <summary>How far past its readers' area the copy is made: the reach of their blurred reads of its first few mips.</summary>
@@ -269,13 +278,12 @@ internal sealed partial class BackendContext
 	/// The mips from the first of <see cref="TailSize"/> square or under are made whole, in one group (<c>framecopy_tail_cs</c>),
 	/// not a dispatch and a barrier each.
 	/// </summary>
-	void GenerateFrameBufferCopyMips( BackendTexture copy, Rect viewport )
+	bool GenerateFrameBufferCopyMips( BackendTexture copy, Rect viewport )
 	{
-		if ( copy.Mips <= 1 ) return;
+		if ( copy.Mips <= 1 ) return true;
 		var tiled = device.FrameBufferCopyTiledMips && device.MaterialFromShader( "shaders/framecopy_mips_cs.shader" ) is BackendMaterial { Shader: not null } tiles ? tiles : null;
 		var downsample = tiled ?? device.MaterialFromShader( "shaders/downsample_cs.shader" ) as BackendMaterial;
-		if ( downsample is not { Shader: not null } ) return;
-
+		if ( downsample is not { Shader: not null } ) return BlitFrameCopyMips( copy, viewport, 0 );
 		// Around the copy's region; downsample_cs makes a mip whole
 		var (rx0, ry0, rx1, ry1) = ReadRegion( Math.Min( copy.Width, (int)viewport.Width ), Math.Min( copy.Height, (int)viewport.Height ) );
 		if ( tiled is null ) (rx0, ry0, rx1, ry1) = (0, 0, (int)viewport.Width, (int)viewport.Height);
@@ -307,16 +315,18 @@ internal sealed partial class BackendContext
 			var y0 = Math.Max( 0, (ry0 >> shift) - MipMargin );
 			var x1 = Math.Min( width, ((rx1 + (1 << shift) - 1) >> shift) + MipMargin );
 			var y1 = Math.Min( height, ((ry1 + (1 << shift) - 1) >> shift) + MipMargin );
-			if ( x1 <= x0 || y1 <= y0 ) continue;
+			if ( x1 <= x0 || y1 <= y0 ) return BlitFrameCopyMips( copy, viewport, i );
 			parameters.Set( MipRegion, new Vector4( x0, y0, x1, y1 ) );
 
 			// A thread a texel for downsample_cs; tiled, an 8x8 group a 16x16 tile
-			if ( tiled is not null ) Dispatch( downsample, parameters, (x1 - x0 + 15) / 16 * 8, (y1 - y0 + 15) / 16 * 8, 1 );
-			else Dispatch( downsample, parameters, x1 - x0, y1 - y0, 1 );
+			var ran = tiled is not null
+				? Dispatched( downsample, parameters, (x1 - x0 + 15) / 16 * 8, (y1 - y0 + 15) / 16 * 8, 1 )
+				: Dispatched( downsample, parameters, x1 - x0, y1 - y0, 1 );
+			if ( !ran ) return BlitFrameCopyMips( copy, viewport, i );
 			List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
 		}
 
-		if ( tailFrom >= copy.Mips ) return;
+		if ( tailFrom >= copy.Mips ) return true;
 
 		// Mips past the last of the copy's are bound to it, unwritten
 		var count = Math.Min( copy.Mips - tailFrom, TailMips.Length );
@@ -324,8 +334,42 @@ internal sealed partial class BackendContext
 		tailParameters.Set( MipLevel0, copy, tailFrom - 1 );
 		for ( int m = 0; m < TailMips.Length; m++ ) tailParameters.Set( TailMips[m], copy, tailFrom + Math.Min( m, count - 1 ) );
 		tailParameters.Set( TailInfo, new Vector4( (int)viewport.Width, (int)viewport.Height, tailFrom, count ) );
-		Dispatch( tail, tailParameters, 256, 1, 1 );
+		if ( !Dispatched( tail, tailParameters, 256, 1, 1 ) ) return BlitFrameCopyMips( copy, viewport, tailFrom - 1 );
 		List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
+		return tailFrom + count == copy.Mips || BlitFrameCopyMips( copy, viewport, tailFrom + count - 1 );
+	}
+
+	// A missing variant must not leave older frames' mips bound as this one's. Reduce only the area written at mip 0:
+	// the tiled copy can leave texels outside the sampled footprint untouched.
+	bool BlitFrameCopyMips( BackendTexture copy, Rect viewport, int sourceMip )
+	{
+		if ( !Gpu.SupportsBlitInto( BackendDevice.FormatOf( copy ) ) ) return false;
+		var (left, top, right, bottom) = ReadRegion( Math.Min( copy.Width, (int)viewport.Width ), Math.Min( copy.Height, (int)viewport.Height ) );
+		if ( left >= right || top >= bottom ) (left, top, right, bottom) = (0, 0, Math.Min( copy.Width, (int)viewport.Width ), Math.Min( copy.Height, (int)viewport.Height ));
+		if ( left >= right || top >= bottom ) return false;
+		Transition( copy, ImageLayout.General );
+		var handle = copy.Handle;
+		for ( int mip = sourceMip; mip + 1 < copy.Mips; mip++ )
+		{
+			var from = Region( mip );
+			var to = Region( mip + 1 );
+			List.Barrier( MipBarrier( handle, mip, ImageLayout.General, ImageLayout.CopySource ) );
+			List.Barrier( MipBarrier( handle, mip + 1, ImageLayout.General, ImageLayout.CopyDestination ) );
+			List.Blit( handle, from, handle, to, Filter.Nearest, mip, mip + 1 );
+			List.Barrier( MipBarrier( handle, mip, ImageLayout.CopySource, ImageLayout.General ) );
+			List.Barrier( MipBarrier( handle, mip + 1, ImageLayout.CopyDestination, ImageLayout.General ) );
+		}
+
+		return true;
+
+		(int X, int Y, int Width, int Height) Region( int mip )
+		{
+			var width = Math.Max( 1, copy.Width >> mip );
+			var height = Math.Max( 1, copy.Height >> mip );
+			var x = Math.Min( left >> mip, width - 1 );
+			var y = Math.Min( top >> mip, height - 1 );
+			return (x, y, Math.Min( width, ((right - 1) >> mip) + 1 ) - x, Math.Min( height, ((bottom - 1) >> mip) + 1 ) - y);
+		}
 	}
 
 	/// <summary>The largest mip side <c>framecopy_tail_cs</c> makes, and its mips' attributes.</summary>
@@ -350,14 +394,15 @@ internal sealed partial class BackendContext
 	/// <summary>Forget <paramref name="texture"/>'s mip views without destroying them: a leased texture's, which its lease retires.</summary>
 	internal static void DropMipViews( BackendTexture texture ) => mipViews.Remove( texture );
 
-	TextureViewHandle MipView( BackendTexture texture, int mip )
+	TextureViewHandle MipView( BackendTexture texture, int mip, bool srgb = false )
 	{
 		var views = mipViews.GetValue( texture, static _ => new Dictionary<int, TextureViewHandle>() );
 		lock ( views )
 		{
-			if ( views.TryGetValue( mip, out var view ) ) return view;
-			view = Gpu.CreateView( texture.Handle, new TextureViewInfo { Dimension = TextureDimension.Texture2D, BaseMip = mip, MipCount = 1, LayerCount = 1 } );
-			views[mip] = view;
+			var key = srgb ? ~mip : mip;
+			if ( views.TryGetValue( key, out var view ) ) return view;
+			view = Gpu.CreateView( texture.Handle, new TextureViewInfo { Dimension = TextureDimension.Texture2D, Format = srgb ? BackendDevice.FormatOf( texture ).Srgb() : Format.Unknown, BaseMip = mip, MipCount = 1, LayerCount = 1 } );
+			views[key] = view;
 			texture.Lease?.Adopt( view );
 			return view;
 		}

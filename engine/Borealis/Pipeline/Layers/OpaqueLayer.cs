@@ -19,6 +19,14 @@ internal sealed class OpaqueLayer : MeshLayer
 		CutoutsDepthDrawnFirst = true;
 	}
 
+	public override FrameResources Reads( RenderFrame frame )
+	{
+		var reads = base.Reads( frame );
+		if ( frame.ContactShadowMask is not null ) reads |= FrameResources.ContactShadows;
+		if ( frame.Normals is not null ) reads |= FrameResources.Reflections;
+		return reads;
+	}
+
 	public override void Begin( RenderFrame frame, GpuContext rc, ViewPass view, bool start )
 	{
 		frame.BindFrame( rc, normals: true );

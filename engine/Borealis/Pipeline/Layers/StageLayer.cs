@@ -36,14 +36,7 @@ internal sealed class StageLayer : RenderLayer
 	public override bool IsNeeded( RenderFrame frame ) => frame.Stages is { } stages
 		&& (Stage == RenderStage.AfterDepthPrepass || !stages.RendersInsideFrame( Stage ) || stages.MayDrawAt( Stage ));
 
-	// A camera's command lists and effects read what native's hook layers could: the depth chain (Depth::Get), and bloom's
-	// objects (the bloom effect). A stage nothing may draw at reads none of it: a frame whose stages draw nothing (an editor's
-	// empty scene) doesn't build the depth chain for them. What draws after the frame builds its own if it reads one
-	// (BorealisGpuFrame.Begin)
-	public override FrameResources Reads( RenderFrame frame ) => frame.Stages is { } stages && stages.MayDrawAt( Stage )
-		? FrameResources.DepthChain | FrameResources.BloomObjects | FrameResources.AmbientOcclusion | FrameResources.Reflections
-			| FrameResources.ContactShadows | FrameResources.Untracked
-		: FrameResources.None;
+	public override FrameResources Reads( RenderFrame frame ) => frame.Stages?.ReadsAt( Stage ) ?? FrameResources.None;
 
 	public override void Record( RenderFrame frame, GpuContext rc, ref RenderStats stats )
 	{
@@ -79,20 +72,12 @@ internal sealed class EarlyStageLayer : RenderLayer
 		Queue = queue;
 	}
 
-	public override bool IsNeeded( RenderFrame frame ) => frame.Settings.AsyncCompute && frame.Stages is not null && frame.Stages.HasEarlyPostProcess( Stage, Queue );
+	public override bool IsNeeded( RenderFrame frame ) => frame.System.DepthPrepass && frame.Settings.AsyncCompute
+		&& frame.Stages is { } stages && stages.HasEarlyPostProcess( Stage, Queue );
 
 	public override FrameResources Reads( RenderFrame frame ) => FrameResources.DepthChain | FrameResources.IdsNormals;
 	public override FrameResources Writes => Queue == StageQueue.AsyncCompute ? FrameResources.AmbientOcclusion : FrameResources.Reflections;
 	public override bool SupportsAsyncCompute => Queue == StageQueue.AsyncCompute;
-
-	/// <summary>
-	/// The prepass's depth readable by compute, on graphics, for the effects that read it beside the depth chain: an
-	/// attachment's transition on the compute queue may need a decompression only graphics can do.
-	/// </summary>
-	public override void HandOff( RenderFrame frame, GpuContext rc )
-	{
-		if ( Queue == StageQueue.AsyncCompute ) rc.BarrierToComputeRead( frame.Output.Target.Depth );
-	}
 
 	public override void Record( RenderFrame frame, GpuContext rc, ref RenderStats stats )
 	{
@@ -115,7 +100,9 @@ internal sealed class OutputLayer : RenderLayer
 	public override void Record( RenderFrame frame, GpuContext rc, ref RenderStats stats )
 	{
 		var output = frame.Output;
-		if ( output.Target.Samples > 1 ) rc.Resolve( output );
+		var area = OutputFlipLayer.Within( frame.View.Viewport, output.Target.Color );
+		if ( output.Target.Samples > 1 ) rc.Resolve( output, area );
+		if ( frame.ResolvedOverlayDepth is { } depth ) rc.ResolveDepth( output.Target.Depth, depth, area );
 		if ( output.Scratch is { } scratch )
 		{
 			var viewport = OutputFlipLayer.Within( frame.View.Viewport, scratch );

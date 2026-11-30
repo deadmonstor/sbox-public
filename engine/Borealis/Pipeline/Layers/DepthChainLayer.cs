@@ -36,6 +36,7 @@ internal sealed class DepthChainLayer : RenderLayer
 		chain = frame.System.OcclusionActive ? frame.System.OcclusionHistory.Target( width, height ) : frame.System.Transients.Get( TransientTextureRole.DepthChain, SharedPasses.DepthChainDesc( width, height ) );
 		frameContext.Attributes.Set( DepthChainName, chain );
 		frameContext.Attributes.Set( DepthChainPrevFrameName, chain );
+		frame.DepthChainScheduled = true;
 	}
 
 	public override void Record( RenderFrame frame, GpuContext rc, ref RenderStats stats )

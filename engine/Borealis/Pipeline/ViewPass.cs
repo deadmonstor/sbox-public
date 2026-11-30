@@ -75,6 +75,8 @@ internal sealed class ViewPass
 	/// </summary>
 	public ShadowMap CachedStatic { get; set; }
 
+	internal bool CopyStaticCubeFace { get; set; }
+
 	public StaticFilter StaticFilter { get; set; }
 
 	/// <summary>
@@ -142,12 +144,6 @@ internal sealed class ViewPass
 	/// culled on the CPU and draws anyway; null otherwise, and for every other view.
 	/// </summary>
 	public byte[] CullReasons { get; set; }
-
-	/// <summary>
-	/// By world index, what the resident lists draw (<see cref="Features.AggregateRenderFeature.ResidentMembers"/>), which this
-	/// view's culling leaves out: its resident list draws them. Null when it culls every object.
-	/// </summary>
-	internal byte[] ResidentMembers { get; set; }
 
 	/// <summary>
 	/// By world index, the objects this main view's resident list draws (the GPU culls them), which its collect leaves out;
@@ -232,6 +228,7 @@ internal sealed class ViewPass
 		TargetMap = null;
 		Target = null;
 		CachedStatic = null;
+		CopyStaticCubeFace = false;
 		StaticFilter = StaticFilter.Any;
 		TexelSized = false;
 		LodTexelsPerUnit = 0;
@@ -239,7 +236,6 @@ internal sealed class ViewPass
 		SettledStamp = 0;
 		RestlessStamp = 0;
 		NewlySettled = null;
-		ResidentMembers = null;
 		ResidentHolds = null;
 		TreeKept = null;
 		ResidentInView = false;

@@ -169,6 +169,13 @@ public sealed unsafe class TemporalUpscaler : IDisposable
 
 	readonly Device gpu;
 	nint context;
+	const int Fsr3QueuedFrames = 3;
+	readonly object recordingGate = new(), lifetimeGate = new();
+	ulong lastFsr3Frame = ulong.MaxValue;
+	int uses = 1, nextFsr3Slot, occupiedFsr3Slots;
+	bool disposed, resyncFsr3;
+	readonly Action releaseUse;
+	readonly Action[] releaseFsr3Slots;
 
 	/// <summary>Which upscaler it is.</summary>
 	public TemporalUpscalerKind Kind { get; }
@@ -185,6 +192,9 @@ public sealed unsafe class TemporalUpscaler : IDisposable
 		this.context = context;
 		Kind = kind;
 		RenderSize = render;
+		releaseUse = () => ReleaseUse( -1 );
+		if ( kind == TemporalUpscalerKind.Fsr3 )
+			releaseFsr3Slots = [() => ReleaseUse( 0 ), () => ReleaseUse( 1 ), () => ReleaseUse( 2 )];
 		DisplaySize = display;
 	}
 
@@ -192,7 +202,9 @@ public sealed unsafe class TemporalUpscaler : IDisposable
 	/// Whether an upscaler of <paramref name="kind"/> can run on <paramref name="gpu"/>: the library is there, and for DLSS
 	/// the GPU is NVIDIA's. <see cref="Create"/> can still fail where the library refuses (it says why).
 	/// </summary>
-	public static bool Supports( Device gpu, TemporalUpscalerKind kind ) => Load() && (kind != TemporalUpscalerKind.Dlss || gpu.Adapter.VendorId == 0x10DE);
+	public static bool Supports( Device gpu, TemporalUpscalerKind kind )
+		=> (kind != TemporalUpscalerKind.Dlss || gpu.Adapter.VendorId == 0x10DE)
+			&& (kind != TemporalUpscalerKind.Fsr3 || gpu.FramesInFlight <= Fsr3QueuedFrames) && Load();
 
 	/// <summary>
 	/// An upscaler of <paramref name="kind"/> on <paramref name="gpu"/>, from <paramref name="render"/> to
@@ -281,42 +293,98 @@ public sealed unsafe class TemporalUpscaler : IDisposable
 	/// </summary>
 	public bool Dispatch( GraphicsContext context, TextureHandle color, TextureHandle depth, TextureHandle motionVectors, TextureHandle reactive, TextureHandle output, in Frame frame )
 	{
-		if ( this.context == 0 ) return false;
-
-		// All in General: the library moves its inputs to the layout it samples them in and back
-		context.PrepareNative( color, ImageLayout.General, false );
-		context.PrepareNative( depth, ImageLayout.General, false );
-		context.PrepareNative( motionVectors, ImageLayout.General, false );
-		if ( reactive.IsValid ) context.PrepareNative( reactive, ImageLayout.General, false );
-		context.PrepareNative( output, ImageLayout.General, true );
-
-		var info = new DispatchInfo
-		{
-			Color = ImageOf( color ),
-			Depth = ImageOf( depth ),
-			MotionVectors = ImageOf( motionVectors ),
-			Reactive = reactive.IsValid ? ImageOf( reactive ) : default,
-			Output = ImageOf( output ),
-			JitterX = frame.JitterX,
-			JitterY = frame.JitterY,
-			RenderWidth = (uint)RenderSize.Width,
-			RenderHeight = (uint)RenderSize.Height,
-			Sharpness = Kind == TemporalUpscalerKind.Fsr3 ? frame.Sharpness : 0,
-			FrameTimeDeltaMs = frame.FrameTimeDeltaMs,
-			CameraNear = frame.CameraNear,
-			CameraFovVertical = frame.CameraFovVertical,
-			Reset = frame.Reset ? 1 : 0,
-		};
-
-		var list = context.List;
-		info.CommandBuffer = (ulong)list.BeginNative();
+		if ( !System.Threading.Monitor.TryEnter( recordingGate ) ) return false;
 		try
 		{
-			return Kind == TemporalUpscalerKind.Fsr3 ? fsr3Dispatch( this.context, &info ) == 0 : dlssDispatch( this.context, &info ) != 0;
+			var deviceFrame = gpu.FrameNumber;
+			if ( !TryRetain( deviceFrame, out var slot ) ) return false;
+			return RecordDispatch( context, color, depth, motionVectors, reactive, output, frame, deviceFrame, slot );
 		}
 		finally
 		{
-			list.EndNative();
+			System.Threading.Monitor.Exit( recordingGate );
+		}
+	}
+
+	bool TryRetain( ulong deviceFrame, out int slot )
+	{
+		lock ( lifetimeGate )
+		{
+			slot = -1;
+			if ( disposed ) return false;
+			if ( Kind == TemporalUpscalerKind.Fsr3 )
+			{
+				if ( lastFsr3Frame == deviceFrame ) return false;
+				// A failed vendor call can have used a slot without advancing its cursor. Start counting again only
+				// once none of the old slots are referenced by recordings or GPU work.
+				if ( resyncFsr3 )
+				{
+					if ( occupiedFsr3Slots != 0 ) return false;
+					resyncFsr3 = false;
+					nextFsr3Slot = 0;
+				}
+				var bit = 1 << nextFsr3Slot;
+				if ( (occupiedFsr3Slots & bit) != 0 ) return false;
+				slot = nextFsr3Slot;
+				occupiedFsr3Slots |= bit;
+			}
+			uses++;
+			return true;
+		}
+	}
+
+	bool RecordDispatch( GraphicsContext context, TextureHandle color, TextureHandle depth, TextureHandle motionVectors, TextureHandle reactive, TextureHandle output, in Frame frame, ulong deviceFrame, int slot )
+	{
+		bool registered = false;
+		try
+		{
+			// All in General: the library moves its inputs to the layout it samples them in and back.
+			context.PrepareNative( color, ImageLayout.General, false );
+			context.PrepareNative( depth, ImageLayout.General, false );
+			context.PrepareNative( motionVectors, ImageLayout.General, false );
+			if ( reactive.IsValid ) context.PrepareNative( reactive, ImageLayout.General, false );
+			context.PrepareNative( output, ImageLayout.General, true );
+
+			var info = new DispatchInfo
+			{
+				Color = ImageOf( color ),
+				Depth = ImageOf( depth ),
+				MotionVectors = ImageOf( motionVectors ),
+				Reactive = reactive.IsValid ? ImageOf( reactive ) : default,
+				Output = ImageOf( output ),
+				JitterX = frame.JitterX,
+				JitterY = frame.JitterY,
+				RenderWidth = (uint)RenderSize.Width,
+				RenderHeight = (uint)RenderSize.Height,
+				Sharpness = slot >= 0 ? frame.Sharpness : 0,
+				FrameTimeDeltaMs = frame.FrameTimeDeltaMs,
+				CameraNear = frame.CameraNear,
+				CameraFovVertical = frame.CameraFovVertical,
+				Reset = frame.Reset ? 1 : 0,
+			};
+
+			var list = context.List;
+			list.ReleaseOnRecycle( slot < 0 ? releaseUse : releaseFsr3Slots[slot] );
+			registered = true;
+			info.CommandBuffer = (ulong)list.BeginNative();
+			try
+			{
+				if ( slot < 0 ) return dlssDispatch( this.context, &info ) != 0;
+				lastFsr3Frame = deviceFrame;
+				resyncFsr3 = true;
+				if ( fsr3Dispatch( this.context, &info ) != 0 ) return false;
+				resyncFsr3 = false;
+				nextFsr3Slot = (slot + 1) % Fsr3QueuedFrames;
+				return true;
+			}
+			finally
+			{
+				list.EndNative();
+			}
+		}
+		finally
+		{
+			if ( !registered ) ReleaseUse( slot );
 		}
 	}
 
@@ -326,12 +394,29 @@ public sealed unsafe class TemporalUpscaler : IDisposable
 		return new Image { Handle = native.Image, View = native.View, Format = native.Format, Width = (uint)native.Width, Height = (uint)native.Height };
 	}
 
-	/// <summary>Free the upscaler's context and images. The GPU must be done with what it recorded.</summary>
+	/// <summary>Retire the context once all of its recorded GPU uses are done.</summary>
 	public void Dispose()
 	{
-		if ( context == 0 ) return;
-		if ( Kind == TemporalUpscalerKind.Fsr3 ) fsr3Destroy( context );
-		else dlssDestroy( context );
-		context = 0;
+		lock ( lifetimeGate )
+		{
+			if ( disposed ) return;
+			disposed = true;
+		}
+		ReleaseUse( -1 );
+	}
+
+	void ReleaseUse( int slot )
+	{
+		nint retired;
+		lock ( lifetimeGate )
+		{
+			if ( slot >= 0 ) occupiedFsr3Slots &= ~(1 << slot);
+			if ( --uses != 0 ) return;
+			retired = context;
+			context = 0;
+		}
+
+		if ( Kind == TemporalUpscalerKind.Fsr3 ) fsr3Destroy( retired );
+		else dlssDestroy( retired );
 	}
 }

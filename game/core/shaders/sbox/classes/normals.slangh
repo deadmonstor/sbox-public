@@ -42,14 +42,7 @@ struct Normals
     /// </summary>
     static float3 SampleFromDepth(int2 screenPos)
     {
-        float3 posCenter = Depth::GetWorldPosition(screenPos);
-        float3 posRight = Depth::GetWorldPosition(screenPos + int2(1, 0));
-        float3 posUp = Depth::GetWorldPosition(screenPos + int2(0, 1));
-
-        float3 dx = posRight - posCenter;
-        float3 dy = posUp - posCenter;
-
-        return -normalize(cross(dx, dy));
+        return Depth::ReconstructNormal( screenPos );
     }
 
     /// <summary>

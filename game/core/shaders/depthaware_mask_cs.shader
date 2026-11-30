@@ -29,6 +29,7 @@ Mode( Default );
     // Input textures
     Texture2D DepthMask < Attribute("RefractionDepthTexture"); > ; // Depth mask for comparison, applied from pipeline
     Texture2D Mip < Attribute("Mip"); > ; // Blurred texture to sample from
+    bool g_bFrameCopyHistoryValid < Attribute( "FrameCopyHistoryValid" ); >;
 
     // Output texture
     RWTexture2D<float4> Output < Attribute("Output"); > ;
@@ -87,7 +88,7 @@ Mode( Default );
     [numthreads(16, 16, 1)]
     [shader( "compute" )] void MainCs(uint2 vDispatchId: SV_DispatchThreadID)
     {
-        if( vDispatchId.x >= g_vViewportSize.x || vDispatchId.y >= g_vViewportSize.y )
+        if ( !g_bFrameCopyHistoryValid || any( vDispatchId >= uint2( g_vViewportSize ) ) )
             return;
 
         float sceneDepth = g_tDepthChain.Load(int3(vDispatchId.xy, 0)).g;

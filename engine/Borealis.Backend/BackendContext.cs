@@ -49,6 +49,7 @@ internal sealed partial class BackendContext : GpuContext
 		public BackendTexture Normals;
 		public int Slice;
 		public bool Srgb;
+		public Rect Viewport;
 		public PipelineHandle Pipeline;
 		public BackendContext Binder;
 
@@ -70,6 +71,8 @@ internal sealed partial class BackendContext : GpuContext
 
 		/// <summary>The list's own scope in <see cref="BackendDevice.PassTimer"/>, -1 if it's not timed.</summary>
 		public int TimerScope = -1;
+		public int CarriedGroup = -1;
+		public bool CarriedFrom, CarriedInto;
 
 		/// <summary>The timed scope counting statistics in this list, -1 if none: they don't nest.</summary>
 		public int Counting = -1;
@@ -91,6 +94,8 @@ internal sealed partial class BackendContext : GpuContext
 			Before.Clear();
 			Layouts = ownLayouts ? layouts : null;
 			TimerScope = Counting = -1;
+			CarriedGroup = -1;
+			CarriedFrom = CarriedInto = false;
 			Submitted = Accepted = false;
 		}
 	}
@@ -115,6 +120,21 @@ internal sealed partial class BackendContext : GpuContext
 	// Carrying a rendering scope across lists (CarryRendering): the first scope may resume the list before's, and scopes
 	// suspend for the next list to resume
 	bool resumeFirst, suspendScopes;
+	int plannedCarryGroup = -1;
+	bool plannedCarryFrom, plannedCarryInto;
+
+	internal override void PlanCarriedRecording( int group, bool fromPrevious, bool intoNext )
+	{
+		if ( (!fromPrevious && !intoNext) || !device.CarryScopes || !device.BatchSubmits ) return;
+		if ( device.PassTimer is { NeedsPassBoundaries: true } timer )
+		{
+			if ( fromPrevious ) timer.CountInstrumentationSplit();
+			return;
+		}
+		plannedCarryGroup = group;
+		plannedCarryFrom = fromPrevious;
+		plannedCarryInto = intoNext;
+	}
 
 	// This context's own session, reused each time it records a list of its own
 	Session session;
@@ -176,13 +196,19 @@ internal sealed partial class BackendContext : GpuContext
 		Begin( shared );
 	}
 
+	internal override void SetCounterIdentity( RenderSystem view, int segment )
+	{
+		if ( !borrowed ) recording.List.SetCounterIdentity( view, segment );
+	}
+
 	public override void Begin( GpuContext shared = null )
 	{
 		if ( recording is not null ) throw new InvalidOperationException( "Already recording" );
 
 		if ( frame is not null )
 		{
-			attributes.Clear();
+			// Only this segment records with its local values; it shares the parent's read-only attributes separately.
+			attributes.Recycle();
 			attributes.Parent = frame.attributes;
 			InstanceIds = frame.InstanceIds;
 			Occlusion = frame.Occlusion;
@@ -202,7 +228,14 @@ internal sealed partial class BackendContext : GpuContext
 			// A segment with a list of its own may record while others do: its layouts are its own until it's submitted
 			var queue = AsyncCompute && Gpu.Capabilities.AsyncCompute ? QueueType.Compute : QueueType.Graphics;
 			recording = session ??= new Session();
-			recording.Reset( Gpu.BeginCommandList( queue, frame is null ? "Borealis frame" : "Borealis segment" ), ownLayouts: frame is not null );
+			recording.Reset( plannedCarryGroup < 0
+				? Gpu.BeginCommandList( queue, frame is null ? "Borealis frame" : "Borealis segment" )
+				: Gpu.BeginCarriedCommandList( "Borealis segment", plannedCarryFrom, plannedCarryInto ), ownLayouts: frame is not null );
+			recording.CarriedGroup = plannedCarryGroup;
+			recording.CarriedFrom = plannedCarryFrom;
+			recording.CarriedInto = plannedCarryInto;
+			plannedCarryGroup = -1;
+			plannedCarryFrom = plannedCarryInto = false;
 			if ( frame is null && device.FrameStartTimestamp is { } stamp )
 			{
 				device.FrameStartTimestamp = null;
@@ -213,7 +246,8 @@ internal sealed partial class BackendContext : GpuContext
 			if ( device.PassTimer is { } timer )
 			{
 				if ( frame is null ) timer.ResetIn( recording.List );
-				recording.TimerScope = timer.Begin( recording.List, recording.List.Name, PassTimer.ScopeKind.List );
+				if ( recording.CarriedGroup < 0 ) recording.TimerScope = timer.Begin( recording.List, recording.List.Name, PassTimer.ScopeKind.List );
+				else if ( !recording.CarriedFrom ) timer.CarriedBoundary( recording.List, recording.CarriedGroup, begin: true );
 			}
 		}
 
@@ -244,7 +278,7 @@ internal sealed partial class BackendContext : GpuContext
 		if ( recording.Active is { } last && last != this && last.recording == recording ) return;
 
 		CloseScope();
-		device.PassTimer?.End( recording.List, recording.TimerScope );
+		EndListTiming();
 		recording.List.Close();
 		recording.Finished = true;
 	}
@@ -269,21 +303,20 @@ internal sealed partial class BackendContext : GpuContext
 			{
 				if ( recording.Active is { } last && last != this && last.recording == recording ) last.FlushClears();
 				CloseScope();
-				device.PassTimer?.End( recording.List, recording.TimerScope );
+				EndListTiming();
 			}
-			Span<SyncPoint> waits = stackalloc SyncPoint[1];
-			var waitCount = 0;
-			if ( wait.Handle != IntPtr.Zero ) waits[waitCount++] = device.PointOf( wait );
+			var waitPoint = wait.Handle != IntPtr.Zero ? device.PointOf( wait ) : default;
+			var waits = wait.Handle != IntPtr.Zero ? MemoryMarshal.CreateReadOnlySpan( ref waitPoint, 1 ) : ReadOnlySpan<SyncPoint>.Empty;
 			if ( recording.Layouts is not null )
 			{
 				var fixUpStart = GraphMeasure.Now();
 				var fixUpLists = LayoutFixUps;
-				using ( Zones.LayoutFixUps.Start() ) SubmitLayoutFixUps( recording, waits[..waitCount] );
+				using ( Zones.LayoutFixUps.Start() ) SubmitLayoutFixUps( recording, waits );
 				if ( GraphMeasure.Enabled ) GraphMeasure.AddFixUps( GraphMeasure.Now() - fixUpStart, LayoutFixUps != fixUpLists );
 			}
 
 			recording.Submitted = true;
-			var point = waitCount == 0 && device.BatchSubmits ? Gpu.SubmitLater( recording.List ) : Gpu.Submit( recording.List, waits[..waitCount] );
+			var point = waits.IsEmpty && device.BatchSubmits ? Gpu.SubmitLater( recording.List ) : Gpu.Submit( recording.List, waits );
 			recording.Accepted = true;
 			recording.Before.Clear();
 
@@ -315,10 +348,17 @@ internal sealed partial class BackendContext : GpuContext
 		}
 	}
 
+	void EndListTiming()
+	{
+		if ( device.PassTimer is not { } timer ) return;
+		if ( recording.CarriedGroup < 0 ) timer.End( recording.List, recording.TimerScope );
+		else if ( !recording.CarriedInto ) timer.CarriedBoundary( recording.List, recording.CarriedGroup, begin: false );
+	}
+
 	internal override void CarryRendering( bool fromPrevious, bool intoNext )
 	{
 		// Only lists of their own, submitted together: a suspended scope can't cross a submission
-		var carry = device.CarryScopes && device.BatchSubmits && !borrowed && recording is not null;
+		var carry = !borrowed && recording is { CarriedGroup: >= 0 };
 		resumeFirst = carry && fromPrevious;
 		suspendScopes = carry && intoNext;
 	}
@@ -686,7 +726,8 @@ internal sealed partial class BackendContext : GpuContext
 
 	public override void Bind( in StageTarget target )
 	{
-		if ( boundValid && target.Color == bound.Color && target.Depth == bound.Depth && target.Normals == bound.Normals && target.DepthSlice == bound.DepthSlice && target.SrgbWrite == bound.SrgbWrite )
+		if ( boundValid && target.Color == bound.Color && target.Depth == bound.Depth && target.Normals == bound.Normals
+			&& target.DepthSlice == bound.DepthSlice && target.SrgbWrite == bound.SrgbWrite && target.Viewport.Equals( bound.Viewport ) )
 		{
 			bound = target;
 			ApplyViewport();
@@ -715,7 +756,8 @@ internal sealed partial class BackendContext : GpuContext
 	bool ScopeMatches()
 	{
 		var r = recording;
-		return r.Rendering && r.Color == bound.Color && r.Depth == bound.Depth && r.Normals == bound.Normals && r.Slice == bound.DepthSlice && r.Srgb == bound.SrgbWrite;
+		return r.Rendering && r.Color == bound.Color && r.Depth == bound.Depth && r.Normals == bound.Normals
+			&& r.Slice == bound.DepthSlice && r.Srgb == bound.SrgbWrite && r.Viewport.Equals( bound.Viewport );
 	}
 
 	/// <summary>
@@ -735,9 +777,37 @@ internal sealed partial class BackendContext : GpuContext
 
 		// The opaque pass's normals go beside colour only
 		var normals = color is null ? null : bound.Normals as BackendTexture;
-		if ( color is not null ) Transition( color, ImageLayout.ColorTarget );
-		if ( normals is not null ) Transition( normals, ImageLayout.ColorTarget );
-		if ( depth is not null ) Transition( depth, ImageLayout.DepthTarget );
+		var width = color?.Width ?? depth.Width;
+		var height = color?.Height ?? depth.Height;
+		if ( depth is not null ) { width = Math.Min( width, depth.Width ); height = Math.Min( height, depth.Height ); }
+		if ( normals is not null ) { width = Math.Min( width, normals.Width ); height = Math.Min( height, normals.Height ); }
+
+		(int X, int Y, int Width, int Height)? area = null;
+		var viewport = bound.Viewport;
+		if ( viewport.Width > 0 && viewport.Height > 0 )
+		{
+			var left = Math.Clamp( (int)viewport.Left, 0, width );
+			var top = Math.Clamp( (int)viewport.Top, 0, height );
+			var right = Math.Clamp( (int)MathF.Ceiling( viewport.Right ), left, width );
+			var bottom = Math.Clamp( (int)MathF.Ceiling( viewport.Bottom ), top, height );
+			if ( right == left || bottom == top ) return false;
+			if ( left != 0 || top != 0 || right != width || bottom != height ) area = (left, top, right - left, bottom - top);
+		}
+
+		var colorSame = color is not null && !Transition( color, ImageLayout.ColorTarget );
+		colorSame |= normals is not null && !Transition( normals, ImageLayout.ColorTarget );
+		var depthSame = depth is not null && !Transition( depth, ImageLayout.DepthTarget );
+
+		// Beginning a new scope loads or overwrites the attachment stores from earlier scopes, even across lists.
+		// A layout transition already orders that attachment, and a scope genuinely resuming hasn't stored yet.
+		var resume = resumeFirst && !clearColor && !clearDepth && r.List.CanResumeRendering;
+		if ( !resume && (colorSame || depthSame) )
+		{
+			var stages = (colorSame ? PipelineStage.ColorTargetOutput : PipelineStage.None) | (depthSame ? DepthTests : PipelineStage.None);
+			var writes = (colorSame ? MemoryAccess.ColorTargetWrite : MemoryAccess.None) | (depthSame ? MemoryAccess.DepthTargetWrite : MemoryAccess.None);
+			var reads = (colorSame ? MemoryAccess.ColorTargetRead : MemoryAccess.None) | (depthSame ? MemoryAccess.DepthTargetRead : MemoryAccess.None);
+			r.List.Barrier( stages, writes, stages, reads | writes );
+		}
 
 		Span<ColorTarget> colors = stackalloc ColorTarget[2];
 		var colorCount = 0;
@@ -775,16 +845,17 @@ internal sealed partial class BackendContext : GpuContext
 		};
 
 		// A scope that clears begins anew; one carried from the list before resumes it
-		var flags = (resumeFirst && !clearColor && !clearDepth ? RenderingFlags.Resume : RenderingFlags.None) | (suspendScopes ? RenderingFlags.Suspend : RenderingFlags.None);
+		var flags = (resume ? RenderingFlags.Resume : RenderingFlags.None) | (suspendScopes ? RenderingFlags.Suspend : RenderingFlags.None);
 		resumeFirst = false;
 		clearColor = clearDepth = false;
-		r.List.BeginRendering( colors[..colorCount], depthTarget, flags );
+		r.List.BeginRendering( colors[..colorCount], depthTarget, flags, area );
 		r.Rendering = true;
 		r.Color = color;
 		r.Depth = depth;
 		r.Normals = normals;
 		r.Slice = bound.DepthSlice;
 		r.Srgb = bound.SrgbWrite;
+		r.Viewport = viewport;
 		r.Pipeline = default;
 		r.BindVersion = -1;
 		ApplyViewport();
@@ -855,11 +926,11 @@ internal sealed partial class BackendContext : GpuContext
 		if ( rect.Width <= 0 || rect.Height <= 0 ) rect = new Rect( 0, 0, width, height );
 		// The depth range as given, as Source 2's contexts set it: the 2D sky draws at [0, 0], at the far plane
 		r.List.SetViewport( rect.Left, rect.Top, rect.Width, rect.Height, bound.MinZ, bound.MaxZ );
-		r.List.SetScissor( (int)rect.Left, (int)rect.Top, (int)MathF.Ceiling( rect.Width ), (int)MathF.Ceiling( rect.Height ) );
 	}
 
 	public override void SetViewport( Rect rect, float minZ = 0, float maxZ = 1 )
 	{
+		if ( !rect.Equals( bound.Viewport ) ) CloseScope();
 		bound = bound with { Viewport = rect, MinZ = minZ, MaxZ = maxZ };
 		ApplyViewport();
 	}
@@ -879,12 +950,8 @@ internal sealed partial class BackendContext : GpuContext
 	{
 		if ( recording is null || !boundValid || bound.Depth is not BackendTexture depth ) return;
 
-		// Cache regions can overlap, including in separately recorded lists. First-use layout fix-ups
-		// don't emit barriers when the preceding list has already left the image in DepthTarget.
 		CloseScope();
 		System.Threading.Interlocked.Increment( ref depth.DepthClears );
-		Transition( depth, ImageLayout.DepthTarget );
-		List.Barrier( LayoutBarrier( depth.Handle, ImageLayout.DepthTarget, ImageLayout.DepthTarget ) );
 		resumeFirst = false;
 		if ( EnsureScope() ) List.ClearDepthRegion( x, y, width, height );
 	}
@@ -896,14 +963,10 @@ internal sealed partial class BackendContext : GpuContext
 	// Layout tracking's calls, time and barriers since this context's list began, while measuring (GraphMeasure)
 	long measuredTransitions, measuredTicks, measuredBarriers;
 
-	void Transition( BackendTexture texture, ImageLayout layout, bool always = false, int firstMip = 0 )
+	bool Transition( BackendTexture texture, ImageLayout layout, bool always = false, int firstMip = 0 )
 	{
-		if ( texture is null ) return;
-		if ( !GraphMeasure.Enabled )
-		{
-			Move( texture, layout, always, firstMip );
-			return;
-		}
+		if ( texture is null ) return false;
+		if ( !GraphMeasure.Enabled ) return Move( texture, layout, always, firstMip );
 
 		var start = System.Diagnostics.Stopwatch.GetTimestamp();
 		var moved = Move( texture, layout, always, firstMip );
@@ -911,6 +974,7 @@ internal sealed partial class BackendContext : GpuContext
 		measuredTransitions++;
 		if ( moved ) measuredBarriers++;
 		if ( GraphMeasure.Listing ) GraphMeasure.Used( recording.List, texture.Handle.Index, texture.Handle.Generation, texture.Name, (int)layout, moved );
+		return moved;
 	}
 
 	/// <summary>
@@ -1065,6 +1129,12 @@ internal sealed partial class BackendContext : GpuContext
 		else List.Barrier( PipelineStage.AllCommands, MemoryAccess.MemoryWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead | MemoryAccess.MemoryWrite );
 	}
 
+	internal override void BufferBarriers( ReadOnlySpan<GpuBuffer> buffers, GpuStage srcStage, GpuAccess srcAccess, GpuStage dstStage, GpuAccess dstAccess )
+	{
+		// BufferBarrier records a global memory barrier on this backend.
+		if ( !buffers.IsEmpty ) BufferBarrier( buffers[0], srcStage, srcAccess, dstStage, dstAccess );
+	}
+
 	//
 	// Parameters
 	//
@@ -1132,7 +1202,7 @@ internal sealed partial class BackendContext : GpuContext
 		if ( recording is null ) return default;
 		if ( Census ) CensusScope( name, pop: false );
 		List.BeginLabel( name );
-		if ( device.PassTimer is not { } timer ) return new GpuScope( 1, false );
+		if ( recording.CarriedGroup >= 0 || device.PassTimer is not { } timer ) return new GpuScope( 1, false );
 
 		// Statistics queries begin and end outside rendering here, so the scope can't straddle one; an outer scope counts for the ones inside
 		var count = timer.Statistics && recording.Counting < 0;
@@ -1173,7 +1243,7 @@ internal sealed partial class BackendContext : GpuContext
 		if ( material is not BackendMaterial { Shader: { } shader } m || mesh.Geometry is not IBackendGeometry source || !source.Use() ) return false;
 		if ( (indirect.InstanceIds ?? InstanceIds?.Resource as BackendBuffer) is not { } instanceIds ) return false;
 
-		var mode = ModeName( shader, shaderMode );
+		var mode = CachedModeName( shader, shaderMode );
 		if ( mode is null ) return false;
 
 		var variant = Variant( m, mode );
@@ -1367,6 +1437,41 @@ internal sealed partial class BackendContext : GpuContext
 		return array;
 	}
 
+	readonly record struct ReflectedBinding( ShaderResource Resource, StringToken Attribute, int BufferSize );
+
+	sealed class ReflectedPlan
+	{
+		public readonly ReflectedBinding[][] Bindings;
+
+		public ReflectedPlan( ShaderVariant variant )
+		{
+			Bindings = new ReflectedBinding[variant.Sets.Length][];
+			for ( int set = 0; set < Bindings.Length; set++ )
+			{
+				if ( !variant.Sets[set].IsValid ) continue;
+				var stage = set == ShaderAbi.FragmentSet ? variant.Pixel : variant.Compute ?? variant.Vertex;
+				var slots = new List<ReflectedBinding>();
+				foreach ( var resource in variant.ResourceSpan )
+				{
+					if ( resource.Set != set ) continue;
+					var size = 0;
+					if ( resource.Kind == ShaderResourceKind.ConstantBuffer )
+						foreach ( var layout in stage.Program.ConstantBuffers )
+							if ( layout.Name == resource.Name ) size = Math.Max( size, layout.Size );
+					var usesAttribute = resource.Kind is ShaderResourceKind.ConstantBuffer or ShaderResourceKind.Buffer
+						|| (resource.Kind == ShaderResourceKind.Texture && resource.Variable.Source != VariableSource.Material);
+					slots.Add( new( resource, usesAttribute ? Token( resource.Name ) : default, size ) );
+				}
+				Bindings[set] = slots.ToArray();
+			}
+		}
+	}
+
+	static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ShaderVariant, ReflectedPlan> reflectedPlans = new();
+	readonly record struct ReflectedInputs( int Pass, int Object, int Lighting, BackendMaterial Material, int MaterialVersion, bool Tangent );
+	readonly Dictionary<(ShaderStage Stage, int Set, int Slot, ShaderResourceKind Kind), (ReflectedInputs Inputs, Binding Binding)> reflectedUniforms = new();
+	long reflectedRecording;
+
 	/// <summary>
 	/// Bind a variant's sets 0 to 3 for a draw with <paramref name="material"/>.
 	/// </summary>
@@ -1374,29 +1479,36 @@ internal sealed partial class BackendContext : GpuContext
 	{
 		var r = recording;
 		BindViewSet( r.List );
+		if ( reflectedRecording != r.Started || reflectedUniforms.Count >= 1024 )
+		{
+			reflectedUniforms.Clear();
+			reflectedRecording = r.Started;
+		}
+		var plan = reflectedPlans.GetValue( variant, static v => new( v ) );
+		var pass = new ReflectedInputs( attributes.Version, objectLayer?.Version ?? 0, lightingLayer?.Version ?? 0, null, 0, false );
+		var values = pass with { Material = material, MaterialVersion = material.Version, Tangent = uncompressedTangentFrame };
 		var defaults = device.Defaults;
 		Span<Binding> bindings = stackalloc Binding[64];
 
 		for ( int set = 0; set < variant.Sets.Length; set++ )
 		{
-			if ( !variant.Sets[set].IsValid ) continue;
+			if ( plan.Bindings[set] is not { } slots ) continue;
 			if ( set == ShaderAbi.FragmentSet && depthOnly ) continue;
 
+			if ( slots.Length > bindings.Length ) throw new InvalidOperationException( $"{variant} binds more than {bindings.Length} resources in set {set}" );
 			var count = 0;
-			foreach ( var resource in variant.ResourceSpan )
+			var stage = set == ShaderAbi.FragmentSet ? variant.Pixel : variant.Compute ?? variant.Vertex;
+			foreach ( var slot in slots )
 			{
-				if ( resource.Set != set ) continue;
-				if ( count == bindings.Length ) throw new InvalidOperationException( $"{variant} binds more than {bindings.Length} resources in set {set}" );
-
-				var stage = set == ShaderAbi.FragmentSet ? variant.Pixel : variant.Compute ?? variant.Vertex;
+				var resource = slot.Resource;
 				bindings[count++] = resource.Kind switch
 				{
-					ShaderResourceKind.MaterialConstants => MaterialConstants( material, stage, resource.Binding ),
-					ShaderResourceKind.ConstantBuffer => ConstantBuffer( stage, resource ),
-					ShaderResourceKind.Buffer => Lookup( Token( resource.Name ) ) is GpuBuffer { Resource: BackendBuffer { Live: true } buffer }
+					ShaderResourceKind.MaterialConstants => ReflectedUniform( stage, slot, values ),
+					ShaderResourceKind.ConstantBuffer => ReflectedUniform( stage, slot, pass ),
+					ShaderResourceKind.Buffer => Lookup( slot.Attribute ) is GpuBuffer { Resource: BackendBuffer { Live: true } buffer }
 						? Binding.Storage( resource.Binding, buffer.Handle )
 						: defaults.For( resource ),
-					ShaderResourceKind.Texture => Texture( material, resource ),
+					ShaderResourceKind.Texture => Texture( material, resource, slot.Attribute ),
 					_ => defaults.For( resource ),
 				};
 			}
@@ -1412,6 +1524,18 @@ internal sealed partial class BackendContext : GpuContext
 	/// A stage's material constants, from the material and this context's attributes over the shader's defaults, in
 	/// upload memory.
 	/// </summary>
+	Binding ReflectedUniform( ShaderStage stage, in ReflectedBinding slot, ReflectedInputs inputs )
+	{
+		var resource = slot.Resource;
+		var key = (stage, resource.Set, resource.Binding, resource.Kind);
+		if ( reflectedUniforms.TryGetValue( key, out var known ) && known.Inputs == inputs ) return known.Binding;
+		var binding = resource.Kind == ShaderResourceKind.MaterialConstants
+			? MaterialConstants( inputs.Material, stage, resource.Binding )
+			: ConstantBuffer( slot );
+		reflectedUniforms[key] = (inputs, binding);
+		return binding;
+	}
+
 	Binding MaterialConstants( BackendMaterial material, ShaderStage stage, int binding )
 	{
 		var size = stage.MaterialBuffer.Size;
@@ -1444,14 +1568,11 @@ internal sealed partial class BackendContext : GpuContext
 	/// A constant buffer the engine fills, copied into upload memory at the size the shader was compiled with; zeros
 	/// if it was never set.
 	/// </summary>
-	Binding ConstantBuffer( ShaderStage stage, in ShaderResource resource )
+	Binding ConstantBuffer( in ReflectedBinding slot )
 	{
-		var data = Lookup( Token( resource.Name ) ) as byte[];
-		var size = data?.Length ?? 0;
-		foreach ( var layout in stage.Program.ConstantBuffers )
-		{
-			if ( layout.Name == resource.Name ) size = Math.Max( size, layout.Size );
-		}
+		var resource = slot.Resource;
+		var data = Lookup( slot.Attribute ) as byte[];
+		var size = Math.Max( slot.BufferSize, data?.Length ?? 0 );
 
 		if ( size == 0 ) return device.Defaults.For( resource );
 
@@ -1466,11 +1587,11 @@ internal sealed partial class BackendContext : GpuContext
 	/// A texture: the material's for material variables, else the attribute of its name, when it's ready to sample
 	/// and the shape the shader expects; a default otherwise.
 	/// </summary>
-	Binding Texture( BackendMaterial material, in ShaderResource resource )
+	Binding Texture( BackendMaterial material, in ShaderResource resource, StringToken attribute )
 	{
 		BackendTexture texture = null;
 		if ( resource.Variable.Source == VariableSource.Material ) material.Textures.TryGetValue( resource.Variable.Name, out texture );
-		else texture = Lookup( Token( resource.Name ) ) as BackendTexture;
+		else return AttributeTexture( resource, Lookup( attribute ) );
 
 		// The same checks as material objects' bindings, a texture of the wrong shape said in development builds
 		return TextureBinding( Gpu, device.Defaults, texture, texture is { IsValid: true } ? SampledLayoutOf( texture ) : ImageLayout.Undefined, resource );
@@ -1510,6 +1631,25 @@ internal sealed partial class BackendContext : GpuContext
 		List.Barrier( PipelineStage.AllCommands, MemoryAccess.MemoryRead, PipelineStage.Transfer, MemoryAccess.TransferWrite );
 		List.UpdateBuffer( target.Handle, MemoryMarshal.AsBytes( data ), offsetBytes );
 		List.Barrier( PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead );
+	}
+
+	internal override void UploadBufferRegions<T>( GpuBuffer buffer, ReadOnlySpan<T> data, ReadOnlySpan<(int Start, int Count)> regions, int firstElement )
+	{
+		if ( recording is null || buffer.Resource is not BackendBuffer target || regions.IsEmpty ) return;
+		var standalone = !batchingBufferUploads;
+		if ( standalone ) BeginBufferUploadBatch();
+		try { List.UpdateBufferRegions( target.Handle, data, regions, firstElement ); }
+		finally { if ( standalone ) EndBufferUploadBatch(); }
+	}
+
+	internal override bool ReplicateBufferPrefix( GpuBuffer buffer, int regionBytes, int regions )
+	{
+		if ( recording is null || buffer.Resource is not BackendBuffer target ) return false;
+		CloseScope();
+		List.Barrier( PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.Transfer, MemoryAccess.TransferRead );
+		for ( int region = 1; region < regions; ++region )
+			List.CopyBuffer( target.Handle, 0, target.Handle, (long)region * regionBytes, regionBytes );
+		return true;
 	}
 
 	public override void ReadBuffer( GpuBuffer buffer, int offset, int bytes, GpuReadback callback )
@@ -1554,6 +1694,15 @@ internal sealed partial class BackendContext : GpuContext
 		List.CopyTextureRegion( from.Handle, to.Handle, sourceX, sourceY, destinationX, destinationY, width, height );
 	}
 
+	internal override void CopyShadowCubeFace( GpuTexture source, GpuTexture destination, int face )
+	{
+		if ( recording is null || source is not BackendTexture from || destination is not BackendTexture to ) return;
+		CloseScope();
+		Transition( from, ImageLayout.CopySource, always: true );
+		Transition( to, ImageLayout.CopyDestination, always: true );
+		List.CopyTextureRegion( from.Handle, to.Handle, 0, 0, 0, 0, from.Width, from.Height, sourceLayer: face, destinationLayer: face );
+	}
+
 	public override void CopyToOutput( in RenderOutput output, Rect viewport )
 	{
 		// Only texture outputs: windows present what a ViewTarget holds themselves (BackendDevice.Unwrap)
@@ -1585,6 +1734,41 @@ internal sealed partial class BackendContext : GpuContext
 		ResolveInto( target.Color as BackendTexture, target.Resolved as BackendTexture );
 	}
 
+	public override void Resolve( in RenderOutput output, RectInt viewport )
+	{
+		if ( recording is null || output.Target is not { Samples: > 1 } target
+			|| target.Color is not BackendTexture source || target.Resolved is not BackendTexture destination
+			|| viewport.Width <= 0 || viewport.Height <= 0 ) return;
+		if ( viewport.Left == 0 && viewport.Top == 0 && viewport.Width == source.Width && viewport.Height == source.Height )
+		{
+			ResolveInto( source, destination );
+			return;
+		}
+
+		CloseScope();
+		Transition( source, ImageLayout.CopySource, always: true );
+		Transition( destination, ImageLayout.CopyDestination, always: true );
+		List.ResolveTextureRegion( source.Handle, destination.Handle, (viewport.Left, viewport.Top, viewport.Width, viewport.Height) );
+	}
+
+	public override void ResolveDepth( GpuTexture source, GpuTexture destination, RectInt viewport )
+	{
+		if ( recording is null || source is not BackendTexture from || destination is not BackendTexture to
+			|| viewport.Width <= 0 || viewport.Height <= 0 ) return;
+
+		CloseScope();
+		Transition( from, ImageLayout.DepthTarget, always: true );
+		Transition( to, ImageLayout.DepthTarget, always: true );
+		List.BeginRendering( [], new DepthTarget
+		{
+			Texture = from.Handle,
+			Load = LoadOp.Load,
+			Store = StoreOp.Store,
+			ResolveTarget = to.Handle,
+		}, area: (viewport.Left, viewport.Top, viewport.Width, viewport.Height) );
+		List.EndRendering();
+	}
+
 	public override void ResolveScratch( in RenderOutput output, RectInt viewport )
 	{
 		if ( recording is null || output.Scratch is not BackendTexture scratch || output.Texture is not BackendTexture texture ) return;
@@ -1608,6 +1792,7 @@ internal sealed partial class BackendContext : GpuContext
 	GpuTexture frameBufferCopy;
 	Rect frameBufferCopyViewport;
 	bool frameBufferCopied, frameBufferMadeBefore;
+	bool frameBufferHistoryValid, copiedNewFrameBuffer;
 
 	public override void BeginFrameBufferReads( GpuTexture copy, Rect viewport, bool madeBefore = false )
 	{
@@ -1615,10 +1800,18 @@ internal sealed partial class BackendContext : GpuContext
 		frameBufferCopyViewport = viewport;
 		frameBufferCopied = false;
 		frameBufferMadeBefore = madeBefore;
+		frameBufferHistoryValid = copiedNewFrameBuffer = false;
 		FrameBufferReadArea = FrameBufferReadArea.All;
 	}
 
-	public override void EndFrameBufferReads() => frameBufferCopy = null;
+	internal override bool HasCopiedFrameBuffer => copiedNewFrameBuffer;
+	internal override void SetFrameBufferCopyHistory( bool valid ) => frameBufferHistoryValid = valid;
+
+	public override void EndFrameBufferReads()
+	{
+		frameBufferCopy = null;
+		frameBufferHistoryValid = copiedNewFrameBuffer = false;
+	}
 
 	public override void CopyFrameBuffer()
 	{
@@ -1630,8 +1823,10 @@ internal sealed partial class BackendContext : GpuContext
 		var scope = frameBufferMadeBefore ? default : BeginGpuScope( "Frame Buffer Copy" );
 		var viewport = frameBufferCopyViewport;
 
-		// With mips, the depth-aware mask, made with the copy in one pass where it can be; then the mips for blurred refraction
-		var masked = !frameBufferMadeBefore && device.FrameBufferCopyMips && copy.Mips > 1;
+		// Later segments can record concurrently with the producer, so all segments must agree up front whether a full mip
+		// view is safe. Without a guaranteed transfer backup, bind only mip 0 even when a mip variant might be available.
+		var fullMipView = device.FrameBufferCopyMips && copy.Mips > 1 && Gpu.SupportsBlitInto( BackendDevice.FormatOf( copy ) );
+		var masked = !frameBufferMadeBefore && fullMipView;
 		if ( !frameBufferMadeBefore && !(masked && CopyFrameBufferMasked( source, copy, viewport )) )
 		{
 			int x = (int)viewport.Left, y = (int)viewport.Top;
@@ -1647,10 +1842,11 @@ internal sealed partial class BackendContext : GpuContext
 			if ( masked ) MaskFrameBufferCopy( copy, viewport, null );
 		}
 
+		copiedNewFrameBuffer = !frameBufferMadeBefore && copy.Mips == 1;
 		if ( masked )
 		{
 			var mips = BeginGpuScope( "Frame Buffer Copy Mips" );
-			GenerateFrameBufferCopyMips( copy, viewport );
+			copiedNewFrameBuffer = GenerateFrameBufferCopyMips( copy, viewport );
 			EndGpuScope( mips );
 		}
 
@@ -1659,7 +1855,8 @@ internal sealed partial class BackendContext : GpuContext
 
 		EndGpuScope( scope );
 
-		attributes.Set( FrameBufferCopyTexture, frameBufferCopy );
+		if ( copy.Mips > 1 && (!fullMipView || !frameBufferMadeBefore && !copiedNewFrameBuffer) ) attributes.Set( FrameBufferCopyTexture, copy, 0 );
+		else attributes.Set( FrameBufferCopyTexture, copy );
 		attributes.Set( FrameBufferCopyRectangle, new Vector4( 0, 0, viewport.Width / frameBufferCopy.Width, viewport.Height / frameBufferCopy.Height ) );
 	}
 

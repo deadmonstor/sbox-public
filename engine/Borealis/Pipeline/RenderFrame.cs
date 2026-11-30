@@ -74,10 +74,13 @@ internal sealed class RenderFrame
 	public GpuTexture ContactShadowMask { get; internal set; }
 
 	/// <summary>
-	/// The copy of the frame its translucent frame buffer readers sample, made on the main thread when it prepares; null when
-	/// nothing in the main view reads it.
+	/// The copy sampled by translucent draws, acquired during setup only when needed.
 	/// </summary>
 	public GpuTexture FrameBufferCopy { get; internal set; }
+	internal bool WantsFrameBufferCopy;
+	internal bool FrameBufferHistoryValid;
+	bool copiedFrameBuffer;
+	internal bool CopiedFrameBuffer => global::System.Threading.Volatile.Read( ref copiedFrameBuffer );
 
 	/// <summary>Where on the main view's screen what reads <see cref="FrameBufferCopy"/> is.</summary>
 	internal FrameBufferReadArea FrameBufferReadArea { get; set; }
@@ -87,6 +90,15 @@ internal sealed class RenderFrame
 	/// (<see cref="ScreenSpaceReflectionsLayer.NormalsFor"/>).
 	/// </summary>
 	public GpuTexture Normals { get; internal set; }
+
+	/// <summary>Result of resolving the visibility debug view in this frame, if requested.</summary>
+	internal IdsViewResult? VisibilityIdsResult { get; set; }
+
+	// Single-sample depth for final overlays on a direct MSAA target.
+	internal GpuTexture ResolvedOverlayDepth;
+
+	/// <summary>Whether the depth chain is bound by setup before any recording worker starts.</summary>
+	internal bool DepthChainScheduled;
 
 	/// <summary>
 	/// Accumulated segment draw counts.
@@ -125,6 +137,10 @@ internal sealed class RenderFrame
 		ContactShadowMask = null;
 		Normals = null;
 		Recorded = default;
+		copiedFrameBuffer = false;
+		FrameBufferHistoryValid = false;
+		VisibilityIdsResult = null;
+		DepthChainScheduled = false;
 		ColorBeforeOpaque = !System.IsSkyboxSystem && stages is not null && stages.DrawsAt( RenderStage.AfterDepthPrepass );
 
 		// The 3D skybox draws as it is
@@ -159,6 +175,8 @@ internal sealed class RenderFrame
 		Skybox = null;
 		ContactShadowMask = null;
 		Normals = null;
+		FrameBufferCopy = null;
+		ResolvedOverlayDepth = null;
 	}
 
 	/// <summary>
@@ -261,6 +279,8 @@ internal sealed class RenderFrame
 			Attributes = rc.Attributes,
 			Color = stageColor,
 			Depth = samples == target.Samples ? target.Depth : null,
+			PrepassDepthAvailable = System.DepthPrepass,
+			VisibilityIdsResult = VisibilityIdsResult,
 			Normals = normals && !final ? Normals : null,
 			HdrColor = final ? target.Resolved : target.Color,
 			SrgbWrite = srgbWrite,
@@ -289,7 +309,7 @@ internal sealed class RenderFrame
 		if ( Stages is null ) return;
 
 		var start = Stopwatch.GetTimestamp();
-		Stages.RenderEarlyPostProcess( stage, queue, Target( rc, color: false, final: false ) );
+		Stages.RenderEarlyPostProcess( stage, queue, Target( rc, color: false, final: false ) with { Depth = null } );
 		rc.Invalidate();
 		StagesMs += Stopwatch.GetElapsedTime( start ).TotalMilliseconds;
 	}
@@ -347,11 +367,21 @@ internal sealed class RenderFrame
 			// Parts are submitted in order: one after the first reader's finds the copy made
 			var reader = first > 0 ? System.FirstFrameBufferReader( view, layer ) : -1;
 			rc.BeginFrameBufferReads( FrameBufferCopy, View.Viewport, madeBefore: reader >= 0 && reader < first );
+			rc.SetFrameBufferCopyHistory( FrameBufferHistoryValid );
 			rc.FrameBufferReadArea = FrameBufferReadArea;
 		}
 
-		System.DrawRange( rc, view, layer, first, count, ref stats );
-
-		if ( copies ) rc.EndFrameBufferReads();
+		try
+		{
+			System.DrawRange( rc, view, layer, first, count, ref stats );
+		}
+		finally
+		{
+			if ( copies )
+			{
+				if ( rc.HasCopiedFrameBuffer ) global::System.Threading.Volatile.Write( ref copiedFrameBuffer, true );
+				rc.EndFrameBufferReads();
+			}
+		}
 	}
 }

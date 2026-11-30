@@ -10,7 +10,7 @@ internal abstract class OutputOverlayLayer : MeshLayer
 	static readonly StringToken ForwardMode = new( "Forward" );
 
 	/// <summary>
-	/// Bind HDR depth when its sample count matches the output.
+	/// Bind scene depth, resolved for a direct multisampled output.
 	/// </summary>
 	protected bool WithDepth { get; init; }
 
@@ -29,13 +29,23 @@ internal abstract class OutputOverlayLayer : MeshLayer
 	// Cube captures draw none (StandardPipeline)
 	public override bool IsNeeded( RenderFrame frame ) => !frame.View.Capture && frame.RunCount( this ) > 0;
 
+	public override void BeforeSegments( RenderFrame frame, GpuContext frameContext )
+	{
+		var output = frame.Output;
+		if ( !WithDepth || output.Texture is not null || output.Samples == 1 || frame.ResolvedOverlayDepth is not null ) return;
+
+		var depth = output.Target.Depth;
+		frame.ResolvedOverlayDepth = frame.System.Transients.Get( TransientTextureRole.ResolvedOverlayDepth,
+			TextureDesc.Target( depth.Width, depth.Height, depth.Format ) );
+	}
+
 	/// <summary>
 	/// Bind output colour and optional HDR depth, including the custom-object restore target.
 	/// </summary>
 	public override void Begin( RenderFrame frame, GpuContext rc, ViewPass view, bool start )
 	{
 		var target = frame.Target( rc, color: true, final: true );
-		if ( !WithDepth ) target = target with { Depth = default };
+		target = target with { Depth = WithDepth ? target.Depth ?? frame.ResolvedOverlayDepth : null };
 		frame.BeginPass( rc, target, ToneMapScalar );
 	}
 }

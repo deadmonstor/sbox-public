@@ -40,7 +40,7 @@ public sealed class CubeCapture : IDisposable
 	readonly int size;
 	readonly RenderSystem[] faces = new RenderSystem[6];
 	readonly ViewTarget[] targets = new ViewTarget[6];
-	readonly BufferHandle staging, red;
+	readonly BufferHandle red;
 	readonly BackendTexture filterSource;
 
 	// RGBA16F, for cubes kept in another format (CompactFormat): faces, clear and filter happen here, then go to the cube
@@ -59,7 +59,6 @@ public sealed class CubeCapture : IDisposable
 		gpu = device.Gpu;
 		this.size = size;
 		// Depth without a stencil, which a face whose draws need one gets before it records (RenderSystem.DepthFormat)
-		staging = gpu.CreateBuffer( new BufferInfo { Size = 6L * size * size * 8, Usage = BufferUsage.CopySource, Name = "Cube capture faces" } );
 		red = gpu.CreateBuffer( new BufferInfo { Size = (long)size * size * 8, Usage = BufferUsage.CopySource, Name = "Cube capture red" } );
 		gpu.WriteBuffer( red, RedFace( size ) );
 		filterSource = (BackendTexture)CreateCube( device, size, "Cube capture filter source" );
@@ -239,20 +238,15 @@ public sealed class CubeCapture : IDisposable
 	}
 
 	/// <summary>
-	/// The finished face into mip 0 of its slice, through the staging buffer, the face's colour left in the layout its frame
-	/// left it in, as its render system expects to find it next time.
+	/// The finished face into mip 0 of its slice, leaving the face's colour in the layout its frame used.
 	/// </summary>
 	void CopyFace( int face, ViewTarget target, BackendTexture cube )
 	{
 		var (color, layout) = BackendDevice.Unwrap( target.Color );
-		var offset = (long)face * size * size * 8;
 		var list = gpu.BeginCommandList( QueueType.Graphics, "Cube capture face copy" );
 		list.Barrier( TextureBarrier.Transition( color, layout, ImageLayout.CopySource, PipelineStage.AllCommands, MemoryAccess.MemoryWrite, PipelineStage.Transfer, MemoryAccess.TransferRead ) );
-		list.Barrier( PipelineStage.Transfer, MemoryAccess.TransferRead | MemoryAccess.TransferWrite, PipelineStage.Transfer, MemoryAccess.TransferWrite );
-		list.CopyTextureToBuffer( color, 0, 0, staging, offset );
-		list.Barrier( new BufferBarrier { Buffer = staging, SourceStage = PipelineStage.Transfer, SourceAccess = MemoryAccess.TransferWrite, DestinationStage = PipelineStage.Transfer, DestinationAccess = MemoryAccess.TransferRead } );
 		list.Barrier( Mip( cube.Handle, 0, 1, ImageLayout.ShaderRead, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, face ) );
-		list.CopyBufferToTexture( staging, offset, cube.Handle, 0, face, size, size );
+		list.CopyTextureRegion( color, cube.Handle, 0, 0, 0, 0, size, size, destinationLayer: face );
 		list.Barrier( Mip( cube.Handle, 0, 1, ImageLayout.CopyDestination, ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.ShaderRead, face ) );
 		if ( layout != ImageLayout.CopySource && layout != ImageLayout.Undefined )
 			list.Barrier( TextureBarrier.Transition( color, ImageLayout.CopySource, layout, PipelineStage.Transfer, MemoryAccess.TransferRead, PipelineStage.AllCommands, MemoryAccess.MemoryRead | MemoryAccess.MemoryWrite ) );
@@ -339,7 +333,7 @@ public sealed class CubeCapture : IDisposable
 		LayerCount = layer < 0 ? 0 : 1,
 	};
 
-	/// <summary>Free the faces' render systems and targets, the staging buffers and the filter's copy, once the GPU is idle.</summary>
+	/// <summary>Free the faces' render systems and targets, the clear buffer and the filter's copy, once the GPU is idle.</summary>
 	public void Dispose()
 	{
 		gpu.WaitIdle();
@@ -347,7 +341,6 @@ public sealed class CubeCapture : IDisposable
 		foreach ( var target in targets ) target?.Dispose();
 		filterSource.Dispose();
 		work?.Dispose();
-		gpu.Destroy( staging );
 		gpu.Destroy( red );
 		drawer.Dispose();
 	}

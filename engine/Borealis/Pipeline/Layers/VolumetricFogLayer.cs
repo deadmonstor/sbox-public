@@ -15,6 +15,8 @@ internal sealed class VolumetricFogLayer : RenderLayer
 
 	public override void Record( RenderFrame frame, GpuContext rc, ref RenderStats stats )
 	{
-		frame.System.Fog.Render( rc, frame.View, frame.World.FogVolumes );
+		// The effects depth chain resolves MSAA from sample zero only. It isn't a conservative fog cutoff.
+		var hasDepthChain = frame.DepthChainScheduled && frame.Output.Target.Samples == 1;
+		frame.System.Fog.Render( rc, frame.View, frame.World.FogVolumes, hasDepthChain );
 	}
 }

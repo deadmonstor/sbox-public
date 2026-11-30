@@ -78,6 +78,7 @@ public sealed partial class RenderSystem
 	void PrepareSkybox( RenderWorld world, RenderView view )
 	{
 		if ( !StartSkybox( world, view ) ) return;
+		ResolveCollectAnimation( skyboxWorld );
 		CollectSkybox();
 		FinishSkybox( world, view );
 	}
@@ -96,14 +97,20 @@ public sealed partial class RenderSystem
 	void BeginSkybox( RenderWorld world, RenderView view )
 	{
 		if ( !ParallelRecording || JobDispatcher.MaxDegreeOfParallelism <= 1 ) return;
+		// Animation resolution can update every world holding a caster, so overlapping worlds prepare in order.
+		if ( world.Skybox3D is { } sky && world.SharesObjectsWith( sky.World ) ) return;
 
 		skyboxBegun = true;
 		skyboxStarted = StartSkybox( world, view );
 		if ( !skyboxStarted ) return;
 
+		// One caster may be mirrored into other worlds, so resolve on the owner before starting the read-only work.
+		ResolveCollectAnimation( skyboxWorld );
+
 		skyboxJob = JobDispatcher.Begin( 1, this, static ( system, _ ) =>
 		{
 			using var rendering = RenderHost.Rendering( system.Host );
+			using var allocations = Borealis.RendererAllocations.Measure();
 			using var zone = Zones.SkyboxCollect.Start();
 			system.CollectSkybox();
 		} );
@@ -167,6 +174,8 @@ public sealed partial class RenderSystem
 
 		skybox.frame.Begin( sky.World, skyboxView, frame.Output, null );
 		skybox.RenderNumber = RenderNumber;
+		if ( sky.World.Rendering == 0 ) sky.World.RefreshDrawnVolumes();
+		sky.World.Rendering++;
 		skyboxWorld = sky.World;
 		return true;
 	}
@@ -176,7 +185,7 @@ public sealed partial class RenderSystem
 	{
 		var world = skyboxWorld;
 		var stats = new RenderStats { Objects = world.Count };
-		skybox.Collect( world, skyboxView, ref stats );
+		skybox.Collect( world, skyboxView, ref stats, resolveAnimation: false );
 		skybox.Prepare( world, skyboxView );
 		stats.Lights = skybox.lightBinner.Count;
 		skybox.Stats = stats;
@@ -189,7 +198,7 @@ public sealed partial class RenderSystem
 
 		// Inherit main-world ambient and scaled fog.
 		var skyFrame = skybox.frame;
-		skyFrame.Space = new ViewEnvironment.ViewSpace { Lighting = world.Lighting, Scale = sky.Scale, OffsetZ = sky.Origin.z, Fog = fog, FogView = view, FogSun = shadows.Directional, Origin = sky.Origin };
+		skyFrame.Space = new ViewEnvironment.ViewSpace { Lighting = world.Lighting, Scale = sky.Scale, OffsetZ = sky.Origin.z, Fog = fog, FogView = view, FogSun = shadows.Directional, Origin = sky.Origin, Rotation = sky.Rotation };
 		frame.Skybox = skyFrame;
 		lastDrewSkybox = true;
 	}
@@ -232,6 +241,7 @@ public sealed partial class RenderSystem
 		into.HostViewHash = HashCode.Combine( main.HostViewHash, SkyboxViewHash );
 		into.HostViewInstance = main.HostViewInstance;
 		into.HostCubeFace = main.HostCubeFace;
+		into.RefractionHistoryKey = main.RefractionHistoryKey;
 
 		// Native's template frustum takes the main view's clip-space bounds but not its projection override
 		// (UpdateFrustumFromViewSetup), and the skybox view the main view's ambient light, fog and render time

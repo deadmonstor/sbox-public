@@ -54,10 +54,7 @@ public sealed partial class RenderSystem
 		&& (MayFinishLater && recordingHere is not null || FinishesWhenAsked && recordingHere is null);
 
 	/// <summary>Finish the top-level frame this system left (<see cref="FinishesWhenAsked"/>): wait for its workers and submit it.</summary>
-	internal void FinishLeft()
-	{
-		if ( unfinished.World is not null && unfinished.Alone ) Finish();
-	}
+	internal void FinishLeft() => FinishDeferred( onlyAlone: true );
 
 	/// <summary>Whether this system's last frame is still waiting for its workers.</summary>
 	internal bool IsUnfinished => unfinished.World is not null;
@@ -101,7 +98,7 @@ public sealed partial class RenderSystem
 		{
 			try
 			{
-				children[0].Finish();
+				children[0].FinishDeferred();
 			}
 			catch ( Exception e )
 			{

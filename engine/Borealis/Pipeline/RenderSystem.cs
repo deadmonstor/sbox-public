@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 
 namespace Borealis;
 
@@ -24,6 +25,11 @@ public sealed partial class RenderSystem : IDisposable
 	readonly ShadowSystem shadows;
 	readonly VolumetricFog fog = new();
 
+	int rendering;
+	ulong scratchUsedAt;
+	bool scratchRegistered;
+
+	internal GpuMaterial OcclusionShader { get; private set; }
 	internal readonly OcclusionCuller Occlusion = new();
 	internal readonly OcclusionHistory OcclusionHistory = new();
 
@@ -237,11 +243,11 @@ public sealed partial class RenderSystem : IDisposable
 		if ( !stencil || frame.Output.Target is not { } target || target.Depth?.Format.HasStencil() != false ) return;
 
 		// A flipped view draws with the view's depth through a target of its own
-		if ( target == flipTarget && flipSource is { } source )
+		if ( target == flipImages?.Target && flipSource is { } source )
 		{
 			if ( !source.GiveStencil() ) return;
-			flipTarget = new ViewTarget( flipTarget.Color, source.Depth, flipResolved );
-			frame.Output = frame.Output with { Target = flipTarget };
+			flipImages.Target = new ViewTarget( target.Color, source.Depth, flipImages.Resolved );
+			frame.Output = frame.Output with { Target = flipImages.Target };
 			if ( skyFrame is not null ) skyFrame.Output = frame.Output;
 			return;
 		}
@@ -254,58 +260,111 @@ public sealed partial class RenderSystem : IDisposable
 	/// </summary>
 	internal void Render( RenderWorld world, RenderView view, GpuTexture output, int samples, IRenderStages stages, ViewTarget intermediate = null )
 	{
+		ArgumentNullException.ThrowIfNull( world );
+		ArgumentNullException.ThrowIfNull( view );
 		ArgumentNullException.ThrowIfNull( output );
+		using var active = EnterRender();
+		using var rendering = RenderHost.Rendering( Host );
+		if ( IsUnfinished ) Finish();
 
 		var size = new Vector2Int( output.Width, output.Height );
-		if ( intermediate is null && (textureTarget is null || textureTarget.Size != size || textureTarget.Samples != samples) )
-		{
-			textureTarget?.Dispose();
-			textureTarget = ViewTarget.Create( size, samples, TextureFormat.RGBA16161616F, DepthFormat, "Borealis output" );
-		}
+		if ( !view.SetTargetViewport( intermediate is { } target ? Vector2Int.Min( target.Size, size ) : size ) ) return;
+		intermediate ??= textureTargets.Find( (size, samples) )
+			?? textureTargets.Keep( (size, samples), ViewTarget.Create( size, samples, TextureFormat.RGBA16161616F, DepthFormat, "Borealis output" ) );
 
 		// Final stages use MSAA scratch, resolved after all drawing.
 		GpuTexture scratch = null;
 		if ( samples > 1 )
 		{
-			if ( textureScratch is null || textureScratch.Size != size || textureScratch.Format != output.Format || textureScratch.Samples != samples )
-			{
-				textureScratch?.Dispose();
-				textureScratch = Device.CreateTexture( TextureDesc.Target( size.x, size.y, output.Format, samples ), "Borealis output scratch" );
-			}
-
-			scratch = textureScratch;
+			var key = (size, output.Format, samples);
+			scratch = textureScratches.Find( key ) ?? textureScratches.Keep( key,
+				Device.CreateTexture( TextureDesc.Target( size.x, size.y, output.Format, samples ), "Borealis output scratch" ) );
 		}
 
 		// A flipped view draws into a texture of its own, then into the output mirrored
 		var flipped = view.FlipX || view.FlipY;
 		var drawn = flipped ? FlipColor( size, output.Format, 1 ) : output;
-		Render( world, view, RenderOutput.ForTexture( intermediate ?? textureTarget, drawn, scratch ) with { FlipInto = flipped ? output : null, FlipX = view.FlipX, FlipY = view.FlipY }, stages );
+		Render( world, view, RenderOutput.ForTexture( intermediate, drawn, scratch ) with { FlipInto = flipped ? output : null, FlipX = view.FlipX, FlipY = view.FlipY }, stages );
 	}
 
-	ViewTarget textureTarget;
-	GpuTexture textureScratch;
+	OutputCache<(Vector2Int Size, int Samples), ViewTarget> textureTargets;
+	OutputCache<(Vector2Int Size, TextureFormat Format, int Samples), GpuTexture> textureScratches;
+	OutputCache<(Vector2Int Size, TextureFormat Format, int Samples), FlipImages> flipTargets;
+	FlipImages flipImages;
+	ViewTarget flipSource;
 
-	// What a flipped view draws into before it's mirrored into its output (RenderOutput.FlipInto)
-	GpuTexture flipColor, flipResolved;
-	ViewTarget flipTarget, flipSource;
+	sealed class FlipImages( GpuTexture color, GpuTexture resolved ) : IDisposable
+	{
+		public readonly GpuTexture Color = color;
+		public readonly GpuTexture Resolved = resolved;
+		public ViewTarget Target;
+
+		public void Dispose()
+		{
+			Resolved?.Dispose();
+			Color.Dispose();
+		}
+	}
+
+	// Keep recurring exact attachment shapes. The device defers physical reuse until in-flight draws finish.
+	struct OutputCache<TKey, T> where TKey : struct, IEquatable<TKey> where T : class, IDisposable
+	{
+		(TKey Key, T Value)[] slots;
+
+		public T Find( TKey key )
+		{
+			if ( slots is null ) return null;
+			for ( int i = 0; i < slots.Length; i++ )
+			{
+				var entry = slots[i];
+				if ( entry.Value is null || !entry.Key.Equals( key ) ) continue;
+				for ( int j = i; j > 0; j-- ) slots[j] = slots[j - 1];
+				slots[0] = entry;
+				return entry.Value;
+			}
+			return null;
+		}
+
+		public T Keep( TKey key, T value )
+		{
+			slots ??= new (TKey, T)[3];
+			slots[^1].Value?.Dispose();
+			for ( int i = slots.Length - 1; i > 0; i-- ) slots[i] = slots[i - 1];
+			slots[0] = (key, value);
+			return value;
+		}
+
+		public void Clear()
+		{
+			if ( slots is null ) return;
+			foreach ( var entry in slots ) entry.Value?.Dispose();
+			slots = null;
+		}
+	}
 
 	/// <summary>
 	/// The colour a flipped view draws into, made again when the size, format or sample count changes.
 	/// </summary>
 	GpuTexture FlipColor( Vector2Int size, TextureFormat format, int samples )
 	{
-		if ( flipColor is { } existing && existing.Size == size && existing.Format == format && existing.Samples == samples ) return existing;
+		var key = (size, format, samples);
+		flipImages = flipTargets.Find( key );
+		if ( flipImages is not null ) return flipImages.Color;
 
-		// The device retains resources used by in-flight frames.
-		flipColor?.Dispose();
-		flipResolved?.Dispose();
-		flipResolved = null;
-		flipTarget = null;
-
-		var device = Device;
-		flipColor = device.CreateTexture( TextureDesc.Target( size.x, size.y, format, samples ), "Borealis flipped output" );
-		if ( samples > 1 ) flipResolved = device.CreateTexture( TextureDesc.Target( size.x, size.y, format ), "Borealis flipped output resolved" );
-		return flipColor;
+		var color = Device.CreateTexture( TextureDesc.Target( size.x, size.y, format, samples ) with { SampledMultisampled = samples > 1 }, "Borealis flipped output" );
+		GpuTexture resolved = null;
+		try
+		{
+			if ( samples > 1 ) resolved = Device.CreateTexture( TextureDesc.Target( size.x, size.y, format ), "Borealis flipped output resolved" );
+			flipImages = flipTargets.Keep( key, new FlipImages( color, resolved ) );
+			return color;
+		}
+		catch
+		{
+			resolved?.Dispose();
+			color.Dispose();
+			throw;
+		}
 	}
 
 	/// <summary>
@@ -314,9 +373,9 @@ public sealed partial class RenderSystem : IDisposable
 	RenderOutput FlippedOutput( ViewTarget target, RenderView view )
 	{
 		var color = FlipColor( target.Size, target.Color.Format, target.Samples );
-		if ( flipTarget is null || flipTarget.Depth != target.Depth ) flipTarget = new ViewTarget( color, target.Depth, flipResolved );
+		if ( flipImages.Target?.Depth != target.Depth || flipImages.Target is null ) flipImages.Target = new ViewTarget( color, target.Depth, flipImages.Resolved );
 		flipSource = target;
-		return RenderOutput.ForTarget( flipTarget ) with { FlipInto = target.Resolved, FlipX = view.FlipX, FlipY = view.FlipY };
+		return RenderOutput.ForTarget( flipImages.Target ) with { FlipInto = target.Resolved, FlipX = view.FlipX, FlipY = view.FlipY };
 	}
 
 	/// <summary>
@@ -331,35 +390,99 @@ public sealed partial class RenderSystem : IDisposable
 	/// </summary>
 	internal void Render( RenderWorld world, RenderView view, ViewTarget target, IRenderStages stages, bool window = false )
 	{
+		ArgumentNullException.ThrowIfNull( world );
 		ArgumentNullException.ThrowIfNull( target );
 		if ( target.Color is null ) throw new ObjectDisposedException( nameof( ViewTarget ) );
 
 		ArgumentNullException.ThrowIfNull( view );
+		using var active = EnterRender();
+		using var rendering = RenderHost.Rendering( Host );
+		if ( IsUnfinished ) Finish();
+		if ( !view.SetTargetViewport( target.Size ) ) return;
 		var output = !window && (view.FlipX || view.FlipY) ? FlippedOutput( target, view ) : RenderOutput.ForTarget( target );
 		Render( world, view, output with { Window = window }, stages );
 	}
 
 	void Render( RenderWorld world, RenderView view, in RenderOutput output, IRenderStages stages = null )
 	{
-		ArgumentNullException.ThrowIfNull( world );
-		using var rendering = RenderHost.Rendering( Host );
-
-		// Finish this system's deferred frame before reusing the system.
-		if ( unfinished.World is not null ) Finish();
+		scratchUsedAt = Host.FrameCount;
+		scratchRegistered = true;
+		Host.NoteScratchUse( this );
 
 		// Not while another render of the world is under way (a child view's): its frame reads them
 		if ( world.Rendering == 0 ) world.RefreshDrawnVolumes();
 		world.Rendering++;
 		var left = false;
+		var ready = false;
 		try
 		{
 			left = Record( world, view, output, stages );
+			ready = true;
+			if ( !left ) Finish();
+		}
+		catch ( Exception error ) when ( !ready )
+		{
+			Abandon( view, error );
+			throw;
 		}
 		finally
 		{
-			// A render left to finish keeps its world rendering until it's finished
+			// A render left to finish keeps its world rendering until it's finished.
 			if ( !left ) world.Rendering--;
 		}
+	}
+
+	RenderLease EnterRender()
+	{
+		if ( Interlocked.Exchange( ref rendering, 1 ) != 0 )
+			throw new InvalidOperationException( "This render system is already rendering a view" );
+
+		return new RenderLease( this );
+	}
+
+	readonly struct RenderLease( RenderSystem system ) : IDisposable
+	{
+		public void Dispose() => Volatile.Write( ref system.rendering, 0 );
+	}
+
+	void FinishDeferred( bool onlyAlone = false )
+	{
+		using var active = EnterRender();
+		if ( IsUnfinished && (!onlyAlone || unfinished.Alone) ) Finish();
+	}
+
+	// The host calls this outside its registry lock: never block a system midway through drawing a child.
+	internal void TrimIdleScratch( ulong hostFrame )
+	{
+		if ( Interlocked.CompareExchange( ref rendering, 1, 0 ) != 0 ) return;
+		using var active = new RenderLease( this );
+		if ( !scratchRegistered || IsUnfinished || hostFrame < scratchUsedAt || hostFrame - scratchUsedAt < IdleFrameBufferCopyFrames ) return;
+
+		using var hostScope = RenderHost.Rendering( Host );
+		ReleaseIdleScratch();
+		Host.ForgetScratch( this );
+		scratchRegistered = false;
+	}
+
+	void ReleaseIdleScratch()
+	{
+		Transients.TrimIdle();
+		reflections?.Dispose();
+		BloomObjects = ReactiveDepth = DepthChain = ObjectMotion = null;
+		ReleaseOutputTargets();
+		ReleaseFrameBufferCopies();
+		OcclusionHistory.Dispose();
+		fog.Dispose();
+		skybox?.ReleaseIdleScratch();
+	}
+
+	void ReleaseOutputTargets()
+	{
+		textureTargets.Clear();
+		textureScratches.Clear();
+		flipTargets.Clear();
+		flipImages = null;
+		flipSource = null;
 	}
 
 	/// <summary>The system whose frame this thread is recording: a view rendered meanwhile is its child.</summary>
@@ -385,8 +508,7 @@ public sealed partial class RenderSystem : IDisposable
 	}
 
 	/// <summary>
-	/// Render a frame: true if it was left to finish after its workers (<see cref="LeavesUnfinished"/>), false if it's
-	/// submitted.
+	/// Record the frame and hand it to Finish, either here or after its workers.
 	/// </summary>
 	bool Record( RenderWorld world, RenderView view, in RenderOutput output, IRenderStages stages )
 	{
@@ -416,15 +538,19 @@ public sealed partial class RenderSystem : IDisposable
 
 		// The 3D skybox collects and prepares on a worker meanwhile, joined at the end of Prepare
 		using var skyboxHeld = new SkyboxHeld( this );
-		BeginSkybox( world, view );
-		using ( Zones.Collect.Start() ) Collect( world, view, ref stats );
+		using ( RenderWorld.BeginAnimationResolve() )
+		{
+			BeginSkybox( world, view );
+			using ( Zones.Collect.Start() ) Collect( world, view, ref stats );
+		}
 		var collected = Stopwatch.GetTimestamp();
 		var allocCollected = GC.GetAllocatedBytesForCurrentThread();
+		if ( occlusionWanted )
+		{
+			OcclusionShader ??= Device.MaterialFromShader( "shaders/occlusion_cull_cs.shader" );
+			occlusionWanted = OcclusionCullLayer.CanRecord( frame, context, OcclusionShader );
+		}
 
-		// What Prepare chose for the shadow maps is given back if anything throws before the frame's setup takes it over (whose
-		// own failure abandons the whole frame): the planning, the targets, the context's begin
-		var setUp = false;
-		using var shadowsHeld = new ShadowsHeld( shadows, ref setUp );
 		using ( Zones.Prepare.Start() ) Prepare( world, view );
 
 		stats.Lights = lightBinner.Count;
@@ -436,6 +562,7 @@ public sealed partial class RenderSystem : IDisposable
 		lap = prepared;
 
 		// Update fog settings, history and resources.
+		fog.MatchHistory( world, view );
 		fog.BeginFrame( view.VolumetricFog ?? world.Lighting.VolumetricFog, world.FogVolumes.Count > 0 && !view.Reflection, frame.Settings.VolumetricFog, frame.Settings.VolumetricFogSize );
 
 		// Acquire the mask before setup writes its index to sun constants.
@@ -468,52 +595,42 @@ public sealed partial class RenderSystem : IDisposable
 			plan.MainThread = Environment.CurrentManagedThreadId;
 		}
 
-		// Setup merges the camera's attributes into the frame's parameters, so each frame starts them empty: one the camera
-		// stops setting mustn't keep its last value. Native makes a view's attributes again every frame.
-		context.Attributes?.Clear();
+		// Setup needs an empty attribute set. The previous recording has finished, so its arrays and boxes can be
+		// reused. The setup context's attributes then stay read-only while the segments record.
+		context.Attributes?.Recycle();
 		context.Begin();
-		setUp = true;
-		var started = false;
-		try
+
+		// Skinning can be recorded on a worker only when the frame's draws aren't on the setup context it must precede
+		meshes.SkinOnWorker = recorder.Parallel;
+		if ( skybox is not null ) skybox.meshes.SkinOnWorker = recorder.Parallel;
+
+		using ( Zones.Setup.Start() ) Setup( frame );
+
+		if ( (frame.DebugViews & DebugViews.ShadowMaps) != 0 ) shadows.Describe( DebugReport, view.Viewport );
+
+		// Submit skybox setup after main setup, before draws.
+		if ( skyFrame is not null )
 		{
-			// Skinning can be recorded on a worker only when the frame's draws aren't on the setup context it must precede
-			meshes.SkinOnWorker = recorder.Parallel;
-			if ( skybox is not null ) skybox.meshes.SkinOnWorker = recorder.Parallel;
-
-			using ( Zones.Setup.Start() ) Setup( frame );
-
-			if ( (frame.DebugViews & DebugViews.ShadowMaps) != 0 ) shadows.Describe( DebugReport, view.Viewport );
-
-			// Submit skybox setup after main setup, before draws.
-			if ( skyFrame is not null )
-			{
-				skybox.context.Attributes?.Clear();
-				skybox.context.Begin( recorder.SeparateContexts ? null : context );
-				skybox.Setup( skyFrame );
-			}
-			stats.SetupMs = Lap();
-
-			// Frame attributes are read-only during recording. A child view rendered meanwhile (a draw's callback) may leave
-			// its workers recording until this one's done.
-			using ( Zones.Record.Start() )
-			{
-				var outer = recordingHere;
-				recordingHere = this;
-				try
-				{
-					recorder.BeginRecording();
-				}
-				finally
-				{
-					recordingHere = outer;
-				}
-			}
-
-			started = true;
+			skybox.context.Attributes?.Recycle();
+			skybox.context.Begin( recorder.SeparateContexts ? null : context );
+			skybox.Setup( skyFrame );
 		}
-		finally
+		stats.SetupMs = Lap();
+
+		// Frame attributes are read-only during recording. A child view rendered meanwhile (a draw's callback) may leave
+		// its workers recording until this one's done.
+		using ( Zones.Record.Start() )
 		{
-			if ( !started ) Abandon( skyFrame );
+			var outer = recordingHere;
+			recordingHere = this;
+			try
+			{
+				recorder.BeginRecording();
+			}
+			finally
+			{
+				recordingHere = outer;
+			}
 		}
 
 		unfinished = new Unfinished { World = world, View = view, Stats = stats, Start = start, Collected = collected, Prepared = prepared, AllocStart = allocStart, AllocCollected = allocCollected, AllocPrepared = allocPrepared, Plan = plan, SkyFrame = skyFrame, Window = output.Window };
@@ -532,7 +649,6 @@ public sealed partial class RenderSystem : IDisposable
 			return true;
 		}
 
-		Finish();
 		return false;
 	}
 
@@ -549,15 +665,7 @@ public sealed partial class RenderSystem : IDisposable
 		var parent = unfinished.Parent;
 		var alone = unfinished.Alone;
 		unfinished = default;
-		if ( parent is not null )
-		{
-			parent.deferredChildren.Remove( this );
-			world.Rendering--;
-		}
-		else if ( alone )
-		{
-			world.Rendering--;
-		}
+		parent?.deferredChildren.Remove( this );
 
 		var host = Host;
 		var submitted = false;
@@ -589,6 +697,8 @@ public sealed partial class RenderSystem : IDisposable
 			parent?.recorder.SubmitPromised( wait: true );
 			recorder.Submit();
 			submitted = true;
+			KeepFrameBufferHistory( frame );
+			if ( skyFrame is not null ) skybox.KeepFrameBufferHistory( skyFrame );
 			shadows.Submitted();
 			skybox?.shadows.Submitted();
 			shadows.PublishReports();
@@ -597,10 +707,21 @@ public sealed partial class RenderSystem : IDisposable
 			// A skybox whose frame wasn't planned drew nothing with its setup work
 			skybox?.EndSetupWork( true );
 		}
+		catch ( Exception error ) when ( !submitted )
+		{
+			Abandon( view, error );
+			throw;
+		}
 		finally
 		{
-			if ( !submitted ) Abandon( skyFrame );
-			else EndFrame( skyFrame );
+			try
+			{
+				if ( submitted ) EndFrame();
+			}
+			finally
+			{
+				if ( parent is not null || alone ) world.Rendering--;
+			}
 		}
 		stats.SubmitMs = Lap();
 
@@ -636,74 +757,106 @@ public sealed partial class RenderSystem : IDisposable
 
 		host.Rendered( stats );
 
-		// A new copy each frame: the frames this system renders into textures don't change what the host shows, and the main
-		// thread can still be reading the last one (the overlay walks its shadow maps) while this thread publishes the next
-		if ( frame.DebugViews != DebugViews.None && window )
+		// The overlay may still be reading the previous snapshot. Sample immutable reports at 10 Hz at 60 fps,
+		// publishing immediately when the debug view modes change.
+		if ( window && frame.DebugViews != DebugViews.None
+			&& (lastDebugViews != frame.DebugViews || Host.FrameCount - lastDebugReport >= 6) )
 		{
 			var published = new DebugViewReport();
 			DebugReport.CopyTo( published );
 			host.PublishDebugViews( published );
+			lastDebugViews = frame.DebugViews;
+			lastDebugReport = Host.FrameCount;
+		}
+		else if ( window && frame.DebugViews == DebugViews.None )
+		{
+			lastDebugViews = DebugViews.None;
 		}
 
 		RunAfterSubmit();
 	}
 
-	/// <summary>
-	/// The shadow maps a frame's Prepare chose, given back (<see cref="ShadowSystem.Abandon"/>) when it ends before the
-	/// frame's setup took them over.
-	/// </summary>
-	readonly ref struct ShadowsHeld
+	/// <summary>A frame that failed: what it recorded is dropped, child views rendered meanwhile are finished.</summary>
+	void Abandon( RenderView view, Exception error )
 	{
-		readonly ShadowSystem shadows;
-		readonly ref bool setUp;
-
-		public ShadowsHeld( ShadowSystem shadows, ref bool setUp )
+		unfinished = default;
+		TryCleanup( error, FinishChildren );
+		recorder?.End( error );
+		EndSetupWork( false, error );
+		if ( skybox is not null )
 		{
-			this.shadows = shadows;
-			this.setUp = ref setUp;
+			skybox.EndSetupWork( false, error );
+			TryCleanup( error, skybox.context.End );
 		}
+		TryCleanup( error, context.End );
 
-		public void Dispose()
-		{
-			if ( !setUp ) shadows.Abandon();
-		}
+		// The caches mustn't claim data from commands that never reached the GPU.
+		TryCleanup( error, shadows.Abandon );
+		if ( skybox is not null ) TryCleanup( error, skybox.shadows.Abandon );
+		OcclusionHistory.Invalidate();
+		fog.InvalidateHistory();
+		view.InvalidateHistory();
+		skyboxView?.InvalidateHistory();
+		frameBufferHistory = default;
+		if ( skybox is not null ) skybox.frameBufferHistory = default;
+		BloomObjects = ReactiveDepth = DepthChain = ObjectMotion = null;
+		afterSubmit.Clear();
+		EndFrame( error );
 	}
 
-	/// <summary>A frame that failed: what it recorded is dropped, child views rendered meanwhile are finished.</summary>
-	void Abandon( RenderFrame skyFrame )
+	internal static void TryCleanup( Exception error, Action cleanup )
 	{
 		try
 		{
-			FinishChildren();
+			cleanup();
 		}
-		finally
+		catch ( Exception secondary )
 		{
-			EndSetupWork( false );
-			skybox?.EndSetupWork( false );
-			recorder.End();
-			context.End();
-
-			// The cache mustn't claim maps that were never drawn
-			shadows.Abandon();
-			EndFrame( skyFrame );
-			afterSubmit.Clear();
+			if ( ReferenceEquals( error, secondary ) ) return;
+			const string key = "Borealis.FrameCleanup";
+			if ( error.Data[key] is not List<Exception> failures ) error.Data[key] = failures = new();
+			failures.Add( secondary );
 		}
 	}
 
-	void EndFrame( RenderFrame skyFrame )
+	void EndFrame( Exception error = null )
 	{
-		recorder.Clear();
-		frame.End();
-		skyFrame?.End();
-		Transients.EndRender();
-		skybox?.Transients.EndRender();
-		Device.EndSubmitting();
+		try
+		{
+			if ( error is not null )
+			{
+				if ( recorder is not null ) TryCleanup( error, recorder.Clear );
+				TryCleanup( error, frame.End );
+				if ( skyboxWorld is not null ) TryCleanup( error, skybox.frame.End );
+				TryCleanup( error, Transients.EndRender );
+				if ( skybox is not null ) TryCleanup( error, skybox.Transients.EndRender );
+				TryCleanup( error, Device.EndSubmitting );
+				return;
+			}
+
+			recorder?.Clear();
+			frame.End();
+			if ( skyboxWorld is not null ) skybox.frame.End();
+			Transients.EndRender();
+			skybox?.Transients.EndRender();
+			Device.EndSubmitting();
+		}
+		finally
+		{
+			if ( skyboxWorld is { } world )
+			{
+				skyboxWorld = null;
+				world.Rendering--;
+			}
+		}
 	}
 
 	/// <summary>
 	/// What the debug views found this frame, for <see cref="RenderHost.PublishDebugViews"/>.
 	/// </summary>
 	internal DebugViewReport DebugReport { get; } = new();
+	DebugViews lastDebugViews;
+	ulong lastDebugReport;
 
 
 	/// <summary>
@@ -745,6 +898,7 @@ public sealed partial class RenderSystem : IDisposable
 	{
 		var world = frame.World;
 		var view = frame.View;
+		SetupFrameBufferCopy( frame );
 
 		// Camera attributes precede pipeline overrides.
 		view.CameraAttributes?.MergeTo( context.Attributes );
@@ -822,10 +976,20 @@ public sealed partial class RenderSystem : IDisposable
 	/// <summary>
 	/// Finish the features' setup work on workers: submit it right after this system's setup context, or discard it.
 	/// </summary>
-	internal void EndSetupWork( bool submit )
+	internal void EndSetupWork( bool submit, Exception error = null )
 	{
+		if ( error is not null )
+		{
+			foreach ( var feature in features ) TryCleanup( error, () => feature.EndSetupWork( false ) );
+			TryCleanup( error, () => transforms.EndUpload( false ) );
+			TryCleanup( error, () => aggregates.EndUpload( false ) );
+			return;
+		}
+
 		for ( int i = 0; i < features.Count; i++ )
 			features[i].EndSetupWork( submit );
+		transforms.EndUpload( submit );
+		aggregates.EndUpload( submit );
 	}
 
 	long lap;
@@ -962,10 +1126,35 @@ public sealed partial class RenderSystem : IDisposable
 		return false;
 	}
 
-	GpuTexture frameBufferCopy, otherFrameBufferCopy;
-	bool frameBufferCopyNew;
+	internal bool ReadsSceneDepth( MeshLayer layer ) => meshes.ReadsSceneDepth( mainPass, layer );
 
-	// This system's frames, and the last that read the frame buffer copy
+	GpuTexture[] frameBufferCopies;
+	bool frameBufferCopyNew;
+	FrameBufferHistory frameBufferHistory;
+
+	readonly record struct FrameBufferHistory( RenderWorld World, RenderView View, GpuTexture Destination, Rect Viewport, object Capture, GpuTexture Copy )
+	{
+		public static FrameBufferHistory Of( RenderFrame frame ) => new( frame.World, frame.View,
+			frame.Output.FlipInto ?? frame.Output.Texture ?? frame.Output.Target.Resolved, frame.View.Viewport,
+			frame.View.RefractionHistoryKey, frame.FrameBufferCopy );
+	}
+
+	void KeepFrameBufferHistory( RenderFrame frame )
+	{
+		frameBufferHistory = frame.CopiedFrameBuffer && frame.FrameBufferCopy is { Mips: > 1 } ? FrameBufferHistory.Of( frame ) : default;
+		if ( frameBufferHistory != default )
+		{
+			copiedFromPosition = frame.View.Position;
+			copiedFromRotation = frame.View.Rotation;
+			copiedAt = Host.FrameCount;
+		}
+	}
+
+	Vector3 copiedFromPosition;
+	Rotation copiedFromRotation;
+	ulong copiedAt;
+
+	// This system's frames, and the last that read the frame buffer copy.
 	ulong preparedFrames, frameBufferCopyRead;
 
 	/// <summary>
@@ -977,46 +1166,64 @@ public sealed partial class RenderSystem : IDisposable
 	/// <summary>Times the frame buffer copies were freed after no frame read them for <see cref="IdleFrameBufferCopyFrames"/>, for tests.</summary>
 	internal int FrameBufferCopiesIdled { get; private set; }
 
-	// A frame that reads no copy: none, and those kept freed once idle
-	GpuTexture NoFrameBufferCopy()
+	void ReleaseFrameBufferCopies()
 	{
-		if ( frameBufferCopy is null && otherFrameBufferCopy is null || preparedFrames - frameBufferCopyRead < IdleFrameBufferCopyFrames ) return null;
+		if ( frameBufferCopies is not null )
+		{
+			foreach ( var copy in frameBufferCopies ) copy?.Dispose();
+			frameBufferCopies = null;
+		}
+		frameBufferHistory = default;
+	}
 
-		// The device retains resources used by in-flight frames.
-		frameBufferCopy?.Dispose();
-		otherFrameBufferCopy?.Dispose();
-		frameBufferCopy = otherFrameBufferCopy = null;
-		FrameBufferCopiesIdled++;
-		return null;
+	void SetupFrameBufferCopy( RenderFrame frame )
+	{
+		if ( !frame.WantsFrameBufferCopy )
+		{
+			if ( frameBufferCopies is not null && preparedFrames - frameBufferCopyRead >= IdleFrameBufferCopyFrames )
+			{
+				ReleaseFrameBufferCopies();
+				FrameBufferCopiesIdled++;
+			}
+			return;
+		}
+
+		var copy = frame.FrameBufferCopy = FrameBufferCopy( frame.View.Viewport, frame.View.RefractionBlur );
+		if ( frameBufferCopyNew ) context.ClearTexture( copy, Color.Transparent );
+		frame.FrameBufferHistoryValid = copy.Mips > 1 && frameBufferHistory == FrameBufferHistory.Of( frame )
+			&& Host.FrameCount - copiedAt <= 1
+			&& !RenderView.PoseCutsHistory( copiedFromPosition, copiedFromRotation, frame.View.Position, frame.View.Rotation );
+		// A new view or scratch shape needs a whole copy, not just the 3D skybox's reader rectangle.
+		if ( frameBufferCopyNew || !frame.FrameBufferHistoryValid ) frame.FrameBufferReadArea = FrameBufferReadArea.All;
 	}
 
 	/// <summary>
-	/// Persistent mipmapped RGBA16F copy (<c>FindOrCreateFrameBufferScratchTexture</c>).
-	/// Created on the main thread, cleared: the depth-aware mask reads the previous frame's second mip, so a new copy's first
-	/// frames read black rather than what its memory held, and a view's frames from a new copy are the same each time. The
-	/// last two sizes are kept: a view whose renderer also draws views of another size (a camera's and its 128 px cube faces)
-	/// made a new 10 MiB copy, the driver's allocation, at every turn, 190 in Construct's load and the seconds after it.
+	/// Persistent RGBA16F copies (<c>FindOrCreateFrameBufferScratchTexture</c>), keeping three recently used descriptors.
+	/// Setup initializes a new copy in its own command list before any draw reads it.
 	/// </summary>
 	internal GpuTexture FrameBufferCopy( Rect viewport, bool blurred = true )
 	{
 		var width = (int)viewport.Width;
 		var height = (int)viewport.Height;
 		frameBufferCopyRead = preparedFrames;
-		if ( frameBufferCopy is { } existing && existing.Width == width && existing.Height == height && existing.Mips > 1 == blurred ) return existing;
-		(frameBufferCopy, otherFrameBufferCopy) = (otherFrameBufferCopy, frameBufferCopy);
-		if ( frameBufferCopy is { } other && other.Width == width && other.Height == height && other.Mips > 1 == blurred ) return other;
-
-		// The device retains resources used by in-flight frames.
-		frameBufferCopy?.Dispose();
 		var mips = blurred ? (int)MathF.Log2( Math.Min( width, height ) ) + 1 : 1;
+		var copies = frameBufferCopies ??= new GpuTexture[3];
+		frameBufferCopyNew = false;
+		for ( var i = 0; i < copies.Length; i++ )
+		{
+			if ( copies[i] is not { } existing || existing.Width != width || existing.Height != height || existing.Mips != mips ) continue;
+
+			for ( var j = i; j > 0; j-- ) copies[j] = copies[j - 1];
+			return copies[0] = existing;
+		}
 
 		// Keep the general layout for compute mip writes and sampling.
 		var desc = TextureDesc.Target( width, height, TextureFormat.RGBA16161616F, mips: mips ) with { Storage = true, GenerateMips = mips > 1 };
-		var device = Device;
-		frameBufferCopy = device.CreateTexture( desc, "Borealis frame buffer copy" );
-		device.Clear( frameBufferCopy, Color.Transparent );
+		var made = Device.CreateTexture( desc, "Borealis frame buffer copy" );
+		copies[^1]?.Dispose();
+		for ( var i = copies.Length - 1; i > 0; i-- ) copies[i] = copies[i - 1];
 		frameBufferCopyNew = true;
-		return frameBufferCopy;
+		return copies[0] = made;
 	}
 
 	/// <summary>
@@ -1081,7 +1288,9 @@ public sealed partial class RenderSystem : IDisposable
 		// Lights first: shadow views are chosen from them. The shadow views then cull on workers while the main view's
 		// other features prepare here - culling only reads what preparing doesn't write
 		using ( Zones.LightPrepare.Start() ) lightBinner.Prepare( world, mainPass, transforms );
-		using ( Zones.ShadowSelect.Start() ) shadows.Select( world, mainPass, lightBinner, features.Count, Shadows, isSkybox );
+		using ( Zones.ShadowSelect.Start() )
+			shadows.Select( world, mainPass, lightBinner, features.Count, Shadows, isSkybox,
+				readsShadowsOffSurfaces: frame.Stages is { ReadsSunShadowsOffSurfaces: true } );
 
 		// Resident casters reach the shadow views through their resident lists: the culls leave them out
 		using ( Zones.ShadowResident.Start() ) aggregates.LeaveResidentOut( world, shadows.Passes, transforms );
@@ -1107,14 +1316,11 @@ public sealed partial class RenderSystem : IDisposable
 
 		using ( Zones.ShadowPrepare.Start() ) shadows.PreparePasses( transforms );
 
-		// Here on the main thread: the translucent layer's parts copy into it on their workers
+		// Prepare records the request and region; only Setup acquires resources.
 		preparedFrames++;
-		frame.FrameBufferCopy = ReadsFrameBuffer( MeshRenderFeature.FrameBufferCopyingLists ) ? FrameBufferCopy( view.Viewport, view.RefractionBlur ) : NoFrameBufferCopy();
-
-		// A 3D skybox's glass reads the copy where it is (it doesn't refract there), so the copy need only be made there; a
-		// new copy is made whole, so what's around that is a frame's and not the cleared texture's
-		frame.FrameBufferReadArea = frame.FrameBufferCopy is null || !isSkybox || frameBufferCopyNew || aggregates.ResidentReadsFrameBuffer( mainPass ) ? FrameBufferReadArea.All : meshes.ReadArea( mainPass );
-		frameBufferCopyNew = false;
+		frame.WantsFrameBufferCopy = ReadsFrameBuffer( MeshRenderFeature.FrameBufferCopyingLists );
+		frame.FrameBufferReadArea = !frame.WantsFrameBufferCopy || !isSkybox || aggregates.ResidentReadsFrameBuffer( mainPass )
+			? FrameBufferReadArea.All : meshes.ReadArea( mainPass );
 
 		// Skyboxes use their own system and view.
 		using ( Zones.SkyboxPrepare.Start() )
@@ -1143,24 +1349,19 @@ public sealed partial class RenderSystem : IDisposable
 	/// </summary>
 	public void Dispose()
 	{
+		using var active = EnterRender();
 		using var rendering = RenderHost.Rendering( Host );
 		if ( unfinished.World is not null ) Finish();
+		Host.ForgetScratch( this );
+		scratchRegistered = false;
 		Device.ReleaseView( mainPass );
 		Transients.Dispose();
 		skybox?.Dispose();
 		skybox = null;
 		shadows.Dispose();
 		fog.Dispose();
-		textureTarget?.Dispose();
-		textureScratch?.Dispose();
-		textureTarget = null;
-		flipColor?.Dispose();
-		flipResolved?.Dispose();
-		flipColor = flipResolved = null;
-		flipTarget = null;
-		frameBufferCopy?.Dispose();
-		otherFrameBufferCopy?.Dispose();
-		frameBufferCopy = otherFrameBufferCopy = null;
+		ReleaseOutputTargets();
+		ReleaseFrameBufferCopies();
 		transforms.Dispose();
 		environment.Dispose();
 		Occlusion.Dispose();

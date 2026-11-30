@@ -28,9 +28,6 @@ internal sealed partial class BackendContext
 
 		/// <summary>Clip to world, a row per world coordinate.</summary>
 		public System.Numerics.Vector4 WorldX, WorldY, WorldZ, WorldW;
-
-		/// <summary><c>D_IDS_OWNER</c>: the call whose ids' depth it records (frame chunk slot, first instance record, how many).</summary>
-		public uint CallSlot, CallFirst, CallInstances, Pad2;
 	}
 
 	ShaderAttributes idsNormalsAttributes;
@@ -105,7 +102,7 @@ internal sealed partial class BackendContext
 		Barrier( depthTexture, ImageLayout.ShaderRead );
 		if ( output is not null ) Barrier( output, ImageLayout.General );
 		if ( motionOutput is not null ) Barrier( motionOutput, ImageLayout.General );
-		r.List.Barrier( PipelineStage.ColorTargetOutput | PipelineStage.ComputeShader | PipelineStage.Transfer, MemoryAccess.ColorTargetWrite | MemoryAccess.ShaderWrite | MemoryAccess.TransferWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead );
+		r.List.Barrier( PipelineStage.ColorTargetOutput | PipelineStage.ComputeShader | PipelineStage.Transfer, MemoryAccess.ColorTargetWrite | MemoryAccess.ShaderWrite | MemoryAccess.TransferWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
 
 		var (width, height) = ((int)viewport.Width, (int)viewport.Height);
 		var first = FirstSample( visibility.Samples );
@@ -132,9 +129,16 @@ internal sealed partial class BackendContext
 		cullDrawer ??= new ShaderDrawer( device );
 		var attributes = idsNormalsAttributes ??= new ShaderAttributes();
 		attributes.Clear();
+		attributes.Set( "BorealisIdsCalls", visibility.IdsCalls );
+		attributes.SetData( "BorealisIdsNormals_t", idsNormalsConstants );
+		attributes.SetCombo( "D_IDS_SORT_CALLS", 1 );
+		var sorted = !FailIdsResolve && cullDrawer.Dispatch( r.List, shader, attributes, BackendDevice.VisibilityView.MaxIdsCalls, 1, 1 );
+		if ( sorted )
+			r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead );
+		attributes.SetCombo( "D_IDS_SORT_CALLS", 0 );
+		attributes.Set( "BorealisIdsCallsSorted", sorted ? 1 : 0 );
 		attributes.Set( "BorealisIds", visibility.Ids );
 		attributes.Set( "BorealisIdsDepth", depthTexture.Handle );
-		attributes.Set( "BorealisIdsCalls", visibility.IdsCalls );
 		if ( output is not null ) attributes.Set( "BorealisIdsNormalsOut", output.Handle );
 		if ( motionOutput is not null )
 		{
@@ -147,8 +151,6 @@ internal sealed partial class BackendContext
 		attributes.SetCombo( "D_MSAA", visibility.Samples > 1 ? 1 : 0 );
 		attributes.SetCombo( "D_IDS_NORMALS", output is null ? 0 : 1 );
 		attributes.SetCombo( "D_OBJECT_MOTION", motionOutput is null ? 0 : 1 );
-		attributes.SetCombo( "D_IDS_OWNER", 0 );
-		attributes.SetData( "BorealisIdsNormals_t", idsNormalsConstants );
 		idsNormalsTables ??= new byte[Marshal.SizeOf<GpuDrivenConstants>()];
 		MemoryMarshal.Write( idsNormalsTables, new GpuDrivenConstants { Draws = (uint)slots.Draws, Geometry = (uint)slots.Geometry, Materials = (uint)slots.Materials, Lighting = (uint)slots.Lighting } );
 		attributes.SetData( "BorealisGpuDriven_t", idsNormalsTables );
@@ -175,69 +177,4 @@ internal sealed partial class BackendContext
 	/// <summary>For the tests: calls write no owner depth, as one that can't does.</summary>
 	internal static bool SkipOwnerDepth { get; set; }
 
-	ShaderAttributes ownerAttributes;
-	byte[] ownerConstants;
-
-	/// <summary>
-	/// Right after a prepass call drew its ids into a view that resolves object motion (<see cref="BackendDevice.VisibilityView.OwnerFrame"/>
-	/// this frame): <c>borealis_ids_normals_cs</c> with <c>D_IDS_OWNER</c> writes each pixel's sample 0 depth where its sample 0
-	/// id is the call's (<see cref="idsCall"/>) into the view's owner depth. The ids are left as colour targets and the depth
-	/// as a depth target, as the call left them. A call it can't do this for (no call recorded, a layered or other-sized
-	/// depth, no compute variant) leaves its pixels at the cleared 0, without object motion.
-	/// </summary>
-	void RecordOwnerDepth( BackendDevice.VisibilityView visibility, BackendTexture depthTexture )
-	{
-		if ( visibility.OwnerFrame != device.GpuDrivenFrame ) return;
-		var call = idsCall;
-		if ( call.Instances == 0 || device.IdsNormalsShader is not { } shader || depthTexture is null || depthTexture.IsArray || depthTexture.IsCube || bound.DepthSlice != 0
-			|| depthTexture.Width != visibility.Width || depthTexture.Height != visibility.Height || !visibility.OwnerDepth.IsValid || !visibility.IdsCalls.IsValid || SkipOwnerDepth )
-			return;
-
-		var r = recording;
-		var timer = device.PassTimer;
-		var scope = timer?.Begin( r.List, "Ids owner depth", PassTimer.ScopeKind.Own, count: false ) ?? -1;
-		r.List.Marker( "Ids owner depth" );
-		r.List.Barrier( Borealis.Gpu.TextureBarrier.Transition( visibility.Ids, ImageLayout.ColorTarget, ImageLayout.ShaderRead, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead ) );
-		Transition( depthTexture, ImageLayout.ShaderRead );
-		// After the earlier calls' writes of it, and the last frame's resolve's reads
-		r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite | MemoryAccess.ShaderRead, PipelineStage.ComputeShader, MemoryAccess.ShaderWrite );
-
-		ownerConstants ??= new byte[Marshal.SizeOf<IdsNormalsConstants>()];
-		MemoryMarshal.Write( ownerConstants, new IdsNormalsConstants
-		{
-			Width = (uint)visibility.Width,
-			Height = (uint)visibility.Height,
-			Corners = uint.MaxValue,
-			Calls = BackendDevice.VisibilityView.MaxIdsCalls,
-			CallSlot = call.Slot,
-			CallFirst = call.First,
-			CallInstances = call.Instances,
-		} );
-
-		cullDrawer ??= new ShaderDrawer( device );
-		var attributes = ownerAttributes ??= new ShaderAttributes();
-		attributes.Clear();
-		attributes.Set( "BorealisIds", visibility.Ids );
-		attributes.Set( "BorealisIdsDepth", depthTexture.Handle );
-		attributes.Set( "BorealisIdsCalls", visibility.IdsCalls );
-		attributes.Set( "BorealisIdsOwner", visibility.OwnerDepth );
-		attributes.Set( "g_TransformBuffer", LentInstances.Transforms );
-		attributes.SetCombo( "D_MSAA", visibility.Samples > 1 ? 1 : 0 );
-		attributes.SetCombo( "D_IDS_NORMALS", 0 );
-		attributes.SetCombo( "D_OBJECT_MOTION", 0 );
-		attributes.SetCombo( "D_IDS_OWNER", 1 );
-		attributes.SetData( "BorealisIdsNormals_t", ownerConstants );
-		idsNormalsTables ??= new byte[Marshal.SizeOf<GpuDrivenConstants>()];
-		var slots = device.GpuDrivenTables.Slots;
-		MemoryMarshal.Write( idsNormalsTables, new GpuDrivenConstants { Draws = (uint)slots.Draws, Geometry = (uint)slots.Geometry, Materials = (uint)slots.Materials, Lighting = (uint)slots.Lighting } );
-		attributes.SetData( "BorealisGpuDriven_t", idsNormalsTables );
-		cullDrawer.Dispatch( r.List, shader, attributes, visibility.Width, visibility.Height, 1 );
-
-		// The owner depth for the resolve and the next call; the ids and depth back as the call left them
-		r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
-		r.List.Barrier( Borealis.Gpu.TextureBarrier.Transition( visibility.Ids, ImageLayout.ShaderRead, ImageLayout.ColorTarget, PipelineStage.ComputeShader, MemoryAccess.ShaderRead, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite | MemoryAccess.ColorTargetRead ) );
-		Transition( depthTexture, ImageLayout.DepthTarget );
-		r.List.Marker( "end Ids owner depth" );
-		timer?.End( r.List, scope );
-	}
 }

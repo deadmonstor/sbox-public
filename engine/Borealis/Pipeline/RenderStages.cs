@@ -19,7 +19,7 @@ internal interface IRenderStages
 	bool HasEarlyPostProcess( RenderStage stage, StageQueue queue ) => false;
 
 	/// <summary>
-	/// Run it in <paramref name="target"/>'s context, with no frame targets bound. The normal stage then skips it.
+	/// Run it in <paramref name="target"/>'s context, using the depth chain and IDs normals, with no frame targets bound. The normal stage then skips it.
 	/// </summary>
 	void RenderEarlyPostProcess( RenderStage stage, StageQueue queue, in StageTarget target ) { }
 
@@ -35,6 +35,14 @@ internal interface IRenderStages
 	/// the frame (<see cref="RendersInsideFrame"/>, after the first) that nothing draws at isn't planned.
 	/// </summary>
 	bool MayDrawAt( RenderStage stage ) => true;
+
+	/// <summary>Known inputs consumed by the stage inside this frame, plus untracked access for arbitrary callbacks.</summary>
+	FrameResources ReadsAt( RenderStage stage ) => RendersInsideFrame( stage ) && MayDrawAt( stage )
+		? FrameResources.DepthChain | FrameResources.BloomObjects | FrameResources.AmbientOcclusion | FrameResources.Reflections | FrameResources.ContactShadows | FrameResources.Untracked
+		: FrameResources.None;
+
+	/// <summary>Outputs consumed by the host after the scene frame.</summary>
+	FrameResources Exports => FrameResources.None;
 
 	/// <summary>
 	/// Whether the camera renders screen-space reflections.
@@ -69,6 +77,12 @@ internal readonly struct StageTarget
 
 	public GpuTexture Color { get; init; }
 	public GpuTexture Depth { get; init; }
+
+	/// <summary>Whether the scene has cleared and written depth before the prepass stage.</summary>
+	public bool PrepassDepthAvailable { get; init; }
+
+	/// <summary>Result of resolving the visibility debug view in this frame, if requested.</summary>
+	public IdsViewResult? VisibilityIdsResult { get; init; }
 
 	/// <summary>
 	/// The opaque pass's second colour target while screen-space reflections are on: each opaque surface's normal and

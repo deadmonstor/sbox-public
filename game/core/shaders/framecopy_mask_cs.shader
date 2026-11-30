@@ -29,6 +29,7 @@ Mode( Default );
     // Input textures
     Texture2D DepthMask < Attribute("RefractionDepthTexture"); > ; // Depth mask for comparison, applied from pipeline
     Texture2D Mip < Attribute("Mip"); > ; // Blurred texture to sample from
+    bool g_bFrameCopyHistoryValid < Attribute( "FrameCopyHistoryValid" ); >;
 
     // Output texture
     RWTexture2D<float4> Output < Attribute("Output"); > ;
@@ -112,7 +113,7 @@ Mode( Default );
         
         // Only pixels in front of the glass can use the reprojected history.
         [branch]
-        if (maskDepth < sceneDepth)
+        if (g_bFrameCopyHistoryValid && maskDepth < sceneDepth)
         {
             float2 vReadPos = ReprojectDepthMask(vDispatchId, maskDepth);
             if (IsValidCoordinate(vReadPos))

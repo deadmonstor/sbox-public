@@ -146,13 +146,21 @@ internal abstract class MeshLayer : RenderLayer
 		|| (RecordsOffMainThreadWithoutCustom && !IsShared && frame.System.CanRecordOffMainThread( frame.MainPass, this ));
 
 	/// <summary>
-	/// A layer whose draws copy the frame buffer reads glass's refraction stencil and the depth chain, which the copy's
-	/// depth-aware mask uses: a translucent forward layer with frame buffer readers in its lists, as
-	/// <see cref="RenderFrame.DrawLayer"/> copies (<see cref="MeshRenderFeature.FrameBufferCopyingLists"/>).
+	/// Refractive surfaces read scene depth; only blurred framebuffer copies need the extra stencil pass.
 	/// </summary>
-	public override FrameResources Reads( RenderFrame frame ) => LayerType == MeshLayerType.Translucent && !Depth && frame.ReadsFrameBuffer( Runs & MeshRenderFeature.FrameBufferCopyingLists )
-		? FrameResources.DepthChain | FrameResources.RefractionStencil | FrameResources.Untracked
-		: FrameResources.Untracked;
+	public override FrameResources Reads( RenderFrame frame )
+	{
+		var reads = FrameResources.Untracked;
+		if ( Depth ) return reads;
+		if ( frame.System.ReadsSceneDepth( this ) ) reads |= FrameResources.DepthChain;
+		if ( LayerType == MeshLayerType.Translucent && frame.ReadsFrameBuffer( Runs & MeshRenderFeature.FrameBufferCopyingLists ) )
+		{
+			reads |= FrameResources.DepthChain;
+			if ( frame.View.RefractionBlur && frame.View.Viewport.Width >= 2 && frame.View.Viewport.Height >= 2 )
+				reads |= FrameResources.RefractionStencil;
+		}
+		return reads;
+	}
 
 	/// <summary>
 	/// Native layer type used by custom objects.

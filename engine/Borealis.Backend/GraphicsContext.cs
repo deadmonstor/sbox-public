@@ -23,13 +23,16 @@ public sealed class GraphicsContext
 	readonly Device gpu;
 	readonly ShaderDrawer drawer;
 	readonly Dictionary<TextureHandle, ImageLayout> layouts = new();
-	readonly Dictionary<(TextureHandle Texture, int Mip), TextureViewHandle> mipViews = new();
+	enum ViewRole { Mip, Sampled, Storage }
+	readonly record struct ViewRange( int First, int Count, ViewRole Role );
+	readonly Dictionary<TextureHandle, Dictionary<ViewRange, TextureViewHandle>> viewsByTexture = new();
 
 	// Changes to attachment bindings or to non-readable layouts invalidate the readable sets.
 	int layoutEpoch;
 	const int ReadableKept = 4;
-	readonly ShaderAttributes[] readableSets = new ShaderAttributes[ReadableKept];
-	readonly int[] readableRevisions = new int[ReadableKept], readableEpochs = new int[ReadableKept];
+	readonly (ShaderAttributes Attributes, ShaderVariant Variant, (int Revision, ShaderAttributes Under, int UnderRevision) Stamp, int Epoch)[] readableSets = new (ShaderAttributes, ShaderVariant, (int, ShaderAttributes, int), int)[ReadableKept];
+	readonly Dictionary<(ShaderFile Shader, string Mode), string> namedModes = new();
+	static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ShaderVariant, Dictionary<int, ShaderResourceKind>> texturePlans = new();
 	int readableNext;
 
 	Format targetFormat, depthFormat;
@@ -168,20 +171,11 @@ public sealed class GraphicsContext
 	{
 		layouts.Remove( texture );
 		dispatched.Remove( texture );
-		// Removing while enumerating is allowed; this runs for every texture a block releases, so it allocates nothing
-		foreach ( var (key, view) in mipViews )
+		if ( !viewsByTexture.Remove( texture, out var views ) ) return;
+		foreach ( var view in views.Values )
 		{
-			if ( key.Texture != texture ) continue;
-			gpu.Destroy( view );
 			viewMips.Remove( view );
-			mipViews.Remove( key );
-		}
-
-		foreach ( var (key, view) in bindlessViews )
-		{
-			if ( key.Texture != texture ) continue;
-			gpu.Destroy( view );
-			bindlessViews.Remove( key );
+			gpu.TryDestroy( view );
 		}
 	}
 
@@ -297,9 +291,9 @@ public sealed class GraphicsContext
 	public bool DrawIndexedInstanced( ShaderFile shader, ShaderAttributes attributes, BufferHandle indices, int indexCount, int instances )
 	{
 		if ( !ModeOf( shader, out var mode ) || !HasTarget( shader ) ) return false;
-		var depth = BeginScope( shader, attributes, mode );
+		var depth = BeginScope( shader, attributes, mode, out var variant );
 		Draws++;
-		return Drawn( attributes, drawer.DrawIndexedInstanced( List, shader, attributes, TargetFormat, depth, TargetSamples, indices, indexCount, instances, Viewport, mode ) );
+		return Drawn( attributes, drawer.DrawIndexedInstanced( List, variant, attributes, TargetFormat, depth, TargetSamples, indices, indexCount, instances, Viewport ) );
 	}
 
 	/// <summary>
@@ -328,7 +322,7 @@ public sealed class GraphicsContext
 	public bool DrawVertices( ShaderFile shader, ShaderAttributes attributes, ReadOnlySpan<byte> vertices, VertexStreamLayout layout, int count, PrimitiveTopology topology )
 	{
 		if ( !ModeOf( shader, out var mode ) || !HasTarget( shader ) ) return false;
-		var depth = BeginScope( shader, attributes, mode );
+		var depth = BeginScope( shader, attributes, mode, out var variant );
 
 		// Padded by a triangle's vertices: a draw that expands primitives reads each through per-instance streams, and a
 		// device checking bounds by the stream's whole step would read the last one's other corners as zeros
@@ -338,7 +332,7 @@ public sealed class GraphicsContext
 
 		// CPU vertices draw with the identity transform unless the draw sets its own, as native's do
 		if ( attributes.Get( TransformBufferId ) is null ) attributes.Set( TransformBufferName, IdentityTransform() );
-		return Drawn( attributes, drawer.Draw( List, shader, attributes, TargetFormat, depth, TargetSamples, upload.Buffer, upload.Offset, layout, count, topology, Viewport, mode ) );
+		return Drawn( attributes, drawer.Draw( List, variant, attributes, TargetFormat, depth, TargetSamples, upload.Buffer, upload.Offset, layout, count, topology, Viewport ) );
 	}
 
 	/// <summary>
@@ -349,10 +343,10 @@ public sealed class GraphicsContext
 	public bool DrawBuffer( ShaderFile shader, ShaderAttributes attributes, BufferHandle vertices, long offset, VertexStreamLayout layout, int count, PrimitiveTopology topology )
 	{
 		if ( !ModeOf( shader, out var mode ) || !HasTarget( shader ) ) return false;
-		var depth = BeginScope( shader, attributes, mode );
+		var depth = BeginScope( shader, attributes, mode, out var variant );
 		Draws++;
 		if ( attributes.Get( TransformBufferId ) is null ) attributes.Set( TransformBufferName, IdentityTransform() );
-		return Drawn( attributes, drawer.Draw( List, shader, attributes, TargetFormat, depth, TargetSamples, vertices, offset, layout, count, topology, Viewport, mode ) );
+		return Drawn( attributes, drawer.Draw( List, variant, attributes, TargetFormat, depth, TargetSamples, vertices, offset, layout, count, topology, Viewport ) );
 	}
 
 	/// <summary>
@@ -364,10 +358,10 @@ public sealed class GraphicsContext
 	public bool DrawIndexed( ShaderFile shader, ShaderAttributes attributes, BufferHandle vertices, VertexStreamLayout layout, BufferHandle indices, int firstIndex, int indexCount, int baseVertex, int instances )
 	{
 		if ( !ModeOf( shader, out var mode ) || !HasTarget( shader ) ) return false;
-		var depth = BeginScope( shader, attributes, mode );
+		var depth = BeginScope( shader, attributes, mode, out var variant );
 		Draws++;
 		if ( attributes.Get( TransformBufferId ) is null ) attributes.Set( TransformBufferName, IdentityTransform() );
-		return Drawn( attributes, drawer.DrawIndexed( List, shader, attributes, TargetFormat, depth, TargetSamples, vertices, layout, indices, firstIndex, indexCount, baseVertex, instances, Viewport, mode ) );
+		return Drawn( attributes, drawer.DrawIndexed( List, variant, attributes, TargetFormat, depth, TargetSamples, vertices, layout, indices, firstIndex, indexCount, baseVertex, instances, Viewport ) );
 	}
 
 	/// <summary>
@@ -378,10 +372,10 @@ public sealed class GraphicsContext
 	public bool Draw( ShaderFile shader, ShaderAttributes attributes, in GeometryDraw draw )
 	{
 		if ( !ModeOf( shader, out var mode ) || !HasTarget( shader ) ) return false;
-		var depth = BeginScope( shader, attributes, mode );
+		var depth = BeginScope( shader, attributes, mode, out var variant );
 		Draws++;
 		if ( attributes.Get( TransformBufferId ) is null ) attributes.Set( TransformBufferName, IdentityTransform() );
-		return Drawn( attributes, drawer.Draw( List, shader, attributes, TargetFormat, depth, TargetSamples, draw, Viewport, mode ) );
+		return Drawn( attributes, drawer.Draw( List, variant, attributes, TargetFormat, depth, TargetSamples, draw, Viewport ) );
 	}
 
 	/// <summary>
@@ -453,19 +447,20 @@ public sealed class GraphicsContext
 	{
 		mode = null;
 		if ( Mode is null ) return true;
+		if ( namedModes.TryGetValue( (shader, Mode), out mode ) ) return mode is not null;
+		if ( namedModes.Count >= 1024 ) namedModes.Clear();
 		var modes = shader.Modes;
 		for ( int i = 0; i < modes.Count; i++ )
 		{
 			var candidate = modes[i];
 			if ( !string.Equals( candidate.Name, Mode, StringComparison.OrdinalIgnoreCase ) ) continue;
-			mode = candidate.Name;
+			mode = namedModes[(shader, Mode)] = candidate.Name;
 			return true;
 		}
 
 		// The error shader draws every mode with its one (ShaderFile.Mode)
-		if ( !shader.IsErrorShader || shader.Modes.Count == 0 ) return false;
-		mode = shader.Modes[0].Name;
-		return true;
+		mode = namedModes[(shader, Mode)] = shader.IsErrorShader && modes.Count > 0 ? modes[0].Name : null;
+		return mode is not null;
 	}
 
 	/// <summary>
@@ -475,9 +470,11 @@ public sealed class GraphicsContext
 	public bool DrawCounted( ShaderFile shader, ShaderAttributes attributes, ReadOnlySpan<byte> vertices, VertexStreamLayout layout, int count, PrimitiveTopology topology, OcclusionQueries queries, int query )
 	{
 		if ( !Target.IsValid ) throw new InvalidOperationException( "No colour target is bound." );
+		var variant = shader is null ? null : drawer.Variant( shader, attributes );
+		if ( variant is not { Vertex.Bytecode: not null, Pixel.Bytecode: not null } || variant.Expansion.Expands ) return false;
 		EndScope();
 
-		foreach ( var (_, value) in attributes.Values )
+		foreach ( var (_, value) in attributes.Textures )
 		{
 			if ( value is TextureHandle texture ) Transition( texture, ImageLayout.ShaderRead );
 		}
@@ -490,10 +487,11 @@ public sealed class GraphicsContext
 		vertices.CopyTo( upload.Data );
 		List.BeginQuery( queries, query );
 		Draws++;
-		var drawn = drawer.Draw( List, shader, attributes, Format.Unknown, 1, upload.Buffer, upload.Offset, layout, count, topology, Viewport );
+		var drawsBefore = List.Counts.Draws;
+		var drawn = drawer.Draw( List, variant, attributes, Format.Unknown, Format.Unknown, 1, upload.Buffer, upload.Offset, layout, count, topology, Viewport );
 		List.EndQuery( queries, query );
 		List.EndRendering();
-		return drawn;
+		return drawn && List.Counts.Draws > drawsBefore;
 	}
 
 	/// <summary>Fill a whole texture with <paramref name="color"/>, bound or not.</summary>
@@ -766,16 +764,23 @@ public sealed class GraphicsContext
 		dispatchPlan.Clear();
 		declaredTextures.Clear();
 
-		// The rest of its textures it can only reach through the bindless set, by an index it's given, with no word of how:
-		// guessed from the arrays its shader uses. Sampled ones want ShaderRead and storage ones General; a shader that uses
-		// both arrays puts them all in General. One that uses neither reaches none, and one told what it reaches (any
-		// declaration) reaches no more: what it reaches by index is what it declared
+		// Guess the role of an undeclared texture only when the shader uses a single bindless image array.
+		// A sampled-array descriptor names ShaderRead; moving everything to General doesn't support both arrays.
 		if ( !declared && (variant.UsesBindlessStorageTextures || variant.ReadsBindlessTextures) )
 		{
 			var reached = variant.UsesBindlessStorageTextures ? ImageLayout.General : ImageLayout.ShaderRead;
 			foreach ( var (_, value) in attributes.Values )
 			{
-				if ( value is TextureHandle texture ) dispatchLayouts.TryAdd( texture, reached );
+				if ( value is not TextureHandle texture || dispatchLayouts.ContainsKey( texture ) ) continue;
+				if ( variant.UsesBindlessStorageTextures && variant.ReadsBindlessTextures )
+				{
+					dispatchLayouts.Clear();
+					sampledMasks.Clear();
+					var shader = variant.Shader?.Name;
+					if ( warnedImplicitBindless.Add( shader ) ) Warn?.Invoke( $"Borealis.Gpu: '{shader}' uses both bindless image arrays; use ShaderAttributes.SetBindless to declare the texture's access. The dispatch was skipped." );
+					return false;
+				}
+				dispatchLayouts.Add( texture, reached );
 			}
 		}
 
@@ -828,14 +833,15 @@ public sealed class GraphicsContext
 		var storage = bindless.Access == BindlessAccess.Storage;
 		if ( bindless.OwnSlot ) return storage ? gpu.StorageIndex( bindless.Texture ) : gpu.BindlessIndex( bindless.Texture );
 
-		var key = (bindless.Texture, bindless.FirstMip, storage ? 1 : bindless.MipCount, storage);
-		if ( !bindlessViews.TryGetValue( key, out var view ) )
+		var key = new ViewRange( bindless.FirstMip, storage ? 1 : bindless.MipCount, storage ? ViewRole.Storage : ViewRole.Sampled );
+		var views = ViewsOf( bindless.Texture );
+		if ( !views.TryGetValue( key, out var view ) )
 		{
 			// A storage view of a cube's mip is its faces as a 2D array, as the texture's own storage view is
 			var dimension = gpu.InfoOf( bindless.Texture ).Dimension;
 			if ( storage ) dimension = dimension switch { TextureDimension.TextureCube or TextureDimension.TextureCubeArray => TextureDimension.Texture2DArray, _ => dimension };
-			view = gpu.CreateView( bindless.Texture, new TextureViewInfo { Dimension = dimension, BaseMip = bindless.FirstMip, MipCount = storage ? 1 : bindless.MipCount }, bindless: true );
-			bindlessViews[key] = view;
+			view = gpu.CreateBindlessView( bindless.Texture, new TextureViewInfo { Dimension = dimension, BaseMip = bindless.FirstMip, MipCount = storage ? 1 : bindless.MipCount }, storage );
+			views[key] = view;
 		}
 
 		return storage ? gpu.StorageIndex( view ) : gpu.BindlessIndex( view );
@@ -856,11 +862,9 @@ public sealed class GraphicsContext
 	readonly Dictionary<TextureHandle, (ulong Read, ulong Written)> dispatchPlan = new();
 	readonly List<(TextureHandle Texture, ulong Mask)> sampledMasks = new();
 
-	// Views of declared bindless ranges, by texture, first mip, count and storage; destroyed as their textures are forgotten
-	readonly Dictionary<(TextureHandle Texture, int First, int Count, bool Storage), TextureViewHandle> bindlessViews = new();
-
 	// Names warned of once: a declaration that can't be dispatched
 	readonly HashSet<string> warnedDeclarations = new();
+	readonly HashSet<string> warnedImplicitBindless = new();
 
 	// SlotOf, made once
 	Func<BindlessTexture, int> bindlessSlots;
@@ -1003,10 +1007,10 @@ public sealed class GraphicsContext
 	/// <summary>
 	/// Fill mips 1 and down of <paramref name="texture"/> from mip 0 with <c>downsample_cs.shader</c>, one dispatch per mip,
 	/// as <c>Graphics.GenerateMipMaps</c> does for its gaussian methods (<paramref name="method"/> is
-	/// <c>D_DOWNSAMPLE_METHOD</c>: 1 gaussian blur, 2 gaussian with a transparent border). Mips smaller than a texel on
-	/// either side are left as they are, as native leaves them. Mips before <paramref name="initialMip"/> are kept. The
-	/// texture ends readable. Each mip turns readable once, just before the dispatch that reads it, waiting only for the
-	/// dispatch that wrote it (the first for anything), and stays so: no barrier back after each dispatch, which left the
+	/// <c>D_DOWNSAMPLE_METHOD</c>: 1 gaussian blur, 2 gaussian with a transparent border). Mips before
+	/// <paramref name="initialMip"/> are kept. The texture ends readable. Each mip turns readable once, just before the
+	/// dispatch that reads it, waiting only for the dispatch that wrote it (the first for anything), and stays so: no
+	/// barrier back after each dispatch, which left the
 	/// GPU idle between the small mips' dispatches. A texture of more than one layer (whose barriers here take its first) goes
 	/// back to General after each dispatch as before, and is made readable whole at the end.
 	/// </summary>
@@ -1022,8 +1026,7 @@ public sealed class GraphicsContext
 		var once = info.Dimension == TextureDimension.Texture2D && info.Layers <= 1;
 		for ( int i = initialMip; i < info.Mips - 1; i++ )
 		{
-			int width = info.Width >> (i + 1), height = info.Height >> (i + 1);
-			if ( width < 1 || height < 1 ) break;
+			int width = Math.Max( info.Width >> (i + 1), 1 ), height = Math.Max( info.Height >> (i + 1), 1 );
 
 			// Mip i was written in General: by anything before for the first, else by the last dispatch; now it's read
 			var first = i == initialMip;
@@ -1106,8 +1109,7 @@ public sealed class GraphicsContext
 
 	/// <summary>
 	/// Fill the mips after <paramref name="initialMip"/> with <c>downsample_spd</c> (<paramref name="method"/> is
-	/// <c>D_DOWNSAMPLE_METHOD</c>: box, max, min or min and max), six mips a dispatch, down to the smaller side's last
-	/// texel, as <c>Graphics.GenerateMipMaps</c> does for those methods. The texture ends readable.
+	/// <c>D_DOWNSAMPLE_METHOD</c>: box, max, min or min and max), up to six mips a dispatch. The texture ends readable.
 	/// </summary>
 	public void DownsampleSpd( TextureHandle texture, ShaderFile spd, int method, int initialMip = 0 )
 	{
@@ -1118,11 +1120,13 @@ public sealed class GraphicsContext
 		var attributes = PassAttributes();
 		attributes.SetCombo( "D_DOWNSAMPLE_METHOD", method );
 		attributes.SetCombo( "D_FUSED_DEPTH", 0 );
-		var lastMip = Math.Min( info.Mips - 1, System.Numerics.BitOperations.Log2( (uint)Math.Min( info.Width, info.Height ) ) );
+		var lastMip = info.Mips - 1;
+		var shortMip = System.Numerics.BitOperations.Log2( (uint)Math.Min( info.Width, info.Height ) );
 		for ( int source = initialMip; source < lastMip; )
 		{
-			int width = info.Width >> source, height = info.Height >> source;
-			var mipCount = Math.Min( lastMip - source, 6 );
+			int width = Math.Max( info.Width >> source, 1 ), height = Math.Max( info.Height >> source, 1 );
+			// Restart where one dimension reaches 1: an odd edge discarded by an earlier reduction must not feed the tail.
+			var mipCount = Math.Min( (source < shortMip ? Math.Min( lastMip, shortMip ) : lastMip) - source, 6 );
 
 			// The source mip is read, the rest written; mips past the count are never written, so the last one fills them
 			List.Barrier( MipBarrier( texture, source, ImageLayout.General, ImageLayout.ShaderRead ) );
@@ -1130,7 +1134,8 @@ public sealed class GraphicsContext
 			for ( int i = 1; i <= 6; i++ ) attributes.Set( MipNames[i], MipView( texture, source + Math.Min( i, mipCount ) ) );
 			attributes.Set( "SourceSize", width, height );
 			attributes.Set( "MipCount", mipCount );
-			if ( !drawer.Dispatch( List, spd, attributes, (width + 63) / 64 * 256, (height + 63) / 64, 1 ) ) throw new InvalidOperationException( $"{spd.Name} didn't dispatch" );
+			var (x, y) = SharedPasses.SpdDispatch( width, height );
+			if ( !drawer.Dispatch( List, spd, attributes, x, y, 1 ) ) throw new InvalidOperationException( $"{spd.Name} didn't dispatch" );
 
 			List.Barrier( MipBarrier( texture, source, ImageLayout.ShaderRead, ImageLayout.General ) );
 			source += mipCount;
@@ -1216,10 +1221,10 @@ public sealed class GraphicsContext
 	/// </summary>
 	void BuildDeferredChainFor( ShaderAttributes attributes, ShaderFile shader, ShaderVariant variant, string mode )
 	{
-		foreach ( var (name, value) in attributes.Values )
+		foreach ( var (id, value) in attributes.Textures )
 		{
 			if ( value is not TextureHandle texture || texture != deferredChain.Chain ) continue;
-			if ( (variant is not null || shader is not null) && Kind( variant ?? drawer.Variant( shader, attributes, mode ), name ) is null ) continue;
+			if ( (variant is not null || shader is not null) && Kind( variant ?? drawer.Variant( shader, attributes, mode ), id ) is null ) continue;
 			BuildDeferredChain();
 			return;
 		}
@@ -1363,31 +1368,27 @@ public sealed class GraphicsContext
 		// Nothing in the block read a deferred chain: it isn't built
 		deferredChain = default;
 		EndScope();
-		finishing.Clear();
-		finishing.AddRange( layouts.Keys );
-		foreach ( var texture in finishing ) Transition( texture, ImageLayout.ShaderRead );
-		finishing.Clear();
+		// Readable is the implicit layout; Transition only removes the entry being visited.
+		foreach ( var texture in layouts.Keys ) Transition( texture, ImageLayout.ShaderRead );
 	}
-
-	// FinishReadable's textures: Transition writes the layouts it walks, every block
-	readonly List<TextureHandle> finishing = new();
 
 	/// <summary>Destroy the textures this context created.</summary>
 	public void Release()
 	{
-		foreach ( var view in mipViews.Values ) gpu.Destroy( view );
-		foreach ( var view in bindlessViews.Values ) gpu.Destroy( view );
-		bindlessViews.Clear();
+		foreach ( var views in viewsByTexture.Values )
+			foreach ( var view in views.Values ) gpu.TryDestroy( view );
+		viewsByTexture.Clear();
 		foreach ( var texture in owned ) gpu.Destroy( texture );
 		if ( quadIndices.IsValid ) gpu.Destroy( quadIndices );
 		if ( identityTransform.IsValid ) gpu.Destroy( identityTransform );
-		mipViews.Clear();
 		viewMips.Clear();
 		owned.Clear();
 		resolvedTarget = targetCopy = default;
 		quadIndices = default;
 		identityTransform = default;
 		Array.Clear( readableSets );
+		namedModes.Clear();
+		layouts.Clear();
 	}
 
 	/// <summary>Gives <paramref name="attributes"/> the identity transform unless they set one, as every draw does, so drawing doesn't change a kept set.</summary>
@@ -1421,16 +1422,23 @@ public sealed class GraphicsContext
 
 	TextureViewHandle MipView( TextureHandle texture, int mip )
 	{
-		if ( mipViews.TryGetValue( (texture, mip), out var view ) ) return view;
+		var views = ViewsOf( texture );
+		var key = new ViewRange( mip, 1, ViewRole.Mip );
+		if ( views.TryGetValue( key, out var view ) ) return view;
 		view = gpu.CreateView( texture, new TextureViewInfo { Dimension = TextureDimension.Texture2D, BaseMip = mip, MipCount = 1, LayerCount = 1 } );
-		mipViews[(texture, mip)] = view;
+		views[key] = view;
 		viewMips[view] = (texture, mip);
 		return view;
 	}
 
+	Dictionary<ViewRange, TextureViewHandle> ViewsOf( TextureHandle texture )
+	{
+		ref var views = ref CollectionsMarshal.GetValueRefOrAddDefault( viewsByTexture, texture, out _ );
+		return views ??= new();
+	}
+
 	/// <summary>
-	/// Whether a draw's shader variant is looked up even with no depth bound, so <see cref="LastDrawUsesDepth"/> says whether it
-	/// would test or write depth (for what learns which draws use depth). Off, a draw without depth looks up none.
+	/// Whether <see cref="LastDrawUsesDepth"/> notes the selected shader's depth state even when no depth target is bound.
 	/// </summary>
 	public bool NotesDepthUse;
 
@@ -1445,13 +1453,13 @@ public sealed class GraphicsContext
 	/// shader tests or writes it (writable when it writes depth or stencil), read-only when it only tests; always with it when
 	/// it's bound alone. Returns the depth format the draw's pipeline needs.
 	/// </summary>
-	Format BeginScope( ShaderFile shader, ShaderAttributes attributes, string mode )
+	Format BeginScope( ShaderFile shader, ShaderAttributes attributes, string mode, out ShaderVariant variant )
 	{
 		if ( !Target.IsValid && !Depth.IsValid ) throw new InvalidOperationException( "No target is bound." );
 		sampledTargets.Clear();
 
-		var variant = Depth.IsValid || NotesDepthUse ? drawer.Variant( shader, attributes, mode ) : null;
-		var uses = variant?.State is { } used && (used.DepthTest || used.DepthWrite);
+		variant = drawer.Variant( shader, attributes, mode );
+		var uses = (Depth.IsValid || NotesDepthUse) && variant?.State is { } used && (used.DepthTest || used.DepthWrite);
 		LastDrawUsesDepth = uses;
 		var depth = DepthUse.None;
 		if ( Depth.IsValid && variant?.State is { } state )
@@ -1461,13 +1469,13 @@ public sealed class GraphicsContext
 			if ( state.DepthWrite || writesStencil ) depth = DepthUse.Write;
 			else if ( state.DepthTest || stencil ) depth = DepthUse.ReadOnly;
 		}
-		return BeginScope( depth, attributes, shader, mode, Depth.IsValid ? variant : null );
+		return BeginScope( depth, attributes, shader, mode, variant );
 	}
 
 	static bool WritesStencil( in StencilFace face ) => face.Fail != StencilOp.Keep || face.Pass != StencilOp.Keep || face.DepthFail != StencilOp.Keep;
 
 	/// <summary>
-	/// <see cref="BeginScope(ShaderFile, ShaderAttributes, string)"/> for a surface's draw: depth as its render state uses it
+	/// A surface draw's scope: depth as its render state uses it
 	/// (written into depth alone), and a target among the attributes taken as unread, since surfaces read the view's
 	/// colour and depth through the view set.
 	/// </summary>
@@ -1496,13 +1504,17 @@ public sealed class GraphicsContext
 
 		var samplesDepth = false;
 		ulong targetMips = 0, depthMips = 0, targetStorageMips = 0;
-		var reflected = variant;
+		var stamp = attributes.TextureStamp;
 		var known = false;
-		for ( int i = 0; i < ReadableKept && !known; i++ ) known = ReferenceEquals( readableSets[i], attributes ) && readableRevisions[i] == attributes.Revision && readableEpochs[i] == layoutEpoch;
+		for ( int i = 0; i < ReadableKept && !known; i++ )
+		{
+			ref readonly var cached = ref readableSets[i];
+			known = cached.Attributes == attributes && cached.Variant == variant && cached.Stamp == stamp && cached.Epoch == layoutEpoch;
+		}
 		if ( !known )
 		{
 			var targets = false;
-			foreach ( var (name, value) in attributes.Values )
+			foreach ( var (id, value) in attributes.Textures )
 			{
 				// A texture, or a mip view of one (whose layout is the caller's unless it's of an attachment)
 				TextureHandle texture;
@@ -1513,7 +1525,7 @@ public sealed class GraphicsContext
 				else continue;
 
 				// How the shader binds it: sampled or as a storage image (none for a surface, which reads no targets)
-				var kind = shader is null ? null : Kind( reflected ??= drawer.Variant( shader, attributes, mode ), name );
+				var kind = Kind( variant, id );
 				var storage = kind == ShaderResourceKind.StorageTexture;
 				if ( texture == Target || texture == Depth )
 				{
@@ -1531,7 +1543,7 @@ public sealed class GraphicsContext
 							continue;
 						}
 
-						throw new InvalidOperationException( $"{name} writes a target being drawn to." );
+						throw new InvalidOperationException( $"{AttributeIds.NameOf( id )} writes a target being drawn to." );
 					}
 
 					// Another mip than the one drawn to is sampled in place, in ShaderRead while the scope is open
@@ -1546,11 +1558,11 @@ public sealed class GraphicsContext
 					// it samples
 					if ( texture == Target )
 					{
-						sampledTargets.Add( (name, view) );
+						sampledTargets.Add( (AttributeIds.NameOf( id ), view) );
 						continue;
 					}
 
-					if ( depth == DepthUse.Write ) throw new InvalidOperationException( $"{name} samples a target being drawn to." );
+					if ( depth == DepthUse.Write ) throw new InvalidOperationException( $"{AttributeIds.NameOf( id )} samples a target being drawn to." );
 					if ( depth == DepthUse.ReadOnly )
 					{
 						samplesDepth = true;
@@ -1568,9 +1580,7 @@ public sealed class GraphicsContext
 
 			if ( !targets )
 			{
-				var slot = Array.IndexOf( readableSets, attributes );
-				if ( slot < 0 ) slot = readableNext++ % ReadableKept;
-				(readableSets[slot], readableRevisions[slot], readableEpochs[slot]) = (attributes, attributes.Revision, layoutEpoch);
+				readableSets[readableNext++ % ReadableKept] = (attributes, variant, stamp, layoutEpoch);
 			}
 		}
 
@@ -1641,7 +1651,7 @@ public sealed class GraphicsContext
 
 	static bool Binds( ShaderAttributes attributes, TextureHandle texture )
 	{
-		foreach ( var (_, value) in attributes.Values )
+		foreach ( var (_, value) in attributes.Textures )
 		{
 			if ( value is TextureHandle bound && bound == texture ) return true;
 		}
@@ -1649,15 +1659,21 @@ public sealed class GraphicsContext
 		return false;
 	}
 
-	/// <summary>How a variant binds the texture set under <paramref name="name"/>: sampled, as a storage image, or not at all (null).</summary>
-	static ShaderResourceKind? Kind( ShaderVariant variant, string name )
+	/// <summary>How a variant binds a texture attribute: sampled, as storage, or not at all.</summary>
+	static ShaderResourceKind? Kind( ShaderVariant variant, int id )
 	{
-		foreach ( var resource in variant is null ? default : variant.ResourceSpan )
+		if ( variant is null ) return null;
+		var plan = texturePlans.GetValue( variant, static v =>
 		{
-			if ( resource.Kind is ShaderResourceKind.Texture or ShaderResourceKind.StorageTexture && string.Equals( resource.Name, name, StringComparison.OrdinalIgnoreCase ) ) return resource.Kind;
-		}
-
-		return null;
+			var built = new Dictionary<int, ShaderResourceKind>();
+			foreach ( var resource in v.ResourceSpan )
+			{
+				if ( resource.Kind is ShaderResourceKind.Texture or ShaderResourceKind.StorageTexture )
+					built.TryAdd( AttributeIds.Of( resource.Name ), resource.Kind );
+			}
+			return built;
+		} );
+		return plan.TryGetValue( id, out var kind ) ? kind : null;
 	}
 
 	void EndScope()
@@ -1677,8 +1693,12 @@ public sealed class GraphicsContext
 
 	void SetLayout( TextureHandle texture, ImageLayout layout )
 	{
-		layouts[texture] = layout;
-		if ( layout != ImageLayout.ShaderRead ) layoutEpoch++;
+		if ( layout == ImageLayout.ShaderRead ) layouts.Remove( texture );
+		else
+		{
+			layouts[texture] = layout;
+			layoutEpoch++;
+		}
 	}
 
 	/// <summary>

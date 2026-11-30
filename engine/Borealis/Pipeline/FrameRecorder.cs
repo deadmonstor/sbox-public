@@ -155,6 +155,7 @@ internal sealed partial class FrameRecorder : IDisposable
 	{
 		public RenderFrame Frame;
 		public RenderLayer Layer;
+		public string CensusName;
 		public int WorkFrom, WorkTo;
 		public FrameResources Reads, Writes;
 		public int WaitForLayer, Segment;
@@ -171,6 +172,7 @@ internal sealed partial class FrameRecorder : IDisposable
 	{
 		public ViewPass View;
 		public MeshLayer Layer;
+		public string CensusName;
 		public int Runs;
 
 		/// <summary>Where its runs' draws start in <see cref="draws"/>: <see cref="Runs"/> + 1 running totals, from 0.</summary>
@@ -205,9 +207,15 @@ internal sealed partial class FrameRecorder : IDisposable
 	/// Where each planned layer is in the last <see cref="Snapshot"/>'s frames and layers.
 	/// </summary>
 	(int Frame, int Layer)[] snapshotLayers = [];
+	int[] snapshotLayerSegments = [], snapshotWorkSegments = [];
+	Dictionary<RenderFrame, int> snapshotFrames;
+	List<(int Frame, int Layer, RenderFrame Child)> snapshotHosts;
+	Dictionary<(string View, bool Shadow, string Layer), string> censusNames;
 
 	// Per-work prefix sums of draw counts.
 	int[] draws = new int[256];
+	bool weighDraws;
+	int addingRecord = -1;
 	int drawCount;
 
 	// Per-work runs that must record on the main thread, at the same offsets as their draws' totals
@@ -330,6 +338,8 @@ internal sealed partial class FrameRecorder : IDisposable
 		recordCount = 0;
 		workCount = 0;
 		drawCount = 0;
+		weighDraws = parallel || frame.Output.Window && host.WantsFramePlan || GraphMeasure.Enabled;
+		addingRecord = -1;
 		frames.Clear();
 
 		AddFrame( frame );
@@ -383,10 +393,14 @@ internal sealed partial class FrameRecorder : IDisposable
 		var plan = new FramePlan { Camera = camera, Parallel = Parallel, Resources = ResourceNames };
 
 		// The segment each planned layer and each draw work starts in
-		var layerSegment = new int[layerCount];
-		var workSegment = new int[workCount];
-		Array.Fill( layerSegment, -1 );
-		Array.Fill( workSegment, -1 );
+		plan.Segments.EnsureCapacity( segmentCount );
+		plan.Frames.EnsureCapacity( frames.Count );
+		if ( snapshotLayerSegments.Length < layerCount ) Array.Resize( ref snapshotLayerSegments, Math.Max( layerCount, snapshotLayerSegments.Length * 2 ) );
+		if ( snapshotWorkSegments.Length < workCount ) Array.Resize( ref snapshotWorkSegments, Math.Max( workCount, snapshotWorkSegments.Length * 2 ) );
+		var layerSegment = snapshotLayerSegments.AsSpan( 0, layerCount );
+		var workSegment = snapshotWorkSegments.AsSpan( 0, workCount );
+		layerSegment.Fill( -1 );
+		workSegment.Fill( -1 );
 
 		for ( int i = 0; i < segmentCount; i++ )
 		{
@@ -407,8 +421,8 @@ internal sealed partial class FrameRecorder : IDisposable
 		// A frame's records are together: a child frame's come after its parent's
 		FramePlan.Frame current = null;
 		RenderFrame currentFrame = null;
-		var frameIndex = new Dictionary<RenderFrame, int>();
-		var hosts = new List<(int Frame, int Layer, RenderFrame Child)>();
+		var frameIndex = snapshotFrames ??= new();
+		var hosts = snapshotHosts ??= new();
 		for ( int i = 0; i < recordCount; i++ )
 		{
 			ref var record = ref records[i];
@@ -416,6 +430,7 @@ internal sealed partial class FrameRecorder : IDisposable
 			{
 				currentFrame = record.Frame;
 				current = new FramePlan.Frame { Name = record.Frame.View?.Name ?? "", Skybox = record.Frame.IsSkybox };
+				current.Layers.EnsureCapacity( record.Frame.System.Layers.Length );
 				frameIndex[currentFrame] = plan.Frames.Count;
 				plan.Frames.Add( current );
 			}
@@ -474,6 +489,8 @@ internal sealed partial class FrameRecorder : IDisposable
 			host.ChildFrame = index;
 			plan.Frames[f].Layers[l] = host;
 		}
+		frameIndex.Clear();
+		hosts.Clear();
 
 		return plan;
 	}
@@ -546,7 +563,7 @@ internal sealed partial class FrameRecorder : IDisposable
 		var end = recordCount;
 
 		// Backwards: a producer stays while something after it that stays reads what it makes
-		var read = FrameResources.None;
+		var read = frame.Stages?.Exports ?? FrameResources.None;
 		for ( int i = end - 1; i >= first; i-- )
 		{
 			ref var record = ref records[i];
@@ -575,13 +592,16 @@ internal sealed partial class FrameRecorder : IDisposable
 		}
 
 		// A child frame's layers go in its place, appending records past this frame's
+		var parentRecord = addingRecord;
 		for ( int i = first; i < end; i++ )
 		{
 			if ( records[i].Decision != LayerDecision.Kept ) continue;
 
 			records[i].Planned = layerCount;
+			addingRecord = i;
 			records[i].Layer.AddTo( this, frame );
 		}
+		addingRecord = parentRecord;
 	}
 
 	/// <summary>
@@ -599,7 +619,8 @@ internal sealed partial class FrameRecorder : IDisposable
 			Layer = layer,
 			WorkFrom = from,
 			WorkTo = workCount,
-			Reads = layer.Reads( frame ),
+			Reads = addingRecord >= 0 && records[addingRecord].Layer == layer && records[addingRecord].Frame == frame
+				? records[addingRecord].Reads : layer.Reads( frame ),
 			Writes = layer.Writes,
 			OffMainThread = layer.RecordsOffMainThreadIn( frame ),
 		};
@@ -613,7 +634,8 @@ internal sealed partial class FrameRecorder : IDisposable
 		if ( workCount == work.Length ) Array.Resize( ref work, work.Length * 2 );
 		var runs = frame.System.RunCount( view, layer );
 		// The layer adding its work is planned next (AddLayer)
-		work[workCount++] = new DrawWork { View = view, Layer = layer, Runs = runs, DrawsFrom = drawCount, Owner = layerCount };
+		work[workCount++] = new DrawWork { View = view, Layer = layer, Runs = runs, DrawsFrom = weighDraws ? drawCount : -1, Owner = layerCount };
+		if ( !weighDraws ) return;
 
 		// Prefix sums give constant-time draw counts for any range.
 		if ( drawCount + runs + 1 > draws.Length ) Array.Resize( ref draws, Math.Max( drawCount + runs + 1, draws.Length * 2 ) );
@@ -623,13 +645,20 @@ internal sealed partial class FrameRecorder : IDisposable
 		for ( int r = 1; r <= runs; r++ )
 			totals[r] += totals[r - 1];
 
-		if ( mainRuns.Length < draws.Length ) Array.Resize( ref mainRuns, draws.Length );
-		var main = mainRuns.AsSpan( drawCount, runs );
-		main.Clear();
-		frame.System.MainThreadRuns( view, layer, main );
-		KeepShortStretchesOnMain( main, totals );
-
 		drawCount += runs + 1;
+	}
+
+	void PlanMainThreadRuns()
+	{
+		if ( mainRuns.Length < drawCount ) Array.Resize( ref mainRuns, draws.Length );
+		for ( var i = 0; i < workCount; i++ )
+		{
+			ref var item = ref work[i];
+			var main = mainRuns.AsSpan( item.DrawsFrom, item.Runs );
+			main.Clear();
+			layers[item.Owner].Frame.System.MainThreadRuns( item.View, item.Layer, main );
+			KeepShortStretchesOnMain( main, draws.AsSpan( item.DrawsFrom, item.Runs + 1 ) );
+		}
 	}
 
 	/// <summary>
@@ -659,13 +688,16 @@ internal sealed partial class FrameRecorder : IDisposable
 	/// <summary>
 	/// Roughly how many draws work <paramref name="w"/>'s runs <paramref name="from"/> to <paramref name="to"/> (exclusive) record.
 	/// </summary>
-	int DrawsIn( int w, int from, int to ) => draws[work[w].DrawsFrom + to] - draws[work[w].DrawsFrom + from];
+	int DrawsIn( int w, int from, int to )
+	{
+		var offset = work[w].DrawsFrom;
+		return offset < 0 ? to - from : draws[offset + to] - draws[offset + from];
+	}
 
 	void AddSegment( SegmentKind kind, RenderFrame frame, int index, bool onMainThread, int count = 1 )
 	{
 		if ( segmentCount == segments.Length ) Array.Resize( ref segments, segments.Length * 2 );
 		if ( segmentCount == contexts.Count ) contexts.Add( frame.System.Device.CreateContext( frame.System.FrameContext ) );
-		if ( segmentCount == costs.Count ) costs.Add( new List<LayerCost>() );
 		contexts[segmentCount].AsyncCompute = false;
 		segments[segmentCount] = new Segment
 		{
@@ -694,6 +726,11 @@ internal sealed partial class FrameRecorder : IDisposable
 		var total = 0;
 		for ( int w = from; w < to; w++ )
 			total += DrawsIn( w, 0, work[w].Runs );
+		if ( !Parallel )
+		{
+			AddDrawSegment( frame, from, to - 1, 0, work[to - 1].Runs, onMainThread: true, total );
+			return;
+		}
 
 		var share = maxSegments <= 1 ? int.MaxValue : Math.Max( MinDrawsPerSplit, (total + maxSegments - 1) / maxSegments );
 		var firstSegment = segmentCount;
@@ -851,7 +888,13 @@ internal sealed partial class FrameRecorder : IDisposable
 		for ( int l = 0; l < layerCount; l++ )
 			layers[l].Layer.BeforeSegments( layers[l].Frame, layers[l].Frame.System.FrameContext );
 
-		ShapeSegments();
+		if ( Measuring )
+		{
+			while ( costs.Count < segmentCount ) costs.Add( new List<LayerCost>() );
+		}
+		if ( frames[0].System.FrameContext.Census ) PrepareCensusNames();
+
+		if ( SeparateContexts ) ShapeSegments();
 		var start = Stopwatch.GetTimestamp();
 		var workers = OrderClaims();
 
@@ -1029,11 +1072,17 @@ internal sealed partial class FrameRecorder : IDisposable
 	/// sleeping. The wait is the rest of one segment's recording, which a millisecond's sleep (<see cref="SpinWait.SpinOnce()"/>'s
 	/// after twenty spins) overshoots by up to a timer period.
 	/// </summary>
-	internal static void WaitRecorded( ref int state )
+	internal static void WaitRecorded( ref int state, Action onWaiting = null )
 	{
 		var spin = new SpinWait();
-		while ( Volatile.Read( ref state ) != Recorded ) spin.SpinOnce( sleep1Threshold: -1 );
+		if ( Volatile.Read( ref state ) == Recorded ) return;
+		onWaiting?.Invoke();
+		do spin.SpinOnce( sleep1Threshold: RecordWaitSleepThreshold );
+		while ( Volatile.Read( ref state ) != Recorded );
 	}
+
+	/// <summary>Do not escalate the segment wait to a millisecond sleep.</summary>
+	internal const int RecordWaitSleepThreshold = -1;
 
 	/// <summary>A segment's state once it's recorded, for the tests.</summary>
 	internal const int RecordedState = Recorded;
@@ -1074,7 +1123,16 @@ internal sealed partial class FrameRecorder : IDisposable
 
 			// Context command memory is thread-owned (CRenderBatchList::Start). Only fully serial frames share the first context.
 			// or, recording beside workers, a main-thread segment straight after another shares that one's (PlanSharedLists)
+			if ( SeparateContexts )
+			{
+				var from = Carries( slot );
+				var into = Carries( slot + 1 );
+				var first = slot;
+				while ( Carries( first ) ) first--;
+				rc.PlanCarriedRecording( first, from, into );
+			}
 			rc.BeginSegment( frame.System.FrameContext, !SeparateContexts ? frames[0].System.FrameContext : segment.Borrows >= 0 ? segments[segment.Borrows].Context : null );
+			rc.SetCounterIdentity( frame.System, slot );
 			rc.InheritViewConstants( frame.ConstantsKey );
 			if ( SeparateContexts )
 			{
@@ -1099,9 +1157,8 @@ internal sealed partial class FrameRecorder : IDisposable
 			RecordSegment( ref segment, rc, frame, ref stats, layerCosts );
 			if ( segment.TailHandOff >= 0 ) RecordComputeHandOff( _computeBatches[segment.TailHandOff], frame, rc );
 
-			// A worker's list of its own is closed here, beside the others, rather than in turn at submission on this frame's
-			// thread; a list a later segment records into stays open
-			if ( SeparateContexts && Parallel && !segment.OnMainThread && segment.Borrows < 0 && !BorrowedLater( slot ) ) rc.FinishRecording();
+			// Only main-thread segments lend their list. Workers close their own list here, beside the others.
+			if ( Parallel && !segment.OnMainThread ) rc.FinishRecording();
 		}
 		finally
 		{
@@ -1115,21 +1172,11 @@ internal sealed partial class FrameRecorder : IDisposable
 		segment.Ms = Stopwatch.GetElapsedTime( start, segment.EndedAt ).TotalMilliseconds;
 	}
 
-	// Whether a later segment records into segment slot's list
-	bool BorrowedLater( int slot )
-	{
-		for ( int i = slot + 1; i < segmentCount; i++ )
-		{
-			if ( segments[i].Borrows == slot ) return true;
-		}
-
-		return false;
-	}
-
 	void RecordComputeHandOff( ComputeBatch batch, RenderFrame frame, GpuContext shared )
 	{
 		var handOff = batch.Context;
 		handOff.BeginSegment( frame.System.FrameContext, shared );
+		handOff.SetCounterIdentity( frame.System, ~batch.From );
 		handOff.InheritViewConstants( frame.ConstantsKey );
 		GpuContext.Recording = handOff;
 
@@ -1232,7 +1279,7 @@ internal sealed partial class FrameRecorder : IDisposable
 						var mark = layerCosts is null ? default : CostMark.Of( rc, stats );
 						using var shadowZone = item.View.IsShadow ? Zones.ShadowRecord.Start() : default;
 						var started = item.Layer is DepthPrepassLayer ? Stopwatch.GetTimestamp() : 0;
-						var scope = rc.BeginGpuScope( rc.Census ? CensusScope( item.View.View?.Name, item.View.IsShadow, item.Layer.Name ) : item.Layer.Name );
+						var scope = rc.BeginGpuScope( item.CensusName ?? item.Layer.Name );
 						if ( GraphMeasure.Listing ) GraphMeasure.Pass( MeasureRender, item.Layer.Name );
 						item.Layer.Begin( frame, rc, item.View, start: from == 0 );
 						frame.DrawRange( rc, item.View, item.Layer, from, to - from, ref stats );
@@ -1256,7 +1303,7 @@ internal sealed partial class FrameRecorder : IDisposable
 					for ( int l = segment.Index; l < segment.Index + segment.Count; l++ )
 					{
 						var mark = layerCosts is null ? default : CostMark.Of( rc, stats );
-						var scope = rc.BeginGpuScope( rc.Census ? CensusScope( layers[l].Frame?.View?.Name, false, layers[l].Layer.Name ) : layers[l].Layer.Name );
+						var scope = rc.BeginGpuScope( layers[l].CensusName ?? layers[l].Layer.Name );
 						if ( GraphMeasure.Listing ) GraphMeasure.Pass( MeasureRender, layers[l].Layer.Name );
 						frame.UseFrameConstants( rc );
 						layers[l].Layer.Record( frame, rc, ref stats );
@@ -1269,8 +1316,30 @@ internal sealed partial class FrameRecorder : IDisposable
 		}
 	}
 
-	/// <summary>A layer's scope named by its view too, for a draw census (<see cref="GpuContext.Census"/>).</summary>
-	static string CensusScope( string view, bool shadow, string layer ) => $"{view ?? "(view)"}{(shadow ? " shadow" : "")}: {layer}";
+	// Intern stable labels on the planning thread; a recording segment need not format its fragment's label.
+	void PrepareCensusNames()
+	{
+		var names = censusNames ??= new();
+		if ( names.Count > 512 ) names.Clear();
+		for ( var w = 0; w < workCount; w++ )
+		{
+			ref var item = ref work[w];
+			item.CensusName = Name( item.View.View?.Name, item.View.IsShadow, item.Layer.Name );
+		}
+		for ( var l = 0; l < layerCount; l++ )
+		{
+			ref var layer = ref layers[l];
+			layer.CensusName = Name( layer.Frame.View?.Name, false, layer.Layer.Name );
+		}
+
+		string Name( string view, bool shadow, string layer )
+		{
+			var key = (view, shadow, layer);
+			if ( !names.TryGetValue( key, out var value ) )
+				names[key] = value = $"{view ?? "(view)"}{(shadow ? " shadow" : "")}: {layer}";
+			return value;
+		}
+	}
 
 	/// <summary>
 	/// Submit setup and segments in order. Each compute batch waits for its graphics preparation. Graphics acquires
@@ -1326,23 +1395,28 @@ internal sealed partial class FrameRecorder : IDisposable
 	/// <summary>
 	/// Discard all recordings after a failure.
 	/// </summary>
-	public void End()
+	public void End( Exception error )
 	{
-		Join();
+		RenderSystem.TryCleanup( error, Join );
 		promisedThrough = -1;
 
-		// Not what was submitted early
+		// Not what was submitted early, nor contexts a partial plan didn't reach.
 		for ( int i = 0; i < _computeBatchCount; i++ )
 		{
-			if ( !HandedOffBefore( i, submittedSegments ) ) _computeBatches[i].Context.End();
+			if ( !HandedOffBefore( i, submittedSegments ) && _computeBatches[i].Context is { } compute )
+				RenderSystem.TryCleanup( error, compute.End );
 		}
 
 		for ( int i = submittedSegments; i < segmentCount; i++ )
-			segments[i].Context.End();
+		{
+			if ( segments[i].Context is { } context ) RenderSystem.TryCleanup( error, context.End );
+		}
 
-		if ( setupSubmitted ) return;
-		for ( int f = frames.Count - 1; f >= 0; f-- )
-			frames[f].System.FrameContext.End();
+		if ( !setupSubmitted )
+		{
+			for ( int f = frames.Count - 1; f >= 0; f-- )
+				RenderSystem.TryCleanup( error, frames[f].System.FrameContext.End );
+		}
 	}
 
 	/// <summary>Whether compute batch <paramref name="batch"/> is handed off by one of the first <paramref name="count"/> segments.</summary>
@@ -1369,6 +1443,7 @@ internal sealed partial class FrameRecorder : IDisposable
 		for ( int l = 0; l < layerCount; l++ )
 			layers[l].Frame = null;
 		frames.Clear();
+		segmentCount = layerCount = _computeBatchCount = 0;
 	}
 
 	/// <summary>

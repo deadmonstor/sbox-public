@@ -17,7 +17,7 @@ Texture2D g_tDepthChain < Attribute( "DepthChainDownsample" ); SrgbRead( false )
 //
 struct Depth
 {
-	// Returns the depth value at the given screen position from the depth.
+	// The chain is viewport-local. Raster callers subtract g_vViewportOffset from SV_Position before using it.
 	static float Get( float2 screenPosition )
 	{
 		return g_tDepthChain.Load( int3( screenPosition, 0 ) ).r;
@@ -70,7 +70,7 @@ struct Depth
 		return pos;
 	}
 
-	// Returns the world position corresponding to a given screen position.
+	// Unproject a viewport-local sample position, e.g. a depth texel index plus 0.5 for its centre.
 	static float3 GetWorldPosition( float2 screenPosition )
 	{
 		float flDepth = Depth::GetNormalized(screenPosition);
@@ -83,6 +83,25 @@ struct Depth
         vWorldPos.xyz /= max( vWorldPos.w, 1e-10 );
 		
 		return vWorldPos.xyz + g_vCameraPositionWs;
+	}
+
+	static float3 GetTexelWorldPosition( int2 pixel )
+	{
+		return GetWorldPosition( float2( pixel ) + 0.5f );
+	}
+
+	static float3 ReconstructNormal( int2 pixel )
+	{
+		int2 extent = int2( g_vViewportSize );
+		if ( any( extent < 2 ) || any( pixel < 0 ) || any( pixel >= extent ) )
+			return 0.0f;
+
+		int2 step = select( pixel == extent - 1, -1, 1 );
+		float3 centre = GetTexelWorldPosition( pixel );
+		float3 dx = float( step.x ) * ( GetTexelWorldPosition( pixel + int2( step.x, 0 ) ) - centre );
+		float3 dy = float( step.y ) * ( GetTexelWorldPosition( pixel + int2( 0, step.y ) ) - centre );
+		float3 n = cross( dx, dy );
+		return -n * rsqrt( max( dot( n, n ), 1e-20f ) );
 	}
 };
 #endif

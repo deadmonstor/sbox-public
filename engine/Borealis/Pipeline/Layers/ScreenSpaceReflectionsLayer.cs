@@ -32,7 +32,8 @@ internal sealed class ScreenSpaceReflectionsLayer( OpaqueLayer opaque ) : Render
 	internal GpuTexture NormalsFor( RenderFrame frame )
 	{
 		var device = RenderHost.Current.Device;
-		if ( !Enabled || frame.IsSkybox || frame.Stages?.HasScreenSpaceReflections != true || device is not { WritesForwardNormals: true } )
+		if ( !Enabled || !frame.System.DepthPrepass || frame.IsSkybox || frame.Stages?.HasScreenSpaceReflections != true
+			|| device is not { WritesForwardNormals: true } || frame.RunCount( opaque ) == 0 )
 		{
 			Release();
 			return null;
@@ -53,7 +54,7 @@ internal sealed class ScreenSpaceReflectionsLayer( OpaqueLayer opaque ) : Render
 		normals = null;
 	}
 
-	public override bool IsNeeded( RenderFrame frame ) => frame.Normals is not null && frame.RunCount( opaque ) > 0;
+	public override bool IsNeeded( RenderFrame frame ) => frame.System.DepthPrepass && frame.Normals is not null;
 
 	public override FrameResources Reads( RenderFrame frame ) => FrameResources.DepthChain;
 	public override FrameResources Writes => FrameResources.Reflections;

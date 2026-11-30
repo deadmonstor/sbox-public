@@ -47,11 +47,16 @@ RenderState( DepthEnable, false );
 #include "sbox/classes/depth.slangh"
 #include "sbox/classes/motion.slangh"
 
+Texture2D<float> MotionOverlayDepth < Attribute( "MotionOverlayDepth" ); SrgbRead( false ); >;
+bool HasMotionOverlayDepth < Attribute( "HasMotionOverlayDepth" ); >;
+
 [shader( "pixel" )] float4 MainPs( float4 vPositionSs : SV_Position ) : SV_Target0
 {
-	float3 vPrevScreenPos = Motion::Get( vPositionSs.xy );
-	float2 vMotionVector = vPrevScreenPos.xy - vPositionSs.xy;
-	return float4( vMotionVector, Depth::Get( vPositionSs.xy ), 0.0 );
+	float2 pixel = vPositionSs.xy - g_vViewportOffset;
+	float2 vMotionVector = HasMotionOverlayDepth && MotionOverlayDepth.Load( int3( vPositionSs.xy, 0 ) ) > 0.0f
+		? g_vPerViewConstantExtraData0.xy
+		: Motion::Get( pixel ).xy - pixel;
+	return float4( vMotionVector, Depth::Get( pixel ), 0.0 );
 }
 
 #endif // PS

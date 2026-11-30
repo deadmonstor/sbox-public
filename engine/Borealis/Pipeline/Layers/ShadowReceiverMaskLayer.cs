@@ -21,6 +21,7 @@ internal sealed class ShadowReceiverMaskLayer : RenderLayer
 	object deferredCulls;
 	System.Numerics.Matrix4x4 clipToWorld;
 	Vector4 camera;
+	GpuMaterial shader;
 
 	public ShadowReceiverMaskLayer() : base( "Shadow Receivers" ) { }
 
@@ -73,6 +74,7 @@ internal sealed class ShadowReceiverMaskLayer : RenderLayer
 		}
 
 		camera = new Vector4( view.Position, slope );
+		shader ??= frame.System.Device.MaterialFromShader( "shaders/borealis_shadow_receivers_cs.shader" );
 		dispatch = true;
 	}
 
@@ -98,8 +100,7 @@ internal sealed class ShadowReceiverMaskLayer : RenderLayer
 	{
 		var target = frame.Output.Target;
 		var viewport = frame.View.Viewport;
-		var material = RenderHost.Current.Device.MaterialFromShader( "shaders/borealis_shadow_receivers_cs.shader" );
-		if ( material is null || target.Depth is null )
+		if ( shader is null || target.Depth is null )
 		{
 			masks.DisableAll();
 			masks.Upload( rc );
@@ -123,7 +124,7 @@ internal sealed class ShadowReceiverMaskLayer : RenderLayer
 		parameters.Set( OriginName, new Vector4( viewport.Left, viewport.Top, 0, 0 ) );
 
 		// A shader or variant that isn't there marks nothing: the culls must then not read the masks as made
-		if ( !rc.TryDispatch( material, parameters, (int)viewport.Width, (int)viewport.Height, 1 ) )
+		if ( !rc.TryDispatch( shader, parameters, (int)viewport.Width, (int)viewport.Height, 1 ) )
 		{
 			masks.DisableAll();
 			masks.Upload( rc );

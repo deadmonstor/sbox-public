@@ -42,10 +42,14 @@ internal sealed partial class FrameRecorder
 	void PlanSegments( bool parallel, bool asyncCompute )
 	{
 		var runs = 0;
-		for ( int w = 0; w < workCount; w++ )
-			runs += DrawsIn( w, 0, work[w].Runs );
+		if ( parallel )
+		{
+			for ( int w = 0; w < workCount; w++ )
+				runs += DrawsIn( w, 0, work[w].Runs );
+		}
 
 		Parallel = parallel && runs >= ParallelRunThreshold;
+		if ( Parallel ) PlanMainThreadRuns();
 		var maxSegments = Parallel ? MaxRecordThreads : 1;
 		_computeBatchCount = 0;
 		for ( int l = 0; l < layerCount; )
