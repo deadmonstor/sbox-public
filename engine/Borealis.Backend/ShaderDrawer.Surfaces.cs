@@ -205,15 +205,17 @@ public sealed partial class ShaderDrawer
 			var b = stage.Bindings[i];
 			if ( b.Set != set ) continue;
 			if ( count == bindings.Length ) throw new InvalidOperationException( $"{stage.Entry} binds more than {bindings.Length} resources in set {set}" );
+			var value = b.Kind is BindingKind.Texture or BindingKind.StorageTexture or BindingKind.Buffer or BindingKind.ConstantBuffer ? attributes.Get( names[i] ) : null;
+			if ( CheckBindings ) Checks.CheckSurface( stage, b, value, scene: false );
 			bindings[count++] = b.Kind switch
 			{
 				BindingKind.Globals => SurfaceGlobals( list, stage.Globals, b.Binding, attributes, tangent ),
 				BindingKind.MaterialRecords => Binding.Storage( b.Binding, records ),
-				BindingKind.ConstantBuffer => SurfaceConstantBuffer( list, b, attributes.Get( names[i] ) as byte[] ),
-				BindingKind.Buffer => Binding.Storage( b.Binding, attributes.Get( names[i] ) is BufferHandle { IsValid: true } buffer ? buffer : defaults.Storage ),
+				BindingKind.ConstantBuffer => SurfaceConstantBuffer( list, b, value as byte[] ),
+				BindingKind.Buffer => Binding.Storage( b.Binding, value is BufferHandle { IsValid: true } buffer ? buffer : defaults.Storage ),
 				BindingKind.Sampler => kept.Samplers[i] ??= Binding.SamplerState( b.Binding, defaults.Sampler( BackendContext.SurfaceSampler( b.Annotations ) ) ),
 				BindingKind.StorageTexture => Binding.StorageTexture( b.Binding, defaults.StorageTexture( BackendContext.Dimension( b.Shape ) ) ),
-				_ => attributes.Get( names[i] ) switch
+				_ => value switch
 				{
 					TextureHandle { IsValid: true } texture => Binding.Sampled( b.Binding, texture, (b.Annotations?.SrgbRead ?? false) && gpu.InfoOf( texture ).Format.HasSrgb() ),
 					TextureViewHandle { IsValid: true } view => Binding.Sampled( b.Binding, view ),
@@ -249,32 +251,27 @@ public sealed partial class ShaderDrawer
 	/// <summary>A stage's <c>$Globals</c> for a draw: the attribute-bound members from the draw's attributes, the rest their defaults.</summary>
 	Binding SurfaceGlobals( CommandList list, GlobalConstants globals, int binding, ShaderAttributes attributes, bool tangent )
 	{
-		var size = Math.Max( globals?.Size ?? 16, 16 );
-		var data = Scratch( size );
-		data.Clear();
-		if ( globals is not null )
+		BeginSurfaceUploads( list );
+		if ( globals is null )
 		{
-			var layout = BackendContext.GlobalLayouts.GetValue( globals, static g => new BackendContext.SurfaceGlobalsLayout( g ) );
-			layout.Defaults.AsSpan( 0, Math.Min( layout.Defaults.Length, size ) ).CopyTo( data );
-			Span<float> one = stackalloc float[1];
-			for ( int a = 0; a < layout.Bound.Length; a++ )
-			{
-				var member = globals.Members[layout.Bound[a]];
-				if ( layout.Ids[a] == TangentFrameId )
-				{
-					one[0] = tangent ? 1 : 0;
-					BackendContext.SurfaceGlobalsLayout.Write( data, member, one );
-				}
-				else if ( attributes.Get( layout.Ids[a] ) is float[] value )
-				{
-					BackendContext.SurfaceGlobalsLayout.Write( data, member, value );
-				}
-			}
+			var (buffer, offset) = SurfaceUniform( list, zeroInstanceId );
+			return Binding.Uniform( binding, buffer, offset, zeroInstanceId.Length );
 		}
 
-		var (buffer, offset) = SurfaceUniform( list, data );
-		return Binding.Uniform( binding, buffer, offset, size );
+		var layout = BackendContext.GlobalLayouts.GetValue( globals, static g => new BackendContext.SurfaceGlobalsLayout( g ) );
+		var values = globalsValues.GetValue( globals, MakeGlobalsValues );
+		Span<float> one = stackalloc float[1] { tangent ? 1 : 0 };
+		for ( int a = 0; a < values.Members.Length; a++ )
+		{
+			var id = layout.Ids[values.Members[a]];
+			values.Set( a, id == TangentFrameId ? one : (attributes.Get( id ) as float[]).AsSpan() );
+		}
+
+		return values.Bind( list, gpu.Capabilities.UniformAlignment, binding, uploadRevision, layout.Defaults );
 	}
+
+	static BackendContext.SurfaceGlobalsValues MakeGlobalsValues( GlobalConstants globals )
+		=> new( BackendContext.GlobalLayouts.GetValue( globals, static g => new BackendContext.SurfaceGlobalsLayout( g ) ), globals );
 
 	// A draw's uniform bytes are made here and only then copied out: upload memory is write-combined and very slow to read back
 	byte[] uniformScratch = new byte[256];
@@ -305,19 +302,27 @@ public sealed partial class ShaderDrawer
 	CommandList uploadList;
 	ulong uploadFrame;
 	long uploadSubmit;
+	long uploadRevision;
+	readonly ConditionalWeakTable<GlobalConstants, BackendContext.SurfaceGlobalsValues> globalsValues = new();
 
-	/// <summary>Where <paramref name="data"/> is in the list's upload memory: a copy written earlier in this recording with the same bytes, else a new one.</summary>
-	(BufferHandle Buffer, long Offset) SurfaceUniform( CommandList list, ReadOnlySpan<byte> data )
+	void BeginSurfaceUploads( CommandList list )
 	{
 		var frame = gpu.FrameNumber;
 		if ( !ReferenceEquals( list, uploadList ) || frame != uploadFrame || list.SubmitOrder != uploadSubmit )
 		{
 			(uploadList, uploadFrame, uploadSubmit) = (list, frame, list.SubmitOrder);
+			uploadRevision++;
 			foreach ( var kept in surfaceUploads )
 			{
 				if ( kept is not null ) kept.Size = -1;
 			}
 		}
+	}
+
+	/// <summary>Where <paramref name="data"/> is in the list's upload memory: a copy written earlier in this recording with the same bytes, else a new one.</summary>
+	(BufferHandle Buffer, long Offset) SurfaceUniform( CommandList list, ReadOnlySpan<byte> data )
+	{
+		BeginSurfaceUploads( list );
 
 		foreach ( var kept in surfaceUploads )
 		{

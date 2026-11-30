@@ -47,6 +47,7 @@ internal sealed partial class BackendContext
 			if ( value is null ) return false;
 
 			var device = context.device;
+			context.SceneBindingChecks?.CheckScene( stage, resource, value );
 			switch ( resource.Kind )
 			{
 				case ShaderResourceKind.ConstantBuffer when value is byte[] data:
@@ -54,15 +55,16 @@ internal sealed partial class BackendContext
 						HandFilledConstants.CheckSize( stage, name, data.Length );
 						var size = (Math.Max( data.Length, input.BufferSize ) + 15) & ~15;
 						var cache = device.MaterialCache;
-						var offset = ObjectLayer.Of( from, cache ).Constants( cache, token.Value, size, data, dynamic, from.Version );
-						if ( dynamic )
+						var (bufferHandle, offset) = ObjectLayer.Of( from, cache ).Constants( cache, token.Value, size, data, dynamic, from.Version );
+						if ( bufferHandle.IsValid )
 						{
-							binding = new Binding { Slot = resource.Binding, Type = BindingType.UniformBufferDynamic, Buffer = cache.PassBuffer, Size = size };
+							binding = new Binding { Slot = resource.Binding, Type = BindingType.UniformBufferDynamic, Buffer = bufferHandle, Size = size };
 							dynamicOffset = (uint)offset;
 						}
 						else
 						{
 							binding = cache.MaterialConstants( resource.Binding, offset, size );
+							if ( dynamic ) binding.Type = BindingType.UniformBufferDynamic;
 						}
 
 						return true;
@@ -90,7 +92,9 @@ internal sealed partial class BackendContext
 			{
 				case ShaderResourceKind.ConstantBuffer:
 					{
-						var data = context.attributes.Get( input.Token ) as byte[];
+						var value = context.attributes.Get( input.Token );
+						context.SceneBindingChecks?.CheckScene( stage, resource, value );
+						var data = value as byte[];
 						if ( data is not null ) HandFilledConstants.CheckSize( stage, resource.Name, data.Length );
 						var size = Math.Max( data?.Length ?? 0, input.BufferSize );
 
@@ -114,10 +118,19 @@ internal sealed partial class BackendContext
 						var key = (input.Token.Value, size);
 						if ( !constants.TryGetValue( key, out var found ) )
 						{
-							var offset = device.MaterialCache.AllocatePassConstants( size, out var target );
-							target.Clear();
-							data?.CopyTo( target );
-							found = (new Binding { Slot = resource.Binding, Type = BindingType.UniformBufferDynamic, Buffer = device.MaterialCache.PassBuffer, Size = size }, (uint)offset);
+							var cache = device.MaterialCache;
+							var offset = cache.TryAllocatePassConstants( size, out var target );
+							if ( offset >= 0 )
+							{
+								target.Clear();
+								data?.CopyTo( target );
+								found = (new Binding { Slot = resource.Binding, Type = BindingType.UniformBufferDynamic, Buffer = cache.PassBuffer, Size = size }, (uint)offset);
+							}
+							else
+							{
+								var kept = cache.KeepPassConstants( data.AsSpan(), size );
+								found = (cache.MaterialConstants( resource.Binding, kept, size ) with { Type = BindingType.UniformBufferDynamic }, 0);
+							}
 							constants[key] = found;
 						}
 
@@ -130,10 +143,12 @@ internal sealed partial class BackendContext
 						var key = (input.Token.Value, resource.Kind, resource.Dimension, resource.Variable?.RenderStateId ?? 0);
 						if ( !resources.TryGetValue( key, out var found ) )
 						{
+							var value = context.attributes.Get( input.Token );
+							context.SceneBindingChecks?.CheckScene( stage, resource, value is TextureMip mip ? mip.Texture : value );
 							// A hidden counter binds its placeholder here, as before counters were told apart
 							found = resource.Kind == ShaderResourceKind.Buffer
-								? context.attributes.Get( input.Token ) is GpuBuffer { Resource: BackendBuffer { Live: true } buffer } ? Binding.Storage( resource.Binding, buffer.Handle ) : layout.Placeholder( set, slot )
-								: resource.Kind == ShaderResourceKind.Counter ? layout.Placeholder( set, slot ) : context.AttributeTexture( resource, input.Token );
+								? value is GpuBuffer { Resource: BackendBuffer { Live: true } buffer } ? Binding.Storage( resource.Binding, buffer.Handle ) : layout.Placeholder( set, slot )
+								: resource.Kind == ShaderResourceKind.Counter ? layout.Placeholder( set, slot ) : context.AttributeTexture( resource, value );
 							resources[key] = found;
 						}
 
@@ -144,6 +159,8 @@ internal sealed partial class BackendContext
 	}
 
 	PassResolver passResolver;
+	BindingChecks sceneBindingChecks;
+	BindingChecks SceneBindingChecks => ShaderDrawer.CheckBindingsByDefault ? sceneBindingChecks ??= new BindingChecks( Gpu ) : null;
 	long passEpoch;
 
 	// What the previous draw drew with, so the timings can tell a bind from a draw of the same material again
@@ -214,6 +231,7 @@ internal sealed partial class BackendContext
 	// The last draw's lookups, which the next draw of the same material the same way reuses
 	BackendMaterial lastMaterial;
 	uint lastMode;
+	int lastLayout;
 	long lastEpoch = -1;
 	long lastSpecializationLayer;
 	string lastLayerCombos = "";
@@ -226,9 +244,16 @@ internal sealed partial class BackendContext
 	readonly Dictionary<BackendMaterial.ShaderInputs, (long Epoch, string Layer, long SpecializationLayer, string Key)> comboKeys = new( ReferenceEqualityComparer.Instance );
 
 	/// <summary>An attribute's texture for a pass binding, readable where this context records, else the default.</summary>
-	Binding AttributeTexture( in ShaderResource resource, StringToken token )
+	Binding AttributeTexture( in ShaderResource resource, object value )
 	{
-		var texture = attributes.Get( token ) as BackendTexture;
+		if ( value is TextureMip { Texture: BackendTexture { IsValid: true } single, Mip: var mip }
+			&& single.Dimension == TextureDimension.Texture2D && single.Samples == 1 && resource.Dimension == SpirvImageDimension.Texture2D
+			&& SampledLayoutOf( single ) == ImageLayout.ShaderRead )
+		{
+			var srgb = resource.Variable.RenderStateId == 1 && BackendDevice.FormatOf( single ).HasSrgb();
+			return Binding.Sampled( resource.Binding, MipView( single, mip, srgb ) );
+		}
+		var texture = value as BackendTexture;
 		return TextureBinding( device.Gpu, device.Defaults, texture, texture is null ? ImageLayout.Undefined : SampledLayoutOf( texture ), resource );
 	}
 
@@ -262,7 +287,9 @@ internal sealed partial class BackendContext
 
 	bool DrawWithMaterialObject( GpuMaterial material, StringToken shaderMode, RenderMesh mesh, in RenderMesh.Draw draw, int firstInstance, int instances, int depthBias, float slopeScaledDepthBias, bool stripPixelShader, bool skinned, in IndirectDraws indirect = default )
 	{
-		if ( material is not BackendMaterial { Shader: { } shader } m || mesh.Geometry is not IBackendGeometry source || !source.Use() ) return false;
+		if ( material is not BackendMaterial m || mesh.Geometry is not IBackendGeometry source || !source.Use() ) return false;
+		m.RefreshShaderRevision( device.Shaders );
+		if ( m.Shader is not { } shader ) return false;
 		if ( (indirect.InstanceIds ?? InstanceIds?.Resource as BackendBuffer) is not { } instanceIds ) return false;
 		if ( !EnsureScope() ) return false;
 
@@ -277,7 +304,8 @@ internal sealed partial class BackendContext
 
 		var specializationLayer = SpecializationLayer( m.Inputs );
 		ShaderVariant variant;
-		if ( ReferenceEquals( m, lastMaterial ) && shaderMode.Value == lastMode && passEpoch == lastEpoch && ReferenceEquals( layerCombos, lastLayerCombos ) && specializationLayer == lastSpecializationLayer && TwoSided == lastTwoSided )
+		var layoutVersion = m.LayoutVersion;
+		if ( ReferenceEquals( m, lastMaterial ) && layoutVersion == lastLayout && shaderMode.Value == lastMode && passEpoch == lastEpoch && ReferenceEquals( layerCombos, lastLayerCombos ) && specializationLayer == lastSpecializationLayer && TwoSided == lastTwoSided )
 		{
 			variant = lastVariant;
 		}
@@ -291,7 +319,7 @@ internal sealed partial class BackendContext
 			specializationLayer = SpecializationLayer( m.Inputs );
 			if ( TwoSided ) variant = variant?.TwoSided;
 			if ( !pending && variant is not null )
-				(lastMaterial, lastMode, lastEpoch, lastLayerCombos, lastSpecializationLayer, lastVariant, lastTwoSided) = (m, shaderMode.Value, passEpoch, layerCombos, specializationLayer, variant, TwoSided);
+				(lastMaterial, lastMode, lastLayout, lastEpoch, lastLayerCombos, lastSpecializationLayer, lastVariant, lastTwoSided) = (m, shaderMode.Value, layoutVersion, passEpoch, layerCombos, specializationLayer, variant, TwoSided);
 		}
 
 		if ( variant?.Vertex?.Bytecode is null ) return false;
@@ -386,9 +414,23 @@ internal sealed partial class BackendContext
 			var variant = gpuDriven
 				? material.GpuDrivenVariant( device.Shaders, mode, key, inputs, comboLookup, specializationLookup, out pending, out var stale )
 				: material.Variant( device.Shaders, mode, key, inputs, comboLookup, specializationLookup, out pending, out stale );
-			if ( !stale ) return variant;
+			if ( !stale ) return variant is not null && variant.Compute is null && !SceneBindingsSupported( variant ) ? null : variant;
 		}
 	}
+
+	sealed record SceneBindings( bool Supported );
+	static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ShaderVariant, SceneBindings> sceneBindings = new();
+
+	static bool SceneBindingsSupported( ShaderVariant variant ) => sceneBindings.GetValue( variant, static v =>
+	{
+		foreach ( ref readonly var resource in v.ResourceSpan )
+		{
+			if ( resource.Kind != ShaderResourceKind.StorageTexture ) continue;
+			BindingChecks.SayOnce( $"{v.Vertex?.ToString() ?? v.Pixel?.ToString()}: storage texture '{resource.Name}' is not supported for scene draws; write it from a standalone pass instead" );
+			return new( false );
+		}
+		return new( true );
+	} ).Supported;
 
 	/// <summary>The variant key for a shader's inputs as the draw now would ask, with the object attributes set now.</summary>
 	internal string ComboKey( BackendMaterial.ShaderInputs inputs, string mode ) => ComboKey( inputs, mode, SpecializationLayer( inputs ) );

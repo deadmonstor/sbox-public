@@ -266,29 +266,45 @@ public sealed partial class SlangCompiler
 	/// A file read set safe to add to from several compile threads at once; with <paramref name="keepTexts"/>, the texts read
 	/// too (what a pass's annotation macros are defined in).
 	/// </summary>
-	sealed class ReadFiles( string first, bool keepTexts = false )
+	sealed class ReadFiles( string first, string hash, string firstText = null, bool keepTexts = false )
 	{
-		readonly HashSet<string> files = new( StringComparer.OrdinalIgnoreCase ) { first };
+		readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<SourceFile>> files = new( StringComparer.OrdinalIgnoreCase );
+		readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> missing = new( StringComparer.OrdinalIgnoreCase );
 		readonly StringBuilder texts = keepTexts ? new() : null;
 
-		public void Add( string path, string text )
+		public SourceFile Load( string path )
 		{
-			lock ( files )
+			var file = files.GetOrAdd( path, p => new( () => Source( p, string.Equals( p, first, StringComparison.OrdinalIgnoreCase ) ? firstText : null ) ) ).Value;
+			if ( texts is not null )
 			{
-				files.Add( path );
-				texts?.Append( text ).Append( '\n' );
+				lock ( texts ) texts.Append( file.Text ).Append( '\n' );
 			}
+			return file;
 		}
+
+		public void Missing( string path ) => missing.TryAdd( path, 0 );
 
 		/// <summary>The texts read, one after another; empty unless they're kept.</summary>
 		public string Texts()
 		{
-			lock ( files ) return texts?.ToString() ?? "";
+			if ( texts is null ) return "";
+			lock ( texts ) return texts.ToString();
 		}
 
 		public List<string> Sorted()
 		{
-			lock ( files ) return files.Order( StringComparer.OrdinalIgnoreCase ).ToList();
+			return files.Keys.Concat( missing.Keys ).Append( first ).Distinct( StringComparer.OrdinalIgnoreCase ).Order( StringComparer.OrdinalIgnoreCase ).ToList();
+		}
+
+		public Dictionary<string, string> Hashes()
+		{
+			var hashes = new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase ) { [first] = hash };
+			foreach ( var (path, file) in files )
+			{
+				if ( file.IsValueCreated ) hashes[path] = file.Value.Hash;
+			}
+			foreach ( var path in missing.Keys ) hashes.TryAdd( path, ShaderCacheFile.MissingHash );
+			return hashes;
 		}
 	}
 
@@ -341,6 +357,19 @@ public sealed partial class SlangCompiler
 	/// with the uniformity check, what it found (<see cref="ShaderApi.Uniformity"/>). Null: none are looked for.
 	/// </summary>
 	public Action<string> Warning { get; init; }
+
+	/// <summary>The two equivalent generated record header hashes accepted by the managed record writer, if enforced.</summary>
+	public (string Lf, string Crlf) RecordHeader { get; init; }
+
+	void CheckRecordHeader( string source, IReadOnlyDictionary<string, string> hashes )
+	{
+		if ( RecordHeader.Lf is null || hashes is null ) return;
+		foreach ( var (path, hash) in hashes )
+		{
+			if ( !ShaderCacheFile.RecordHeaderMatches( path, hash, RecordHeader ) )
+				throw new ShaderCompileException( source, $"The compiled record layout ({path}) does not match this engine build." );
+		}
+	}
 
 	static readonly HashSet<string> warned = new( StringComparer.Ordinal );
 
@@ -416,7 +445,7 @@ public sealed partial class SlangCompiler
 	/// <summary>Told of every cache entry made or found, while an offline compile is made (<see cref="CompileOfflineAsync"/>).</summary>
 	Action<string, byte[], List<(string Name, string Hash)>> saved;
 
-	async Task<CompiledShader> Cached( string path, ShaderTier tier, Func<string, Task<CompiledShader>> compile )
+	async Task<CompiledShader> Cached( string path, ShaderTier tier, Func<string, string, Task<CompiledShader>> compile )
 	{
 		path = Path.GetFullPath( path );
 		var text = File.ReadAllText( path );
@@ -425,7 +454,7 @@ public sealed partial class SlangCompiler
 		var salt = ShaderDeclaration.CacheSalt( text );
 		using ( Zone( CompilePhase.CacheLoad ) )
 		{
-			if ( CompileCache.Load( CacheFolder, Offline( path ), Paths( path ), slangDirectory, tier, path, text, salt: salt ) is { } cached )
+			if ( CompileCache.Load( CacheFolder, Offline( path ), Paths( path ), slangDirectory, tier, path, text, salt: salt, recordHeader: RecordHeader ) is { } cached )
 			{
 				Interlocked.Increment( ref cachedSurfaces );
 				if ( saved is not null ) CompileCache.Save( null, Paths( path ), slangDirectory, path, text, cached, saved: saved, salt: salt );
@@ -439,7 +468,8 @@ public sealed partial class SlangCompiler
 		CompiledShader compiled;
 		try
 		{
-			compiled = await compile( path ).ConfigureAwait( false );
+			compiled = await compile( path, text ).ConfigureAwait( false );
+			CheckRecordHeader( path, compiled.DependencyHashes );
 		}
 		catch ( ShaderCompileException )
 		{
@@ -483,7 +513,7 @@ public sealed partial class SlangCompiler
 
 		return SlangWorkers.Run( () =>
 		{
-			var read = new ReadFiles( path );
+			var read = new ReadFiles( path, CompileCache.Hash( text ), text );
 			MaterialLayout layout;
 			try
 			{
@@ -495,7 +525,7 @@ public sealed partial class SlangCompiler
 				throw new ShaderCompileException( e.Path, e.Errors ) { Dependencies = read.Sorted() };
 			}
 
-			return new CompiledShader { Name = name, Tier = tier, Path = path, Material = layout, Passes = new Dictionary<string, CompiledPass>(), Dependencies = read.Sorted() };
+			return new CompiledShader { Name = name, Tier = tier, Path = path, Material = layout, Passes = new Dictionary<string, CompiledPass>(), Dependencies = read.Sorted(), DependencyHashes = read.Hashes() };
 		}, priority );
 	}
 
@@ -530,17 +560,17 @@ public sealed partial class SlangCompiler
 	/// each again was most of what a runtime compile allocated. A hotload's edit shows at once: <see cref="SourceChanged"/>
 	/// makes the next look read the file's time again.
 	/// </summary>
-	static SourceFile Source( string path )
+	static SourceFile Source( string path, string text = null )
 	{
-		var hash = PassCache.FileHash( path );
+		var hash = text is null ? PassCache.FileHash( path ) : CompileCache.Hash( text );
 		lock ( sources )
 		{
 			if ( hash is not null && sources.TryGetValue( path, out var known ) && known.Hash == hash ) return known;
 		}
 
-		var text = File.ReadAllText( path );
+		text ??= File.ReadAllText( path );
 		var annotations = new Dictionary<string, Annotations>( StringComparer.Ordinal );
-		var made = new SourceFile( hash, text, Rewrite( path, text, annotations ), [.. annotations] );
+		var made = new SourceFile( CompileCache.Hash( text ), text, Rewrite( path, text, annotations ), [.. annotations] );
 		lock ( sources ) sources[path] = made;
 		return made;
 	}
@@ -558,12 +588,11 @@ public sealed partial class SlangCompiler
 		if ( legacy && legacyFolder is not null ) paths.Add( legacyFolder );
 		var request = new SlangRequest( slangDirectory, paths, defines, stage == StageKind.Vertex, SpirvOptimizer.Available( slangDirectory ), path =>
 		{
-			var file = Source( path );
-			read?.Add( path, file.Text );
+			var file = read is null ? Source( path ) : read.Load( path );
 			// In load order, as the rewrite added them: a later file's global of the same name wins
 			foreach ( var (name, annotation) in file.Annotations ) annotations[name] = annotation;
 			return file.Rewritten;
-		}, validateUniformity );
+		}, validateUniformity, read is null ? null : read.Missing );
 		annotations = request.Annotations;
 		if ( Warning is not null )
 		{
@@ -588,13 +617,13 @@ public sealed partial class SlangCompiler
 	/// <see cref="CompileSurface"/> on the compile threads, with its stages in parallel; <paramref name="priority"/> (null: urgent)
 	/// orders it among the other compiles. Faults with <see cref="ShaderCompileException"/> on errors.
 	/// </summary>
-	public Task<CompiledShader> CompileSurfaceAsync( string path, CompilePriority priority = null ) => Cached( path, ShaderTier.Surface, p => CompileSurfaceNow( p, priority ) );
+	public Task<CompiledShader> CompileSurfaceAsync( string path, CompilePriority priority = null ) => Cached( path, ShaderTier.Surface, ( p, text ) => CompileSurfaceNow( p, text, priority ) );
 
-	async Task<CompiledShader> CompileSurfaceNow( string path, CompilePriority priority )
+	async Task<CompiledShader> CompileSurfaceNow( string path, string text, CompilePriority priority )
 	{
 		Interlocked.Increment( ref surfaces );
 		var clock = Stopwatch.StartNew();
-		var declaration = ShaderDeclaration.Parse( File.ReadAllText( path ) );
+		var declaration = ShaderDeclaration.Parse( text );
 		var declared = declaration.Materials;
 		if ( declared.Count != 1 ) throw new ShaderCompileException( path, $"A surface module declares one [Material] struct; this one declares {declared.Count}" );
 
@@ -605,7 +634,7 @@ public sealed partial class SlangCompiler
 		var module = Path.GetFileNameWithoutExtension( path );
 
 		{
-			var read = new ReadFiles( path );
+			var read = new ReadFiles( path, CompileCache.Hash( text ), text );
 			// The hooks the struct's interfaces take over, as the declaration records them
 			var displaces = material.Has( SurfaceHooks.Displaces );
 			var interpolated = material.Has( SurfaceHooks.Interpolated );
@@ -730,6 +759,7 @@ public sealed partial class SlangCompiler
 				Hooks = material.Hooks,
 				Milliseconds = clock.Elapsed.TotalMilliseconds,
 				Dependencies = read.Sorted(),
+				DependencyHashes = read.Hashes(),
 			};
 		}
 	}
@@ -742,13 +772,13 @@ public sealed partial class SlangCompiler
 	public CompiledShader CompileRaw( string path ) => Wait( CompileRawAsync( path ) );
 
 	/// <summary><see cref="CompileRaw"/> on the compile threads, as <see cref="CompileSurfaceAsync"/>.</summary>
-	public Task<CompiledShader> CompileRawAsync( string path, CompilePriority priority = null ) => Cached( path, ShaderTier.Raw, p => CompileRawNow( p, priority ) );
+	public Task<CompiledShader> CompileRawAsync( string path, CompilePriority priority = null ) => Cached( path, ShaderTier.Raw, ( p, text ) => CompileRawNow( p, text, priority ) );
 
-	async Task<CompiledShader> CompileRawNow( string path, CompilePriority priority )
+	async Task<CompiledShader> CompileRawNow( string path, string text, CompilePriority priority )
 	{
 		Interlocked.Increment( ref surfaces );
 		var clock = Stopwatch.StartNew();
-		var declaration = ShaderDeclaration.Parse( File.ReadAllText( path ) );
+		var declaration = ShaderDeclaration.Parse( text );
 		var declared = declaration.Materials;
 		if ( declared.Count > 1 ) throw new ShaderCompileException( path, $"A raw module declares at most one [Material] struct; this one declares {declared.Count}" );
 
@@ -758,7 +788,7 @@ public sealed partial class SlangCompiler
 
 		var directory = Path.GetDirectoryName( path );
 		{
-			var read = new ReadFiles( path );
+			var read = new ReadFiles( path, CompileCache.Hash( text ), text );
 			var layoutJob = declared.Count == 1 ? SlangWorkers.Run( () => Reflected( path, declaration, declared[0].Name, ShaderTier.Raw, read ), priority ) : Task.FromResult( MaterialLayout.Create( "", [] ) );
 			var vertexJob = SlangWorkers.Run( () => CompileEntry( path, source, "MainVs", StageKind.Vertex, directory, read ), priority );
 			var forwardJob = SlangWorkers.Run( () => CompileEntry( path, source, "MainPs", StageKind.Pixel, directory, read ), priority );
@@ -786,6 +816,7 @@ public sealed partial class SlangCompiler
 				Passes = passes,
 				Milliseconds = clock.Elapsed.TotalMilliseconds,
 				Dependencies = read.Sorted(),
+				DependencyHashes = read.Hashes(),
 			};
 		}
 	}
@@ -802,7 +833,7 @@ public sealed partial class SlangCompiler
 		var layout = ReflectMaterial( path, declaration.Source, type, Path.GetDirectoryName( path ), read, varyingsType, varyingFields );
 		if ( CacheFolder is null ) return layout;
 
-		var shader = new CompiledShader { Name = type, Tier = tier, Path = path, Material = layout, Passes = new Dictionary<string, CompiledPass>(), Dependencies = read.Sorted() };
+		var shader = new CompiledShader { Name = type, Tier = tier, Path = path, Material = layout, Passes = new Dictionary<string, CompiledPass>(), Dependencies = read.Sorted(), DependencyHashes = read.Hashes() };
 		using ( Zone( CompilePhase.CacheSave ) ) CompileCache.Save( CacheFolder, Paths( path ), slangDirectory, path, declaration.Text, shader, layout: true, salt: ShaderDeclaration.CacheSalt( declaration ) );
 		return layout;
 	}
@@ -814,7 +845,7 @@ public sealed partial class SlangCompiler
 	internal MaterialLayout ReflectLayout( string path, ShaderDeclaration declaration )
 	{
 		if ( declaration.Material is not { } material ) return null;
-		var read = new ReadFiles( path );
+		var read = new ReadFiles( path, CompileCache.Hash( declaration.Text ), declaration.Text );
 		return SlangWorkers.Run( () => ReflectMaterial( path, declaration.Source, material.Name, Path.GetDirectoryName( path ), read ), null ).GetAwaiter().GetResult();
 	}
 
@@ -822,7 +853,7 @@ public sealed partial class SlangCompiler
 	MaterialLayout ReflectMaterial( string path, string source, string type, string directory, ReadFiles read, string varyingsType = null, List<string> varyingFields = null )
 	{
 		using var zone = Zone( CompilePhase.Reflect );
-		using var request = Request( StageKind.Pixel, [directory], read, legacy: Legacy( path ), packageFolders: PackageFolders( path ) );
+		using var request = Request( StageKind.Pixel, [directory], read, legacy: Legacy( path, source ), packageFolders: PackageFolders( path ) );
 		request.AddSource( path, source );
 		request.SkipCodegen();
 		request.Compile( path );

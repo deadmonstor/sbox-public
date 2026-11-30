@@ -14,7 +14,8 @@ namespace Borealis.Backend;
 /// </summary>
 public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 {
-	readonly byte[] record;
+	byte[] record;
+	readonly object recordGate = new();
 	readonly Dictionary<int, (GpuTexture Texture, bool Srgb)> textures = new();
 	int version, stateVersion;
 
@@ -35,7 +36,7 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 	public string Shader { get; }
 
 	/// <summary>The layout fingerprint the class was generated for; the compiled shader's must match.</summary>
-	public uint LayoutHash { get; }
+	public uint LayoutHash { get; private set; }
 
 	/// <summary>
 	/// Clip pixels whose opacity is under the cutoff, in colour and depth passes, whatever the render state says
@@ -46,6 +47,7 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 		get => alphaTest;
 		set
 		{
+			if ( alphaTest == value ) return;
 			alphaTest = value;
 			MarkChanged();
 			Classify();
@@ -60,6 +62,7 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 		get => twoSided;
 		set
 		{
+			if ( twoSided == value ) return;
 			twoSided = value;
 			MarkChanged();
 		}
@@ -81,7 +84,7 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 	(float Constant, float Slope)? testDepthBias;
 
 	/// <summary>Its render state's defaults and the fields that change it: the shader's.</summary>
-	public SurfaceStateLayout States { get; }
+	public SurfaceStateLayout States { get; private set; }
 
 	/// <summary>
 	/// The render state it draws with: the shader's defaults, changed by its <c>[RenderState]</c> fields, with
@@ -96,7 +99,7 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 		var known = resolved;
 		if ( known is not null && known.Version == v ) return known;
 		SurfaceRenderState state;
-		lock ( record ) state = States.Resolve( record );
+		lock ( recordGate ) state = States.Resolve( record );
 		state = state with { AlphaTest = state.AlphaTest || alphaTest, TwoSided = state.TwoSided || twoSided };
 		if ( testDepthBias is var (constant, slope) ) state = state with { DepthBias = constant, SlopeDepthBias = slope };
 		var depthOnly = state is { Blend: SurfaceBlend.Opaque, DepthWrite: true, DepthTest: true, DepthBias: 0, SlopeDepthBias: 0, AlphaTest: false, Translucent: false };
@@ -160,7 +163,7 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 		if ( known is not null && known.Version == v ) return (known.Key, known.Values);
 
 		var values = new int[features.Count];
-		lock ( record )
+		lock ( recordGate )
 		{
 			for ( int i = 0; i < values.Length; i++ ) values[i] = BinaryPrimitives.ReadInt32LittleEndian( record.AsSpan( features[i].Offset ) );
 		}
@@ -230,7 +233,7 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 	/// <summary>The record as the shader reads it: texture slots resolved now, sRGB views for sRGB fields.</summary>
 	internal void WriteRecord( Span<byte> into, Func<GpuTexture, bool, int> slot )
 	{
-		lock ( record )
+		lock ( recordGate )
 		{
 			record.CopyTo( into );
 			foreach ( var (offset, (texture, srgb)) in textures )
@@ -240,6 +243,22 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 
 	/// <summary>Bytes in the record.</summary>
 	internal int RecordSize => record.Length;
+
+	// Converted materials keep their public handle even when their shader's record layout changes.
+	private protected void RebuildRecord( int size, uint layoutHash, SurfaceStateLayout states )
+	{
+		lock ( recordGate )
+		{
+			record = new byte[size];
+			LayoutHash = layoutHash;
+			States = states;
+			textures.Clear();
+			Asks.Textures = null;
+		}
+
+		MarkChanged();
+		Restamp();
+	}
 
 	void MarkChanged()
 	{
@@ -282,23 +301,26 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 	/// <summary>A texture field.</summary>
 	protected GpuTexture GetTexture( int offset )
 	{
-		lock ( record ) return textures.TryGetValue( offset, out var t ) ? t.Texture : null;
+		lock ( recordGate ) return textures.TryGetValue( offset, out var t ) ? t.Texture : null;
 	}
 
 	/// <summary>Set a texture field; <paramref name="srgb"/> reads it through its sRGB view.</summary>
 	protected void SetTexture( int offset, GpuTexture texture, bool srgb )
 	{
-		List<StreamedTexture> streamed = null;
-		lock ( record )
+		lock ( recordGate )
 		{
+			var (previous, wasSrgb) = textures.GetValueOrDefault( offset );
+			if ( ReferenceEquals( previous, texture ) && (texture is null || wasSrgb == srgb) ) return;
+
 			textures[offset] = (texture, srgb);
-			foreach ( var (t, _) in textures.Values )
+			if ( !ReferenceEquals( (previous as BackendTexture)?.Stream, (texture as BackendTexture)?.Stream ) )
 			{
-				if ( t is BackendTexture { Stream: { } stream } ) (streamed ??= new()).Add( stream );
+				List<StreamedTexture> streamed = null;
+				foreach ( var (t, _) in textures.Values )
+					if ( t is BackendTexture { Stream: { } stream } ) (streamed ??= new()).Add( stream );
+				Asks.Textures = streamed?.ToArray();
 			}
 		}
-
-		Asks.Textures = streamed?.ToArray();
 		MarkChanged();
 	}
 
@@ -314,7 +336,7 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 	/// <summary>A float field.</summary>
 	protected float GetFloat( int offset )
 	{
-		lock ( record ) return BinaryPrimitives.ReadSingleLittleEndian( record.AsSpan( offset ) );
+		lock ( recordGate ) return BinaryPrimitives.ReadSingleLittleEndian( record.AsSpan( offset ) );
 	}
 
 	/// <summary>Set a float field.</summary>
@@ -341,24 +363,30 @@ public abstract class SurfaceMaterial : GpuMaterial, IStreamDependent
 	/// <summary>An int, uint or bool field.</summary>
 	protected int GetInt( int offset )
 	{
-		lock ( record ) return BinaryPrimitives.ReadInt32LittleEndian( record.AsSpan( offset ) );
+		lock ( recordGate ) return BinaryPrimitives.ReadInt32LittleEndian( record.AsSpan( offset ) );
 	}
 
 	/// <summary>Set an int, uint or bool field.</summary>
-	protected void SetInt( int offset, int value )
-	{
-		lock ( record ) BinaryPrimitives.WriteInt32LittleEndian( record.AsSpan( offset ), value );
-		MarkChanged( offset );
-	}
+	protected void SetInt( int offset, int value ) => WriteWords( offset, new ReadOnlySpan<int>( in value ) );
 
-	void Write( int offset, params ReadOnlySpan<float> values )
+	private protected void Write( int offset, params ReadOnlySpan<float> values ) =>
+		WriteWords( offset, System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>( values ) );
+
+	private protected void WriteWords( int offset, ReadOnlySpan<int> values )
 	{
-		lock ( record )
+		var changed = false;
+		lock ( recordGate )
 		{
-			for ( int i = 0; i < values.Length; i++ ) BinaryPrimitives.WriteSingleLittleEndian( record.AsSpan( offset + i * 4 ), values[i] );
+			for ( int i = 0; i < values.Length; i++ )
+			{
+				var word = record.AsSpan( offset + i * 4 );
+				if ( BinaryPrimitives.ReadInt32LittleEndian( word ) == values[i] ) continue;
+				BinaryPrimitives.WriteInt32LittleEndian( word, values[i] );
+				changed = true;
+			}
 		}
 
-		MarkChanged( offset, values.Length );
+		if ( changed ) MarkChanged( offset, values.Length );
 	}
 
 	/// <inheritdoc/>

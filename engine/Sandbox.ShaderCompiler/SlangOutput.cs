@@ -337,7 +337,9 @@ public sealed class SlangOutput
 	/// resolves them) is unchanged: then compiling the source again would make the same.
 	/// </summary>
 	internal bool Current( string compiler, string text, DependencyPaths paths ) =>
-		complete && problem is null && apiLevel == ShaderApi.Level && identity == compiler && textHash == CompileCache.Hash( text ) && dependencies.TrueForAll( d => paths.Resolve( d.Name ) is { } path && PassCache.FileHash( path ) == d.Hash );
+		complete && problem is null && apiLevel == ShaderApi.Level && identity == compiler && textHash == CompileCache.Hash( text )
+		&& dependencies.TrueForAll( d => paths.Resolve( d.Name ) is { } path &&
+			(d.Hash == ShaderCacheFile.MissingHash ? PathCase.Existing( path ) is null : PassCache.FileHash( path ) == d.Hash) );
 
 	/// <summary>The names of the files its compiles read (<see cref="DependencyPaths"/>).</summary>
 	internal IEnumerable<string> DependencyNames => dependencies.Select( d => d.Name );

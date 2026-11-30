@@ -28,7 +28,10 @@ public static class RecordWriter
 		s.Append( "using System.Diagnostics.CodeAnalysis;\nusing System.Runtime.InteropServices;\n\n" );
 		s.Append( "namespace " ).Append( @namespace ).Append( ";\n\n" );
 		s.Append( "/// <summary>The record definitions these structs were generated from: the hash of " ).Append( RecordDefinitions.File ).Append( ".</summary>\n" );
-		s.Append( "internal static class RecordDefinitionsHash\n{\n\tpublic const string Value = \"" ).Append( definitions.Hash ).Append( "\";\n}\n" );
+		var header = Hlsl( definitions );
+		s.Append( "internal static class RecordDefinitionsHash\n{\n\tpublic const string Value = \"" ).Append( definitions.Hash ).Append( "\";\n" );
+		s.Append( "\tpublic const string HeaderLf = \"" ).Append( CompileCache.Hash( header ) ).Append( "\";\n" );
+		s.Append( "\tpublic const string HeaderCrlf = \"" ).Append( CompileCache.Hash( header.Replace( "\n", "\r\n", StringComparison.Ordinal ) ) ).Append( "\";\n}\n" );
 
 		foreach ( var record in definitions.Records )
 		{

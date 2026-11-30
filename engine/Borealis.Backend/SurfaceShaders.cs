@@ -32,6 +32,25 @@ public sealed partial class SurfaceShaders : IDisposable
 		this.device = device;
 		Records = new SurfaceRecords( device.Gpu );
 		if ( !BackendDevice.HasSwitch( "-no-pipeline-manifest" ) ) Manifest = new SurfacePipelineManifest( SurfacePipelineManifest.PathBeside( device.Gpu.PipelineCachePath ) );
+		device.Gpu.RecordedPartsExhausted += ReplayPartsFailed;
+	}
+
+	int refreshReplayGuesses;
+
+	void ReplayPartsFailed()
+	{
+		if ( !PrepareParts || Interlocked.Exchange( ref refreshReplayGuesses, 1 ) != 0 ) return;
+		_ = Task.Run( () =>
+		{
+			Volatile.Write( ref refreshReplayGuesses, 0 );
+			SurfaceProgram[] all;
+			lock ( programs )
+			{
+				if ( disposed || !valuesLookedUp ) return;
+				all = [.. programs.Values.Where( p => p is not null )];
+			}
+			foreach ( var program in all ) program.PrepareParts();
+		} );
 	}
 
 	/// <summary>
@@ -324,18 +343,21 @@ public sealed partial class SurfaceShaders : IDisposable
 	/// </summary>
 	public bool ConvertShaders { get; set; } = ConvertByDefault;
 
-	readonly Dictionary<string, string> defaultPaths = new( StringComparer.OrdinalIgnoreCase );
+	readonly Dictionary<string, (string File, string Generated, HashSet<string> Inputs)> defaultPaths = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>A default surface's path: beside its .shader in the core shaders, or the converter's output in the cache.</summary>
 	string DefaultSurface( string key, string surface )
 	{
 		lock ( defaultPaths )
 		{
-			if ( defaultPaths.TryGetValue( key, out var known ) ) return known;
+			if ( defaultPaths.TryGetValue( key, out var known ) ) return known.File;
+			var converted = Path.Combine( Compiler().CacheFolder, "converted" );
+			var generated = surface is null ? Path.Combine( converted, key + ".shader" ) : null;
 			string path = null;
+			var inputs = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 			try
 			{
-				path = DefaultSurfaceFile( key, surface, CoreShaders(), device.Content.Roots, Path.Combine( Compiler().CacheFolder, "converted" ), Error );
+				path = DefaultSurfaceFile( key, surface, CoreShaders(), device.Content.Roots, converted, Error, file => inputs.Add( Path.GetFullPath( file ) ) );
 				if ( surface is not null && path is not null ) Watch( Path.GetDirectoryName( path ) );
 			}
 			catch ( InvalidOperationException e )
@@ -343,7 +365,8 @@ public sealed partial class SurfaceShaders : IDisposable
 				Error?.Invoke( $"{key}.shader: {e.Message}" );
 			}
 
-			return defaultPaths[key] = path;
+			defaultPaths[key] = (path, generated, inputs);
+			return path;
 		}
 	}
 
@@ -352,12 +375,33 @@ public sealed partial class SurfaceShaders : IDisposable
 	/// <paramref name="shaders"/>, else in a content root's shaders; for a null surface, the core <c>.shader</c> converted
 	/// (<see cref="ShaderConverter"/>) and written to <paramref name="converted"/> when it changed. Null when there's none.
 	/// </summary>
-	internal static string DefaultSurfaceFile( string key, string surface, string shaders, IEnumerable<string> roots, string converted, Action<string> error )
+	internal static string DefaultSurfaceFile( string key, string surface, string shaders, IEnumerable<string> roots, string converted, Action<string> error, Action<string> read = null )
 	{
-		if ( surface is not null ) return new[] { shaders }.Concat( roots.Select( r => Path.Combine( r, "shaders" ) ) ).Select( f => Path.Combine( f, surface ) ).FirstOrDefault( File.Exists );
-		if ( !File.Exists( Path.Combine( shaders, key + ".shader" ) ) ) return null;
+		if ( surface is not null )
+		{
+			foreach ( var folder in new[] { shaders }.Concat( roots.Select( r => Path.Combine( r, "shaders" ) ) ) )
+			{
+				var candidate = Path.Combine( folder, surface );
+				read?.Invoke( candidate );
+				if ( File.Exists( candidate ) ) return candidate;
+			}
+			return null;
+		}
 
-		var result = ShaderConverter.Convert( File.ReadAllText( Path.Combine( shaders, key + ".shader" ) ), key, include => LegacyShaders.ReadInclude( include, [shaders] ) );
+		var source = Path.Combine( shaders, key + ".shader" );
+		read?.Invoke( source );
+		if ( !File.Exists( source ) ) return null;
+		var includes = LegacyShaders.With( [shaders] );
+		var result = ShaderConverter.Convert( File.ReadAllText( source ), key, include =>
+		{
+			foreach ( var folder in includes )
+			{
+				var candidate = Path.Combine( folder, include );
+				read?.Invoke( candidate );
+				if ( File.Exists( candidate ) ) return File.ReadAllText( candidate );
+			}
+			return null;
+		} );
 		if ( result.Source is null )
 		{
 			error?.Invoke( $"{key}.shader: not converted ({string.Join( "; ", result.Notes )})" );
@@ -582,6 +626,7 @@ public sealed partial class SurfaceShaders : IDisposable
 			{
 				CacheFolder = cache,
 				UseOffline = UseOffline,
+				RecordHeader = (RecordDefinitionsHash.HeaderLf, RecordDefinitionsHash.HeaderCrlf),
 				Compiled = compile => RuntimeShaderCompiles.Record( compile, Info ),
 				Warning = message => Info?.Invoke( $"Borealis.Gpu: {message}" ),
 			};
@@ -634,7 +679,12 @@ public sealed partial class SurfaceShaders : IDisposable
 			var watcher = new FileSystemWatcher( folder ) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size };
 			watcher.Changed += ( _, e ) => Changed( e.FullPath );
 			watcher.Created += ( _, e ) => Changed( e.FullPath );
-			watcher.Renamed += ( _, e ) => Changed( e.FullPath );
+			watcher.Deleted += ( _, e ) => Changed( e.FullPath, deleted: true );
+			watcher.Renamed += ( _, e ) =>
+			{
+				Changed( e.OldFullPath, deleted: true );
+				Changed( e.FullPath );
+			};
 			watcher.EnableRaisingEvents = true;
 			watchers.Add( watcher );
 		}
@@ -644,14 +694,46 @@ public sealed partial class SurfaceShaders : IDisposable
 	public int Hotloads => hotloads;
 
 	int hotloads;
+	long sourceChanges;
+	internal long SourceRevision => Volatile.Read( ref sourceChanges );
+	readonly Dictionary<string, (long Revision, Lazy<CompiledShader> Reflection)> reflecting = new( StringComparer.OrdinalIgnoreCase );
+	readonly HashSet<string> removedSources = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>A file changed on disk (what the watchers call): the programs that read it are dropped.</summary>
-	internal void Changed( string path )
+	internal void Changed( string path, bool deleted = false )
 	{
 		path = Path.GetFullPath( path );
 		SlangCompiler.SourceChanged();
+		List<(string Key, string Output)> regenerate = null;
+		lock ( defaultPaths )
+		{
+			foreach ( var (key, entry) in defaultPaths )
+			{
+				if ( !entry.Inputs.Contains( path ) ) continue;
+				defaultPaths.Remove( key );
+				if ( entry.Generated is { } output ) (regenerate ??= new()).Add( (key, output) );
+			}
+		}
+
+		// Existing converted materials still name the generated file. Rewrite it before invalidating its program.
+		if ( regenerate is not null )
+		{
+			foreach ( var (key, output) in regenerate )
+			{
+				var generated = DefaultSurface( key, null );
+				InvalidateSource( output, generated is null );
+			}
+		}
+		InvalidateSource( path, deleted );
+	}
+
+	void InvalidateSource( string path, bool deleted )
+	{
 		lock ( programs )
 		{
+			++sourceChanges;
+			if ( deleted ) removedSources.Add( path );
+			else removedSources.Remove( path );
 			// A compile in flight may have read what was there before: it looks when it's done (Start)
 			foreach ( var changes in changedWhileCompiling.Values ) changes.Add( path );
 			foreach ( var (file, layout) in layouts.ToArray() )
@@ -747,33 +829,49 @@ public sealed partial class SurfaceShaders : IDisposable
 	{
 		if ( !CompileInBackground ) return Compile( file );
 		file = Key( file );
-		lock ( programs )
+		while ( true )
 		{
-			if ( programs.TryGetValue( file, out var known ) ) return known?.Compiled;
-			if ( layouts.TryGetValue( file, out var layout ) ) return layout;
-		}
+			long revision;
+			Lazy<CompiledShader> read;
+			lock ( programs )
+			{
+				if ( disposed ) return null;
+				if ( programs.TryGetValue( file, out var known ) ) return known?.Compiled;
+				if ( layouts.TryGetValue( file, out var layout ) ) return layout;
+				revision = sourceChanges;
+				if ( reflecting.TryGetValue( file, out var inFlight ) && inFlight.Revision == revision ) read = inFlight.Reflection;
+				else reflecting[file] = (revision, read = new( () => Reflect( file ) ));
+			}
 
+			var reflected = read.Value;
+			lock ( programs )
+			{
+				if ( reflecting.TryGetValue( file, out var inFlight ) && ReferenceEquals( inFlight.Reflection, read ) )
+					reflecting.Remove( file );
+				if ( disposed ) return null;
+				if ( revision != sourceChanges ) continue;
+				if ( programs.TryGetValue( file, out var known ) ) return known?.Compiled;
+				layouts[file] = reflected;
+				if ( reflected is not null && !compiling.ContainsKey( file ) ) compiling[file] = Start( file, background: false );
+				Hurry( file );
+				return reflected;
+			}
+		}
+	}
+
+	CompiledShader Reflect( string file )
+	{
 		var path = Find( file );
 		if ( path is null ) return Compile( file );
-
-		CompiledShader reflected = null;
 		try
 		{
-			using ( Zones.SurfaceCompile.Start() ) reflected = Compiler().ReflectAsync( path ).GetAwaiter().GetResult();
+			using ( Zones.SurfaceCompile.Start() ) return Compiler().ReflectAsync( path ).GetAwaiter().GetResult();
 		}
 		catch ( ShaderCompileException e )
 		{
 			Error?.Invoke( $"{file}: {e.Errors}" );
+			return null;
 		}
-
-		lock ( programs )
-		{
-			layouts[file] = reflected;
-			if ( reflected is not null && !programs.ContainsKey( file ) && !compiling.ContainsKey( file ) ) compiling[file] = Start( file, background: false );
-			Hurry( file );
-		}
-
-		return reflected;
 	}
 
 	/// <summary>
@@ -817,17 +915,22 @@ public sealed partial class SurfaceShaders : IDisposable
 	/// </summary>
 	string Find( string file )
 	{
-		if ( File.Exists( file ) ) return file;
+		if ( File.Exists( file ) && !Removed( file ) ) return file;
 		string[] searched;
 		lock ( programs ) searched = folders.ToArray();
 		var candidates = Path.IsPathRooted( file ) ? new[] { file } : searched.Select( f => Path.Combine( f, file ) ).ToArray();
-		if ( candidates.FirstOrDefault( File.Exists ) is { } found ) return found;
+		if ( candidates.FirstOrDefault( c => File.Exists( c ) && !Removed( c ) ) is { } found ) return found;
 
-		var alone = candidates.FirstOrDefault( c => File.Exists( SlangOutput.PathOf( c ) ) );
+		var alone = candidates.FirstOrDefault( c => !Removed( c ) && File.Exists( SlangOutput.PathOf( c ) ) );
 		if ( alone is null ) return null;
 		string package;
 		lock ( programs ) package = packages.GetValueOrDefault( Path.GetDirectoryName( Path.GetFullPath( alone ) ) );
 		return CompiledAlone.SourceFor( alone, Path.GetDirectoryName( Path.GetDirectoryName( CoreShaders() ) ), Error, package );
+	}
+
+	bool Removed( string path )
+	{
+		lock ( programs ) return removedSources.Contains( Path.GetFullPath( path ) );
 	}
 
 	/// <summary>Whether a shader has only its compiled file (<c>.slang_c</c>) where <see cref="Find"/> looks.</summary>
@@ -994,12 +1097,25 @@ public sealed partial class SurfaceShaders : IDisposable
 		if ( going is null ) return;
 		var task = Task.Run( () =>
 		{
-			foreach ( var program in going ) program.Dispose();
+			foreach ( var program in going ) Release( program );
 		} );
 		lock ( releasing )
 		{
 			releasing.RemoveAll( t => t.IsCompleted );
 			releasing.Add( task );
+		}
+	}
+
+	void Release( SurfaceProgram program )
+	{
+		if ( program is null ) return;
+		try
+		{
+			program.Dispose();
+		}
+		catch ( Exception e )
+		{
+			Error?.Invoke( $"{program.Compiled.Name}: could not release its surface program: {e}" );
 		}
 	}
 
@@ -1023,6 +1139,7 @@ public sealed partial class SurfaceShaders : IDisposable
 	/// <summary>Destroy what was made, once the compiles in flight are done.</summary>
 	public void Dispose()
 	{
+		device.Gpu.RecordedPartsExhausted -= ReplayPartsFailed;
 		lock ( watchers )
 		{
 			foreach ( var watcher in watchers ) watcher.Dispose();
@@ -1049,8 +1166,8 @@ public sealed partial class SurfaceShaders : IDisposable
 
 		lock ( programs )
 		{
-			foreach ( var program in programs.Values ) program?.Dispose();
-			foreach ( var program in retired ) program.Dispose();
+			foreach ( var program in programs.Values ) Release( program );
+			foreach ( var program in retired ) Release( program );
 			programs.Clear();
 			retired.Clear();
 		}
@@ -1067,12 +1184,26 @@ internal sealed class SurfaceProgram : IDisposable
 	readonly Dictionary<string, PassObjects> passes = new();
 	// Pipelines' keys are record structs, not tuples: a tuple of eight or more keeps the rest in a tuple of its own, which its
 	// hash and equality box until the JIT has optimised them, so every draw's lookup allocated in a run's first seconds
-	readonly record struct PipelineKey( PassObjects Pass, VertexLayout Layout, Format Color, Format Depth, int Samples, ulong Constants, bool Ids, bool OpaqueFade, SurfaceRenderState State, bool DepthEqual, ulong Features, bool Normals, OverlayStencil Stencil, bool FragmentWave32 );
+	readonly record struct PipelineKey( PassObjects Pass, VertexLayout Layout, Format Color, Format Depth, int Samples, StageConstants Constants, bool Ids, bool OpaqueFade, SurfaceRenderState State, bool DepthEqual, ulong Features, bool Normals, OverlayStencil Stencil, bool FragmentWave32 );
 	readonly record struct ImmediateKey( PassObjects Pass, VertexLayout Layout, Format Color, Format Depth, int Samples, SpecializationConstant[] VertexConstants, SpecializationConstant[] PixelConstants, SurfaceRenderState State, PrimitiveTopology Topology, bool Ids, bool OpaqueFade, ToolsPass Tools, OverlayStencil Stencil, bool FragmentWave32, bool Redrawn );
-	readonly record struct ToolsKey( PassObjects Pass, VertexLayout Layout, Format Color, Format Depth, int Samples, ulong Constants, bool OpaqueFade, SurfaceRenderState State, bool DepthEqual, bool Normals, ToolsPass Tools, OverlayStencil Stencil );
+	readonly record struct ToolsKey( PassObjects Pass, VertexLayout Layout, Format Color, Format Depth, int Samples, StageConstants Constants, bool OpaqueFade, SurfaceRenderState State, bool DepthEqual, bool Normals, ToolsPass Tools, OverlayStencil Stencil );
+
+	// The manifest already records both stage arrays. Its numeric key accelerates the lookup, never decides equality.
+	readonly struct StageConstants( ulong hash, SpecializationConstant[] vertex, SpecializationConstant[] pixel ) : IEquatable<StageConstants>
+	{
+		readonly ulong hash = hash;
+		readonly SpecializationConstant[] vertex = vertex, pixel = pixel;
+
+		public bool Equals( StageConstants other ) => hash == other.hash && Same( vertex, other.vertex ) && Same( pixel, other.pixel );
+		public override bool Equals( object obj ) => obj is StageConstants other && Equals( other );
+		public override int GetHashCode() => hash.GetHashCode();
+
+		static bool Same( SpecializationConstant[] a, SpecializationConstant[] b ) => ReferenceEquals( a, b ) || a.AsSpan().SequenceEqual( b );
+	}
 
 	readonly ConcurrentDictionary<PipelineKey, PipelineHandle> pipelines = new();
 	readonly HashSet<PipelineKey> building = new();
+	readonly HashSet<PipelineKey> failedSpecializations = new();
 	readonly Dictionary<ulong, SurfaceFeatures> features = new();
 	readonly List<System.Threading.Tasks.Task> builds = new();
 	bool disposed;
@@ -1161,27 +1292,43 @@ internal sealed class SurfaceProgram : IDisposable
 			return module;
 		}
 
-		var forwardWave32 = device.Gpu.Adapter.VendorId == 0x1002 && device.Gpu.Capabilities.FragmentWave32;
-		foreach ( var (name, pass) in compiled.Passes )
+		try
 		{
-			var sets = new BindingLayoutHandle[ShaderAbi.BindlessSet];
-			foreach ( var (stage, flags) in new[] { (pass.Vertex, ShaderStages.Vertex), (pass.Pixel, ShaderStages.Fragment) } )
+			var forwardWave32 = device.Gpu.Adapter.VendorId == 0x1002 && device.Gpu.Capabilities.FragmentWave32;
+			foreach ( var (name, pass) in compiled.Passes )
 			{
-				if ( stage is null ) continue;
-				var bySet = stage.Bindings.Where( b => b.Set < ShaderAbi.BindlessSet ).GroupBy( b => b.Set );
-				foreach ( var group in bySet )
+				var sets = new BindingLayoutHandle[ShaderAbi.BindlessSet];
+				foreach ( var (stage, flags) in new[] { (pass.Vertex, ShaderStages.Vertex), (pass.Pixel, ShaderStages.Fragment) } )
 				{
-					// Layouts describe slots, not resource names. Sharing the same handle also lets the command list
-					// reuse descriptor sets across passes with the same layout and binding values.
-					var slots = group.OrderBy( b => b.Binding ).Select( b => new BindingSlot( b.Binding, Type( b ), flags, Math.Max( b.Count, 1 ) ) ).ToList();
-					sets[group.Key] = device.MaterialCache.Layout( slots );
+					if ( stage is null ) continue;
+					var bySet = stage.Bindings.Where( b => b.Set < ShaderAbi.BindlessSet ).GroupBy( b => b.Set );
+					foreach ( var group in bySet )
+					{
+						// Layouts describe slots, not resource names, and are owned by the material cache.
+						var slots = group.OrderBy( b => b.Binding ).Select( b => SurfaceSlot( compiled, stage, b, flags ) ).ToList();
+						sets[group.Key] = device.MaterialCache.Layout( slots );
+					}
 				}
-			}
 
-			var objects = passes[name] = new PassObjects { Pass = pass, Vertex = Module( pass.Vertex ), Pixel = Module( pass.Pixel ), Sets = sets };
-			objects.SupportsForwardWave32 = forwardWave32 && WritesNormals( objects );
-			WithoutOutputsAhead( objects );
+				var objects = passes[name] = new PassObjects { Pass = pass, Vertex = Module( pass.Vertex ), Pixel = Module( pass.Pixel ), Sets = sets };
+				objects.SupportsForwardWave32 = forwardWave32 && WritesNormals( objects );
+				WithoutOutputsAhead( objects );
+			}
 		}
+		catch
+		{
+			DestroyModules();
+			throw;
+		}
+	}
+
+	static BindingSlot SurfaceSlot( CompiledShader shader, CompiledStage stage, ShaderBinding binding, ShaderStages flags )
+	{
+		if ( binding.Count != 1 )
+			throw new ShaderCompileException( shader.Path, $"{stage.Entry}: descriptor array '{binding.Name}' is not supported for surface draws; use the bindless set instead" );
+		if ( binding.Kind == BindingKind.StorageTexture )
+			throw new ShaderCompileException( shader.Path, $"{stage.Entry}: storage texture '{binding.Name}' is not supported for surface draws; write it from a standalone pass instead" );
+		return new BindingSlot( binding.Binding, Type( binding ), flags );
 	}
 
 	/// <summary>
@@ -1343,7 +1490,7 @@ internal sealed class SurfaceProgram : IDisposable
 		tools = ids || color == Format.Unknown ? ToolsPass.None : ToolsViewStage.ReadyPass( device.Shaders, tools );
 		if ( tools != ToolsPass.None ) return ToolsPipeline( pass, layout, color, depth, samples, vertexConstants, constantsKey, state, opaqueFade, depthEqual, normals, tools, stencil );
 		var wave32 = WantsForwardWave32( pass, color, ids, state );
-		var key = new PipelineKey( pass, layout, color, depth, samples, constantsKey, ids, opaqueFade, state, depthEqual, specialized?.Key ?? 0, normals, stencil, wave32 );
+		var key = new PipelineKey( pass, layout, color, depth, samples, new( constantsKey, vertexConstants, pixelConstants ), ids, opaqueFade, state, depthEqual, specialized?.Key ?? 0, normals, stencil, wave32 );
 
 		// Most draws hit a published pipeline. Keep misses and prewarming serialized without blocking those readers.
 		if ( pipelines.TryGetValue( key, out var pipeline ) ) return pipeline;
@@ -1358,6 +1505,7 @@ internal sealed class SurfaceProgram : IDisposable
 	}
 
 	readonly Dictionary<ImmediateKey, PipelineHandle> immediatePipelines = new();
+	readonly HashSet<ImmediateKey> immediateRetries = new();
 
 	/// <summary>
 	/// A pipeline for the engine's own drawing (<see cref="ShaderDrawer.DrawSurface"/>: <c>Graphics.Draw</c>, models drawn in
@@ -1376,12 +1524,20 @@ internal sealed class SurfaceProgram : IDisposable
 		var key = new ImmediateKey( pass, layout, color, depth, samples, vertexConstants, pixelConstants, state, topology, ids, opaqueFade, tools, stencil, wave32, redrawn );
 		lock ( pipelines )
 		{
-			if ( immediatePipelines.TryGetValue( key, out var made ) ) return made;
+			var retry = immediatePipelines.TryGetValue( key, out var made );
+			var old = made;
+			if ( retry )
+			{
+				if ( !redrawn || device.Gpu.GetPipelineFailure( made ) is not { } failure ) return made;
+				if ( failure is GpuException { IsDeviceLost: true } || !immediateRetries.Add( key ) )
+					throw new InvalidOperationException( $"Could not create surface pipeline '{Compiled.Name}'", failure );
+			}
 			var info = Info( pass, layout, color, depth, samples, vertexConstants, pixelConstants, state, false, opaqueFade, false, false, stencil );
-			info = info with { SkipUntilReady = redrawn, Topology = topology, FragmentWave32 = wave32 };
+			info = info with { SkipUntilReady = redrawn && !retry, Topology = topology, FragmentWave32 = wave32 };
 			if ( !ids ) info.VertexBuffers[1] = new VertexBufferLayout( 0, VertexStepRate.Instance );
 			if ( tools != ToolsPass.None ) ToolsViewStage.Apply( device.Shaders, ref info, tools, ToolsViews.ShaderColor( Compiled.Name ) );
 			using ( Zones.PipelineCreate.Start() ) made = device.Gpu.CreateGraphicsPipeline( info );
+			if ( retry ) device.Gpu.Destroy( old );
 			return immediatePipelines[key] = made;
 		}
 	}
@@ -1390,7 +1546,7 @@ internal sealed class SurfaceProgram : IDisposable
 
 	PipelineHandle ToolsPipeline( PassObjects pass, VertexLayout layout, Format color, Format depth, int samples, SpecializationConstant[] vertexConstants, ulong constantsKey, SurfaceRenderState state, bool opaqueFade, bool depthEqual, bool normals, ToolsPass tools, OverlayStencil stencil )
 	{
-		var key = new ToolsKey( pass, layout, color, depth, samples, constantsKey, opaqueFade, state, depthEqual, normals, tools, stencil );
+		var key = new ToolsKey( pass, layout, color, depth, samples, new( constantsKey, vertexConstants, null ), opaqueFade, state, depthEqual, normals, tools, stencil );
 		lock ( pipelines )
 		{
 			if ( toolsPipelines.TryGetValue( key, out var made ) ) return made;
@@ -1406,9 +1562,8 @@ internal sealed class SurfaceProgram : IDisposable
 	/// device's builder threads (pre-rasterisation from its vertex stage, fragment from its pixel stage), with the
 	/// specialization constants its draws most likely have (once a draw has looked them up), where the device links
 	/// pipelines from parts (<see cref="DeviceCapabilities.PipelineLibraries"/>): a first draw's pipeline is then a fast
-	/// link. A guess, so after what draws wait for and the part manifest's parts; a program the manifest has parts of is
-	/// left to it (a pass it has none of wasn't drawn last time). Called again as materials note more passes: only the new
-	/// ones are queued. A draw that needs a part a worker is making waits for it rather than make it again.
+	/// link. Guess only a pass's stages that have no earlier recipes. When failed recipes are dropped, the same notes can
+	/// rearm those stages without queuing duplicate guesses for other stages.
 	/// </summary>
 	public void PrepareParts()
 	{
@@ -1417,23 +1572,28 @@ internal sealed class SurfaceProgram : IDisposable
 		if ( wanted == 0 || !device.Surfaces.ValuesLookedUp ) return;
 		lock ( pipelines )
 		{
-			var fresh = wanted & ~guessedNotes;
-			if ( disposed || fresh == 0 || passes.Values.Any( p => device.Gpu.PartsRecorded( p.Vertex ) || device.Gpu.PartsRecorded( p.Pixel ) ) ) return;
-			guessedNotes |= fresh;
-			var chosen = SurfacePassNotes.Resolve( fresh, this, device.GpuDriven );
-			if ( chosen.Count == 0 ) return;
+			if ( disposed ) return;
+			List<(PassObjects Pass, PipelineParts Parts)> chosen = null;
+			foreach ( var (pass, _) in SurfacePassNotes.Resolve( wanted, this, device.GpuDriven ) )
+			{
+				if ( pass.Pass.Vertex is null || !pass.Vertex.IsValid ) continue;
+				var parts = (device.Gpu.PartsRecorded( pass.Vertex ) ? PipelineParts.None : PipelineParts.PreRasterization)
+					| (pass.Pixel.IsValid && !device.Gpu.PartsRecorded( pass.Pixel ) ? PipelineParts.FragmentShader : PipelineParts.None);
+				var guessed = guessedParts?.GetValueOrDefault( pass ) ?? PipelineParts.None;
+				var fresh = parts & ~guessed;
+				if ( fresh == PipelineParts.None ) continue;
+				(guessedParts ??= new())[pass] = guessed | fresh;
+				(chosen ??= new()).Add( (pass, fresh) );
+			}
+			if ( chosen is null ) return;
 			builds.RemoveAll( b => b.IsCompleted );
 			builds.Add( System.Threading.Tasks.Task.Run( () =>
 			{
-				foreach ( var (pass, _) in chosen )
+				foreach ( var (pass, parts) in chosen )
 				{
 					if ( System.Threading.Volatile.Read( ref disposed ) ) return;
-					if ( pass.Pass.Vertex is null || !pass.Vertex.IsValid ) continue;
 					var perPixel = pass.Pass.Name.Contains( ShaderPasses.GpuDriven, StringComparison.Ordinal ) || device.Surfaces.MaterialOffsetPerPixel;
 					var pixel = pass.Pixel.IsValid;
-					var parts = (device.Gpu.PartsRecorded( pass.Vertex ) ? PipelineParts.None : PipelineParts.PreRasterization)
-						| (pixel && !device.Gpu.PartsRecorded( pass.Pixel ) ? PipelineParts.FragmentShader : PipelineParts.None);
-					if ( parts == PipelineParts.None ) continue;
 					var info = new GraphicsPipelineInfo
 					{
 						VertexShader = pass.Vertex,
@@ -1462,8 +1622,8 @@ internal sealed class SurfaceProgram : IDisposable
 		}
 	}
 
-	// The passes (SurfacePassNotes) PrepareParts has queued guesses for, under the pipelines' lock
-	uint guessedNotes;
+	// Each pass's stages already guessed from material notes, under the pipelines' lock.
+	Dictionary<PassObjects, PipelineParts> guessedParts;
 
 	/// <summary>
 	/// Make the manifest's pipelines for this program on workers (<see cref="SurfacePipelineManifest"/>), each through the
@@ -1482,7 +1642,7 @@ internal sealed class SurfaceProgram : IDisposable
 				var wave32 = WantsForwardWave32( r.Pass, r.Color, r.Ids, r.State );
 				var specialized = r.Features is { } values && r.Pass.Pixel.IsValid ? FeaturesOf( values ) : null;
 				if ( r.Features is not null && specialized is null ) continue;
-				var key = new PipelineKey( r.Pass, r.Layout, r.Color, r.Depth, r.Samples, r.ConstantsKey, r.Ids, r.OpaqueFade, r.State, r.DepthEqual, specialized?.Key ?? 0ul, normals, r.Stencil, wave32 );
+				var key = new PipelineKey( r.Pass, r.Layout, r.Color, r.Depth, r.Samples, new( r.ConstantsKey, r.VertexConstants, r.PixelConstants ), r.Ids, r.OpaqueFade, r.State, r.DepthEqual, specialized?.Key ?? 0ul, normals, r.Stencil, wave32 );
 				if ( pipelines.ContainsKey( key ) || building.Contains( key ) ) continue;
 
 				// A specialised one, and any without pipeline libraries (made whole, as on NVIDIA): made ahead on the device's
@@ -1560,26 +1720,29 @@ internal sealed class SurfaceProgram : IDisposable
 		{
 			if ( specialized is not null )
 			{
+				if ( failedSpecializations.Contains( key ) )
+					return Pipeline( pass, layout, color, depth, samples, vertexConstants, pixelConstants, constantsKey, state, ids, opaqueFade, depthEqual, normals: normals, stencil: key.Stencil );
 				var info = Info( pass, layout, color, depth, samples, vertexConstants, [.. pixelConstants ?? [], .. specialized.Constants], state, ids, opaqueFade, depthEqual, normals, key.Stencil );
 				info = info with { FragmentWave32 = key.FragmentWave32 };
 				if ( !device.Surfaces.SpecializeInBackground )
 				{
-					if ( BackendDevice.DumpSurfaceShaders is { } dumpNow ) Dump( dumpNow, pass, info.FragmentConstants, specialized );
-					return pipelines[key] = device.Gpu.CreateGraphicsPipeline( info );
+					if ( TrySpecialized( pass, info, specialized ) is { IsValid: true } made ) return pipelines[key] = made;
+					failedSpecializations.Add( key );
 				}
 
 				// Behind a loading screen nobody sees the draws: the specialised one is made on the builders as the one they draw
 				// with, skipped until it's made as any pipeline then, rather than the unspecialised one first and this one after it.
 				// With empty caches each is a compile of most of a second: Construct's standard surfaces made 58 unspecialised
 				// pipelines and then 57 specialised ones, 21 s and 19 s of the processors in its load.
-				if ( device.Loading && !building.Contains( key ) )
+				else if ( device.Loading && !building.Contains( key ) )
 				{
 					RecordSpecialized( key, pass, layout, vertexConstants, pixelConstants, constantsKey, state, ids, opaqueFade, depthEqual, specialized, normals );
-					using ( Zones.PipelineCreate.Start() ) return pipelines[key] = device.Gpu.CreateGraphicsPipeline( info );
+					if ( TrySpecialized( pass, info, specialized ) is { IsValid: true } made ) return pipelines[key] = made;
+					failedSpecializations.Add( key );
 				}
 
 				var unspecialized = Pipeline( pass, layout, color, depth, samples, vertexConstants, pixelConstants, constantsKey, state, ids, opaqueFade, depthEqual, normals: normals, stencil: key.Stencil );
-				if ( !disposed && building.Add( key ) )
+				if ( !disposed && !failedSpecializations.Contains( key ) && building.Add( key ) )
 				{
 					RecordSpecialized( key, pass, layout, vertexConstants, pixelConstants, constantsKey, state, ids, opaqueFade, depthEqual, specialized, normals );
 					builds.RemoveAll( b => b.IsCompleted );
@@ -1619,20 +1782,34 @@ internal sealed class SurfaceProgram : IDisposable
 		{
 			while ( device.Surfaces.HoldsSpecializing && !System.Threading.Volatile.Read( ref disposed ) ) await Task.Delay( 20 ).ConfigureAwait( false );
 			if ( System.Threading.Volatile.Read( ref disposed ) ) return;
-			if ( BackendDevice.DumpSurfaceShaders is { } dump ) Dump( dump, pass, info.FragmentConstants, specialized );
-			made = device.Gpu.CreateGraphicsPipeline( info with { SkipUntilReady = false } );
+			made = TrySpecialized( pass, info with { SkipUntilReady = false }, specialized );
 		}
 		finally
 		{
 			slots.Release();
 		}
 
-		// One that failed stays building: the unspecialised one draws on
+		// A failed specialization stays on the unspecialised pipeline for the lifetime of this source revision.
 		lock ( pipelines )
 		{
 			building.Remove( key );
-			if ( disposed ) device.Gpu.Destroy( made );
+			if ( !made.IsValid ) failedSpecializations.Add( key );
+			else if ( disposed ) device.Gpu.Destroy( made );
 			else pipelines[key] = made;
+		}
+	}
+
+	PipelineHandle TrySpecialized( PassObjects pass, GraphicsPipelineInfo info, SurfaceFeatures specialized )
+	{
+		try
+		{
+			if ( BackendDevice.DumpSurfaceShaders is { } dump ) Dump( dump, pass, info.FragmentConstants, specialized );
+			using ( Zones.PipelineCreate.Start() ) return device.Gpu.CreateGraphicsPipeline( info );
+		}
+		catch ( Exception e ) when ( e is GpuException or InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException )
+		{
+			device.Surfaces.Error?.Invoke( $"{Compiled.Name} {pass.Pass.Name}: pipeline specialization failed; drawing unspecialized: {e}" );
+			return default;
 		}
 	}
 
@@ -1837,7 +2014,15 @@ internal sealed class SurfaceProgram : IDisposable
 			running = builds.ToArray();
 		}
 
-		System.Threading.Tasks.Task.WaitAll( running );
+		AggregateException failure = null;
+		try
+		{
+			System.Threading.Tasks.Task.WaitAll( running );
+		}
+		catch ( AggregateException e )
+		{
+			failure = e;
+		}
 		lock ( pipelines )
 		{
 			foreach ( var (_, pipeline) in pipelines ) device.Gpu.Destroy( pipeline );
@@ -1848,6 +2033,12 @@ internal sealed class SurfaceProgram : IDisposable
 			immediatePipelines.Clear();
 		}
 
+		DestroyModules();
+		if ( failure is not null ) throw failure;
+	}
+
+	void DestroyModules()
+	{
 		// The pixel modules made without some outputs, now no pipeline is made with them
 		foreach ( var pass in passes.Values )
 		{

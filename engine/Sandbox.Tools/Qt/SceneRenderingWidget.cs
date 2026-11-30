@@ -429,9 +429,6 @@ public class SceneRenderingWidget : Frame
 			Sandbox.Rendering.GameDrawExtract.Extract( drawnCameras, record: true );
 		}
 
-		// What this frame changed in the scene and the gizmos' world since the frame's sync point, written for the drawing
-		Sandbox.Rendering.RenderSync.Run();
-
 		if ( Sandbox.Rendering.RenderSync.GameDrawsInFrame is null && backend.HandOverRenderFrame( borealis, drawFrame ??= DrawFrame ) ) return true;
 
 		Sandbox.Rendering.GameDrawExtract.Learning( true );

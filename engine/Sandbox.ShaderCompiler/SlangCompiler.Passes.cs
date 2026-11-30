@@ -38,7 +38,7 @@ public sealed partial class SlangCompiler
 		var key = $"{stage}|{Path.GetFileName( module.Path ).ToLowerInvariant()}|{string.Join( ';', defines.Select( d => $"{d.Key}={d.Value}" ) )}";
 		using ( Zone( CompilePhase.CacheLoad ) )
 		{
-			if ( PassCache.Load( ReadsCache ? CacheFolder : null, Offline( module.Path ), Paths( module.Path ), slangDirectory, key, module ) is { } cached )
+			if ( PassCache.Load( ReadsCache ? CacheFolder : null, Offline( module.Path ), Paths( module.Path ), slangDirectory, key, module, RecordHeader ) is { } cached )
 			{
 				System.Threading.Interlocked.Increment( ref cachedStages );
 				if ( saved is { } collect && PassCache.Entry( Paths( module.Path ), slangDirectory, key, module, cached ) is var (entryKey, bytes, dependencies) ) collect( entryKey, bytes, dependencies );
@@ -60,12 +60,14 @@ public sealed partial class SlangCompiler
 	{
 		using var zone = Zone( CompilePhase.PassStage );
 		var clock = Stopwatch.StartNew();
-		var (compiled, dependencies) = CompilePassNow( module, stage, values, defines );
+		var (compiled, dependencies, hashes) = CompilePassNow( module, stage, values, defines );
+		CheckRecordHeader( module.Path, hashes );
 		var result = new CompiledPassStage
 		{
 			Stage = compiled,
 			ThreadGroupSize = stage is StageKind.Compute or StageKind.Task or StageKind.Mesh ? LocalSize( compiled.Spirv ) : (0, 0, 0),
 			Dependencies = dependencies,
+			DependencyHashes = hashes,
 			Milliseconds = clock.Elapsed.TotalMilliseconds,
 		};
 
@@ -77,12 +79,12 @@ public sealed partial class SlangCompiler
 		return result;
 	}
 
-	(CompiledStage, List<string>) CompilePassNow( PassModule module, StageKind stage, IReadOnlyDictionary<string, int> values, IReadOnlyDictionary<string, string> defines )
+	(CompiledStage, List<string>, Dictionary<string, string>) CompilePassNow( PassModule module, StageKind stage, IReadOnlyDictionary<string, int> values, IReadOnlyDictionary<string, string> defines )
 	{
 		using var zone = Zone( CompilePhase.Stage );
 		System.Threading.Interlocked.Increment( ref stages );
 		var directory = Path.GetDirectoryName( module.Path );
-		var read = new ReadFiles( module.Path, keepTexts: true );
+		var read = new ReadFiles( module.Path, module.SourceHash, keepTexts: true );
 		var validate = Unvalidated?.Invoke( module.Path ) != true;
 		using var request = Request( stage, [directory], read, defines, Legacy( module.Path, module.Text ), validate, PackageFolders( module.Path ) );
 		var source = VfxIncludes.Rewrite( module.Text, request.Annotations );
@@ -113,7 +115,7 @@ public sealed partial class SlangCompiler
 		if ( stage == StageKind.Pixel ) spirv = Spirv.MoveSet( spirv, 0, 1 );
 		CompiledStage compiled;
 		using ( Zone( CompilePhase.Describe ) ) compiled = StageReflection.Describe( stage, entry, spirv, request.ReflectionJson(), request.Annotations );
-		return (AppendBuffers( compiled, request.Annotations ), read.Sorted());
+		return (AppendBuffers( compiled, request.Annotations ), read.Sorted(), read.Hashes());
 	}
 
 	/// <summary>A module's source compiled without the uniformity check: <c>asDynamicUniform</c> as the identity.</summary>
@@ -223,6 +225,9 @@ public sealed class CompiledPassStage
 	/// <summary>Every file the compile read.</summary>
 	public IReadOnlyList<string> Dependencies { get; init; } = [];
 
+	/// <summary>The content hashes of the sources actually read, or validated when this came from a cache.</summary>
+	internal IReadOnlyDictionary<string, string> DependencyHashes { get; set; }
+
 	/// <summary>Compile time, or the cache lookup's.</summary>
 	public double Milliseconds { get; init; }
 
@@ -292,18 +297,23 @@ internal static class PassCache
 	}
 
 	/// <summary>An entry's key: the compiler, the stage, module file name and values (<paramref name="key"/>), and the module's text.</summary>
-	internal static string Key( string slangDirectory, string key, PassModule module ) => CompileCache.Hash( $"{Format}|{CompileCache.Identity( slangDirectory )}|{key}|{module.Text}" );
+	internal static string Key( string slangDirectory, string key, PassModule module ) => CompileCache.Hash( $"{Format}|{ShaderCacheFile.DependencyPolicy}|{CompileCache.Identity( slangDirectory )}|{key}|{module.Text}" );
 
 	static string Place( string folder, string key, PassModule module ) =>
 		Path.Combine( folder, $"{Path.GetFileNameWithoutExtension( module.Path )}.{CompileCache.Hash( $"{Path.GetFullPath( module.Path ).ToLowerInvariant()}|{key}" )[..16].ToLowerInvariant()}.bin" );
 
-	public static CompiledPassStage Load( string folder, IReadOnlyList<SlangOutput> offline, DependencyPaths paths, string slangDirectory, string key, PassModule module )
+	public static CompiledPassStage Load( string folder, IReadOnlyList<SlangOutput> offline, DependencyPaths paths, string slangDirectory, string key, PassModule module, (string Lf, string Crlf) recordHeader )
 	{
 		var full = Key( slangDirectory, key, module );
-		CompiledPassStage Read( ReadOnlySpan<byte> bytes, bool fromOffline ) => ShaderCacheFile.TryRead( bytes, fromOffline ? "" : full, paths.Resolve, ( r, dependencies ) => ShaderBinary.ReadPassStage( r, dependencies, fromOffline ), out var stage ) ? stage : null;
+		CompiledPassStage Read( ReadOnlyMemory<byte> bytes, bool fromOffline )
+		{
+			if ( !ShaderCacheFile.TryRead( bytes, fromOffline ? "" : full, paths.Resolve, ( r, dependencies ) => ShaderBinary.ReadPassStage( r, dependencies, fromOffline ), out var stage, out var hashes, recordHeader ) ) return null;
+			stage.DependencyHashes = hashes;
+			return stage;
+		}
 		foreach ( var output in offline )
 		{
-			if ( output.TryGet( full, out var bytes ) && Read( bytes.Span, true ) is { } compiled ) return compiled;
+			if ( output.TryGet( full, out var bytes ) && Read( bytes, true ) is { } compiled ) return compiled;
 		}
 
 		if ( folder is not null )
@@ -325,10 +335,16 @@ internal static class PassCache
 	public static (string Key, byte[] Bytes, List<(string Name, string Hash)> Dependencies)? Entry( DependencyPaths paths, string slangDirectory, string key, PassModule module, CompiledPassStage stage )
 	{
 		var dependencies = new List<(string, string)>();
-		foreach ( var dependency in stage.Dependencies )
+		if ( stage.DependencyHashes is null ) return null;
+		foreach ( var (dependency, hash) in stage.DependencyHashes )
 		{
-			if ( paths.Name( dependency ) is not { } name ) return null;
-			dependencies.Add( (name, FileHash( dependency )) );
+			var name = paths.Name( dependency );
+			if ( name is null )
+			{
+				if ( hash == ShaderCacheFile.MissingHash ) continue;
+				return null;
+			}
+			dependencies.Add( (name, hash) );
 		}
 
 		var full = Key( slangDirectory, key, module );

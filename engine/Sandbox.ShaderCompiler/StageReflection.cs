@@ -30,7 +30,11 @@ internal static class StageReflection
 			if ( v.Name == GlobalsVariable ) kind = BindingKind.Globals;
 			else if ( v.Name == MaterialRecords ) kind = BindingKind.MaterialRecords;
 			var size = kind == BindingKind.ConstantBuffer ? ConstantBufferSize( root, v.Name ) : 0;
-			bindings.Add( new ShaderBinding( v.Name, v.Set, v.Binding, kind, v.Count, v.Shape, annotation ) { Size = size } );
+			bindings.Add( new ShaderBinding( v.Name, v.Set, v.Binding, kind, v.Count, v.Shape, annotation )
+			{
+				Size = size,
+				BufferType = kind == BindingKind.Buffer ? BufferType( root, v.Name ) : default,
+			} );
 
 			if ( kind == BindingKind.Globals ) globals = Globals( root, v.Set, v.Binding, annotations );
 		}
@@ -49,6 +53,21 @@ internal static class StageReflection
 				.Select( s => new SpecializationSlot( s.Id, s.Name, annotations.GetValueOrDefault( s.Name ) ) )
 				.ToList(),
 		};
+	}
+
+	static BufferBindingKind BufferType( JsonElement root, string name )
+	{
+		foreach ( var parameter in root.GetProperty( "parameters" ).EnumerateArray() )
+		{
+			if ( !parameter.GetProperty( "name" ).ValueEquals( name ) ) continue;
+			var type = parameter.GetProperty( "type" );
+			while ( type.GetProperty( "kind" ).ValueEquals( "array" ) && type.TryGetProperty( "elementType", out var element ) ) type = element;
+			if ( !type.TryGetProperty( "baseShape", out var shape ) ) return default;
+			if ( shape.ValueEquals( "byteAddressBuffer" ) ) return BufferBindingKind.ByteAddress;
+			if ( shape.ValueEquals( "structuredBuffer" ) ) return BufferBindingKind.Structured;
+			return default;
+		}
+		return default;
 	}
 
 	/// <summary>A constant buffer's size as compiled (its element's uniform size), 0 when the reflection doesn't say.</summary>

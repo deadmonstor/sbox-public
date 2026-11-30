@@ -1,5 +1,6 @@
 using Borealis.Gpu;
 using Borealis.Source2.Shaders;
+using Sandbox.ShaderCompiler;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -77,21 +78,20 @@ public sealed class BindingChecks
 	{
 		if ( variant is null || attributes is null ) return;
 		var resources = variant.ResourceSpan;
-		(object Value, Type Type)[] last;
+		CheckedPair last;
 		lock ( lastValues )
 		{
 			if ( !lastValues.TryGetValue( (variant, attributes), out last ) )
 			{
 				if ( lastValues.Count >= CheckedKept ) lastValues.Clear();
-				lastValues[(variant, attributes)] = last = new (object, Type)[resources.Length + 2];
-				Array.Fill( last, (Unchecked, null) );
+				lastValues[(variant, attributes)] = last = new( resources.Length );
 			}
 		}
 
 		// A name added or taken away (here or in the set under) may be what a missing binding's misspelling is
 		var revision = attributes.Revision;
-		var namesChanged = last[^2].Value is not int seenRevision || seenRevision != revision;
-		if ( namesChanged ) last[^2] = (revision, null);
+		var namesChanged = last.Names != revision;
+		last.Names = revision;
 
 		var shader = variant.Shader?.Name ?? "a shader";
 		for ( int i = 0; i < resources.Length; i++ )
@@ -105,72 +105,217 @@ public sealed class BindingChecks
 			if ( resource.Kind is ShaderResourceKind.MaterialConstants or ShaderResourceKind.Counter ) continue;
 			var value = attributes.Get( variable.BindingId );
 			var type = value is byte[] bytes ? DescriptionOf( bytes ) : null;
-			if ( ReferenceEquals( last[i].Value, value ) && last[i].Type == type && !(value is null && namesChanged) ) continue;
-			last[i] = (value, type);
+			ref var old = ref last.Values[i];
+			if ( ReferenceEquals( old.Value, value ) && old.Type == type && !(value is null && namesChanged) ) continue;
+			old = (value, type);
 
-			var where = $"{shader}: binding {resource.Set}.{resource.Binding} '{resource.Name}'";
 			if ( value is null )
 			{
-				if ( NearName( resource.Name, attributes, variant ) is { } near ) Say( $"{where} was given nothing, so it reads a placeholder; the attributes have '{near}': misspelled?" );
+				if ( resource.Kind == ShaderResourceKind.StorageTexture ) Say( $"{Where( shader, resource )} requires a writable texture; none was bound" );
+				else if ( NearName( resource.Name, attributes, variant ) is { } near ) Say( $"{Where( shader, resource )} was given nothing, so it reads a placeholder; the attributes have '{near}': misspelled?" );
 				continue;
 			}
 
 			if ( !Fits( resource.Kind, value ) )
 			{
-				Say( $"{where} is a {KindName( resource.Kind )} and was given {DescribeValue( value )}, which it can't bind; it reads a placeholder" );
+				Say( $"{Where( shader, resource )} is a {KindName( resource.Kind )} and was given {DescribeValue( value )}, which it can't bind; it reads a placeholder" );
 				continue;
 			}
 
-			if ( resource.Kind == ShaderResourceKind.Buffer && value is BufferHandle buffer ) CheckStride( variant, resource, buffer, where );
-			if ( resource.Kind == ShaderResourceKind.ConstantBuffer && value is byte[] data ) CheckConstants( variant, resource, data, where );
+			if ( resource.Kind is ShaderResourceKind.Texture or ShaderResourceKind.StorageTexture && TextureProblem( resource.Dimension, resource.Kind == ShaderResourceKind.StorageTexture, value ) is { } issue )
+				Say( $"{Where( shader, resource )}: {issue}" );
+			if ( resource.Kind == ShaderResourceKind.Buffer && value is BufferHandle buffer )
+				foreach ( var stage in Stages( variant ) )
+					if ( CheckStride( stage, resource, buffer ) ) break;
+			if ( resource.Kind == ShaderResourceKind.ConstantBuffer && value is byte[] data ) CheckConstants( variant, resource, data );
 		}
 
 		// The view set's names, again whenever the set's values change
 		if ( !variant.UsesViewSet ) return;
-		var version = (object)attributes.ValuesVersion;
-		if ( last[^1].Value is int seen && seen == (int)version ) return;
-		last[^1] = (version, null);
+		var version = attributes.ValuesVersion;
+		if ( last.View == version ) return;
+		last.View = version;
 		CheckViewOwned( shader, attributes );
 	}
 
-	// What each variant and attribute set last had at each binding, and (last) the set's version as its view-owned names were checked
-	readonly Dictionary<(ShaderVariant, ShaderAttributes), (object Value, Type Type)[]> lastValues = new();
-	static readonly object Unchecked = new();
-
-	void CheckStride( ShaderVariant variant, in ShaderResource resource, BufferHandle buffer, string where )
+	sealed class CheckedPair( int count )
 	{
-		var given = gpu.StrideOf( buffer );
-		if ( given == 0 ) return;
-		foreach ( var stage in Stages( variant ) )
-		{
-			foreach ( var binding in stage.Reflection.Bindings )
-			{
-				// A byte-address buffer reads words of whatever it's given. In SPIR-V it's a uint array, as a
-				// StructuredBuffer<uint> is (Slang names both StructuredBuffer): a VFX shader's variable says which, a module's
-				// doesn't, so a module's 4-byte elements aren't checked
-				if ( binding.Set != resource.Set || binding.Binding != resource.Binding || binding.ElementStride == 0 ) continue;
-				var type = resource.Variable?.Type ?? VariableType.Undefined;
-				if ( type is VariableType.ByteAddressBuffer or VariableType.RWByteAddressBuffer ) return;
-				if ( binding.ElementStride <= 4 && (variant.FromModule || type is not (VariableType.StructuredBuffer or VariableType.RWStructuredBuffer or VariableType.AppendStructuredBuffer or VariableType.ConsumeStructuredBuffer or VariableType.RWStructuredBufferWithCounter)) ) return;
-				if ( binding.ElementStride != given ) Say( $"{where} reads {binding.ElementStride}-byte elements, and was given '{gpu.NameOf( buffer )}' of {given}-byte elements: its struct doesn't match the shader's" );
-				return;
-			}
-		}
+		public int Names = int.MinValue;
+		public int View = int.MinValue;
+		public readonly (object Value, Type Type)[] Values = new (object, Type)[count];
 	}
 
-	void CheckConstants( ShaderVariant variant, in ShaderResource resource, byte[] data, string where )
+	readonly Dictionary<(ShaderVariant, ShaderAttributes), CheckedPair> lastValues = new();
+
+	internal void ForgetRetiredVariants( ShaderLibrary shaders )
 	{
-		var name = resource.Variable.Name;
-		foreach ( var stage in Stages( variant ) )
+		lock ( lastValues )
+			foreach ( var key in lastValues.Keys )
+				if ( !shaders.HasCurrentSource( key.Item1 ) ) lastValues.Remove( key );
+	}
+
+	string TextureProblem( SpirvImageDimension expected, bool storage, object value )
+	{
+		var dimension = expected switch
 		{
-			foreach ( var layout in stage.Program?.ConstantBuffers ?? [] )
-			{
-				if ( !string.Equals( layout.Name, name, StringComparison.OrdinalIgnoreCase ) && !string.Equals( layout.Name, resource.Name, StringComparison.OrdinalIgnoreCase ) ) continue;
-				if ( data.Length < layout.Size ) Say( $"{where} is {layout.Size} bytes, and was given {data.Length}: the rest is bound as zeros" );
-				if ( described.TryGetValue( data, out var type ) ) CompareFields( type, layout, Members( stage, layout, resource ), data.Length, where );
-				return;
-			}
+			SpirvImageDimension.Cube => TextureDimension.TextureCube,
+			SpirvImageDimension.CubeArray => TextureDimension.TextureCubeArray,
+			SpirvImageDimension.Texture2DArray => TextureDimension.Texture2DArray,
+			SpirvImageDimension.Texture3D => TextureDimension.Texture3D,
+			_ => TextureDimension.Texture2D,
+		};
+		return TextureProblem( dimension, expected == SpirvImageDimension.Texture2DMS, storage, value );
+	}
+
+	string TextureProblem( TextureDimension expected, bool multisampled, bool storage, object value )
+	{
+		TextureDimension dimension;
+		int samples;
+		TextureUsage usage;
+		string name;
+		switch ( value )
+		{
+			case BackendTexture backend when backend.IsValid && ReferenceEquals( backend.Device.Gpu, gpu ):
+				var info = gpu.InfoOf( backend.Handle );
+				(dimension, samples, usage, name) = (backend.Dimension, backend.Samples, info.Usage, backend.Name);
+				break;
+			case TextureHandle texture when gpu.IsAlive( texture ):
+				var raw = gpu.InfoOf( texture );
+				(dimension, samples, usage, name) = (raw.Dimension, raw.Samples, raw.Usage, raw.Name);
+				break;
+			case TextureViewHandle view when gpu.TryDescribeTextureView( view, out dimension, out samples, out usage, out name ):
+				break;
+			default:
+				return "the texture or view does not name a live resource on this device";
 		}
+		if ( dimension != expected || (samples > 1) != multisampled )
+			return $"expected {expected}{(multisampled ? " multisampled" : "")}, got '{name}' ({dimension}, {samples} samples)";
+		var required = storage ? TextureUsage.Storage : TextureUsage.Sampled;
+		return (usage & required) != 0 ? null : $"'{name}' does not support {required} binding";
+	}
+
+	readonly ConditionalWeakTable<object, Dictionary<(int Set, int Binding), (object Value, Type Type)>> slotValues = new();
+
+	bool Changed( object stage, int set, int binding, object value )
+	{
+		var slots = slotValues.GetValue( stage, static _ => new() );
+		var key = (set, binding);
+		var type = value is byte[] bytes ? DescriptionOf( bytes ) : null;
+		if ( slots.TryGetValue( key, out var previous ) && ReferenceEquals( previous.Value, value ) && previous.Type == type ) return false;
+		slots[key] = (value, type);
+		return true;
+	}
+
+	// Used by scene resolvers after the object's layer or the pass selected the value, not by scanning irrelevant attributes.
+	internal void CheckScene( ShaderStage stage, in ShaderResource resource, object value )
+	{
+		if ( stage is null || value is null || !Changed( stage, resource.Set, resource.Binding, value ) ) return;
+		switch ( resource.Kind )
+		{
+			case ShaderResourceKind.Texture:
+				if ( value is BackendTexture )
+				{
+					if ( TextureProblem( resource.Dimension, false, value ) is { } issue ) Say( $"{Where( stage.ToString(), resource )}: {issue}" );
+					return;
+				}
+				break;
+			case ShaderResourceKind.Buffer:
+				if ( value is GpuBuffer { Resource: BackendBuffer { Live: true } buffer } )
+				{
+					CheckStride( stage, resource, buffer.Handle );
+					return;
+				}
+				break;
+			case ShaderResourceKind.ConstantBuffer:
+				if ( value is byte[] bytes )
+				{
+					CheckConstants( stage, resource, bytes );
+					return;
+				}
+				break;
+			default:
+				return;
+		}
+		Say( $"{Where( stage.ToString(), resource )} is a {KindName( resource.Kind )} and was given {DescribeValue( value )}" );
+	}
+
+	internal void CheckSurface( CompiledStage stage, ShaderBinding binding, object value, bool scene )
+	{
+		if ( value is null || !Changed( stage, binding.Set, binding.Binding, value ) ) return;
+		string problem = null;
+		switch ( binding.Kind )
+		{
+			case BindingKind.ConstantBuffer:
+				if ( value is not byte[] bytes ) problem = $"expected constant buffer bytes, got {DescribeValue( value )}";
+				else if ( binding.Size > 0 && binding.Size != bytes.Length ) problem = $"expected {binding.Size} bytes, got {bytes.Length}";
+				break;
+			case BindingKind.Buffer:
+				var buffer = value switch
+				{
+					GpuBuffer { Resource: BackendBuffer { Live: true } native } when scene => native.Handle,
+					BufferHandle raw when !scene => raw,
+					_ => default,
+				};
+				if ( !buffer.IsValid ) problem = $"expected a live buffer, got {DescribeValue( value )}";
+				else if ( binding.BufferType == BufferBindingKind.Structured )
+				{
+					var stride = gpu.StrideOf( buffer );
+					foreach ( var reflected in surfaceReflection.GetValue( stage, static s => SpirvReflection.Read( s.Spirv ) ).Bindings )
+					{
+						if ( reflected.Set != binding.Set || reflected.Binding != binding.Binding ) continue;
+						if ( reflected.ElementStride != 0 && stride != 0 && reflected.ElementStride != stride )
+							problem = $"reads {reflected.ElementStride}-byte elements, but '{gpu.NameOf( buffer )}' has {stride}-byte elements";
+						break;
+					}
+				}
+				break;
+			case BindingKind.Texture or BindingKind.StorageTexture:
+				if ( scene ? value is BackendTexture : value is TextureHandle or TextureViewHandle )
+					problem = TextureProblem( BackendContext.Dimension( binding.Shape ), binding.Kind == BindingKind.StorageTexture, value );
+				else
+					problem = $"expected a texture, got {DescribeValue( value )}";
+				break;
+		}
+		if ( problem is not null ) Say( $"{stage.Entry}: binding {binding.Set}.{binding.Binding} '{binding.Name}': {problem}" );
+	}
+
+	readonly ConditionalWeakTable<CompiledStage, SpirvReflection> surfaceReflection = new();
+
+	static string Where( string shader, in ShaderResource resource ) => $"{shader}: binding {resource.Set}.{resource.Binding} '{resource.Name}'";
+
+	bool CheckStride( ShaderStage stage, in ShaderResource resource, BufferHandle buffer )
+	{
+		if ( stage.Reflection is not { } reflection || !buffer.IsValid ) return false;
+		foreach ( var binding in reflection.Bindings )
+		{
+			if ( binding.Set != resource.Set || binding.Binding != resource.Binding || binding.ElementStride == 0 ) continue;
+			var type = resource.Variable?.Type ?? VariableType.Undefined;
+			if ( type is VariableType.ByteAddressBuffer or VariableType.RWByteAddressBuffer ) return true;
+			if ( binding.ElementStride <= 4 && type is not (VariableType.StructuredBuffer or VariableType.RWStructuredBuffer or VariableType.AppendStructuredBuffer or VariableType.ConsumeStructuredBuffer or VariableType.RWStructuredBufferWithCounter) ) return true;
+			var given = gpu.StrideOf( buffer );
+			if ( given > 0 && binding.ElementStride != given ) Say( $"{Where( stage.ToString(), resource )} reads {binding.ElementStride}-byte elements, and was given '{gpu.NameOf( buffer )}' of {given}-byte elements: its struct doesn't match the shader's" );
+			return true;
+		}
+		return false;
+	}
+
+	void CheckConstants( ShaderVariant variant, in ShaderResource resource, byte[] data )
+	{
+		foreach ( var stage in Stages( variant ) )
+			if ( CheckConstants( stage, resource, data ) ) return;
+	}
+
+	bool CheckConstants( ShaderStage stage, in ShaderResource resource, byte[] data )
+	{
+		var name = resource.Variable?.Name;
+		foreach ( var layout in stage.Program?.ConstantBuffers ?? [] )
+		{
+			if ( !string.Equals( layout.Name, name, StringComparison.OrdinalIgnoreCase ) && !string.Equals( layout.Name, resource.Name, StringComparison.OrdinalIgnoreCase ) ) continue;
+			if ( layout.Size > 0 && data.Length != layout.Size ) Say( $"{Where( stage.ToString(), resource )} is {layout.Size} bytes, and was given {data.Length}" );
+			if ( described.TryGetValue( data, out var type ) ) CompareFields( type, layout, Members( stage, layout, resource ), data.Length, Where( stage.ToString(), resource ) );
+			return true;
+		}
+		return false;
 	}
 
 	// A constant buffer's members by name and offset: the compiled layout's, or where it has none (a module's) the SPIR-V's

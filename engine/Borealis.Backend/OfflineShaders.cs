@@ -40,7 +40,7 @@ public static class OfflineShaders
 		var compiler = new SlangCompiler( EngineFolders.NativeIn( game ), [shaders] ) { CacheFolder = Path.Combine( game, ".source2", "borealisoffline" ), UseOffline = false, Warning = log };
 		var results = Task.WhenAll( sources.Select( s => Task.Run( async () =>
 		{
-			var result = await compiler.CompileOfflineAsync( s.Source, s.Output, log ).ConfigureAwait( false );
+			var result = await compiler.CompileOfflineFromInventoryAsync( s.Source, s.Output, log, OfflineVertexDefines ).ConfigureAwait( false );
 			if ( result is OfflineResult.Compiled or OfflineResult.Failed ) log?.Invoke( $"{Path.GetFileName( s.Source )}: {result}" );
 			return result;
 		} ) ) ).GetAwaiter().GetResult();
@@ -51,6 +51,7 @@ public static class OfflineShaders
 	}
 
 	static readonly Dictionary<string, SlangCompiler> gameCompilers = new( StringComparer.OrdinalIgnoreCase );
+	static readonly string[] OfflineVertexDefines = [PassModules.NoVertexWaves];
 
 	/// <summary>Told the compiler's warnings (<see cref="SlangCompiler.Warning"/>: a deprecated API level's) for a game project's Slang; the editor's console.</summary>
 	public static Action<string> GameWarning { get; set; }
@@ -86,7 +87,7 @@ public static class OfflineShaders
 			return Task.FromResult( OfflineResult.Failed );
 		}
 
-		return compiler.CompileOfflineAsync( source, null, log );
+		return compiler.CompileOfflineAsync( source, null, log, OfflineVertexDefines );
 	}
 
 	/// <summary>
@@ -121,10 +122,17 @@ public static class OfflineShaders
 	/// <see cref="CompileGameShaderAsync"/> for every <c>.shader</c> (Slang or VFX) under a game project's folder <paramref name="folder"/>
 	/// (its assets), a few at a time. Returns how many didn't fully compile.
 	/// </summary>
-	public static async Task<int> CompileGameShadersAsync( string game, string folder, Action<string> log, CancellationToken cancel = default )
+	public static async Task<int> CompileGameShadersAsync( string game, string folder, Action<string> log, CancellationToken cancel = default, IReadOnlySet<string> alreadyChecked = null )
 	{
 		if ( !Directory.Exists( folder ) ) return 0;
+		folder = SlangCompiler.OnDiskCasing( Path.GetFullPath( folder ) );
 		var sources = ModuleSources( folder ).Where( f => !IsHidden( folder, f ) ).ToList();
+		if ( sources.Count == 0 ) return 0;
+		if ( GameCompiler( game ) is not { } compiler )
+		{
+			log?.Invoke( $"No Slang surface library in {Path.Combine( game, "core", "shaders" )}" );
+			return sources.Count;
+		}
 		RemoveStaleCompiles( sources.Select( Path.GetDirectoryName ), log );
 		var failed = 0;
 		using var gate = new SemaphoreSlim( Math.Max( 1, Environment.ProcessorCount / 4 ) );
@@ -133,7 +141,8 @@ public static class OfflineShaders
 			await gate.WaitAsync( cancel ).ConfigureAwait( false );
 			try
 			{
-				var result = await CompileGameShaderAsync( game, s, log ).ConfigureAwait( false );
+				if ( alreadyChecked?.Contains( s ) == true ) return;
+				var result = await compiler.CompileOfflineFromInventoryAsync( s, null, log, OfflineVertexDefines ).ConfigureAwait( false );
 				if ( result == OfflineResult.Failed ) Interlocked.Increment( ref failed );
 				if ( result is OfflineResult.Compiled or OfflineResult.Failed ) log?.Invoke( $"{Path.GetRelativePath( folder, s ).Replace( '\\', '/' )}: {result}" );
 			}
@@ -264,6 +273,7 @@ public static class OfflineShaders
 		var roots = ContentFiles.FindGame().Roots;
 		var library = Path.Combine( shaders, "sbox" ) + Path.DirectorySeparatorChar;
 		var sources = roots.Select( r => Path.Combine( r, "shaders" ) ).Prepend( shaders ).Distinct( StringComparer.OrdinalIgnoreCase ).Where( Directory.Exists )
+			.Select( root => SlangCompiler.OnDiskCasing( Path.GetFullPath( root ) ) )
 			.SelectMany( ModuleSources )
 			.Where( f => !Path.GetFullPath( f ).StartsWith( library, StringComparison.OrdinalIgnoreCase ) )
 			.Concat( AddonSources( game ) )
@@ -276,7 +286,7 @@ public static class OfflineShaders
 		foreach ( var file in SurfaceShaders.DefaultSurfaceFiles( shaders, roots, converted, log ) )
 		{
 			if ( Path.GetFullPath( file ).StartsWith( Path.GetFullPath( converted ), StringComparison.OrdinalIgnoreCase ) )
-				sources.Add( (file, SlangOutput.PathOf( Path.Combine( shaders, Path.GetFileName( file ) ) )) );
+				sources.Add( (SlangCompiler.OnDiskCasing( Path.GetFullPath( file ) ), SlangOutput.PathOf( Path.Combine( shaders, Path.GetFileName( file ) ) )) );
 		}
 
 		return sources;
@@ -291,7 +301,9 @@ public static class OfflineShaders
 	{
 		var addons = Path.Combine( game, "addons" );
 		if ( !Directory.Exists( addons ) ) return [];
+		addons = SlangCompiler.OnDiskCasing( Path.GetFullPath( addons ) );
 		return Directory.EnumerateDirectories( addons ).Select( a => Path.Combine( a, "Assets" ) ).Where( Directory.Exists )
+			.Select( SlangCompiler.OnDiskCasing )
 			.SelectMany( a => ModuleSources( a ).Where( f => !IsHidden( a, f ) ) );
 	}
 

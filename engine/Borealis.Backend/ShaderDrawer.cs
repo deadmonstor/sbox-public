@@ -219,6 +219,45 @@ public sealed class ShaderAttributes
 	/// <summary>Every value set, by name, in the order first set: a foreach over it allocates nothing.</summary>
 	public SetValues Values => new( this );
 
+	readonly List<int> textureSlots = new();
+	int textureRevision;
+
+	internal (int Revision, ShaderAttributes Under, int UnderRevision) TextureStamp => (textureRevision, under, under?.textureRevision ?? 0);
+	internal TextureValues Textures => new( this );
+	static bool IsTexture( object value ) => value is TextureHandle or TextureViewHandle;
+
+	internal struct TextureValues
+	{
+		readonly ShaderAttributes attributes;
+		ShaderAttributes current;
+		int at;
+
+		public TextureValues( ShaderAttributes attributes )
+		{
+			this.attributes = current = attributes;
+			at = -1;
+		}
+
+		public readonly TextureValues GetEnumerator() => this;
+		public readonly (int Id, object Value) Current => (current.textureSlots[at], current.slots[current.textureSlots[at]]);
+
+		public bool MoveNext()
+		{
+			while ( current is not null )
+			{
+				while ( ++at < current.textureSlots.Count )
+				{
+					if ( current == attributes || !attributes.Own( current.textureSlots[at] ) ) return true;
+				}
+
+				current = current.under;
+				at = -1;
+			}
+
+			return false;
+		}
+	}
+
 	/// <summary>The values of a <see cref="ShaderAttributes"/>, enumerated without allocating.</summary>
 	public readonly struct SetValues( ShaderAttributes attributes ) : IEnumerable<KeyValuePair<string, object>>
 	{
@@ -305,6 +344,18 @@ public sealed class ShaderAttributes
 			Array.Resize( ref stamps, size );
 		}
 
+		var own = stamps[id] == generation;
+		var previous = own ? slots[id] : null;
+		var oldTexture = IsTexture( previous );
+		var texture = IsTexture( value );
+		if ( oldTexture != texture )
+		{
+			if ( texture ) textureSlots.Add( id );
+			else textureSlots.Remove( id );
+		}
+		if ( (oldTexture || texture) && !ReferenceEquals( previous, value ) || !own && IsTexture( under?.Get( id ) ) )
+			textureRevision++;
+
 		if ( stamps[id] != generation )
 		{
 			stamps[id] = generation;
@@ -369,6 +420,8 @@ public sealed class ShaderAttributes
 		external = false;
 		foreach ( var id in set ) slots[id] = null;
 		set.Clear();
+		if ( textureSlots.Count > 0 || under is not null ) textureRevision++;
+		textureSlots.Clear();
 		combos.Clear();
 		under = null;
 		if ( ++generation == int.MaxValue )
@@ -572,32 +625,15 @@ public sealed class ShaderAttributes
 /// <summary>What a drawer reads of a shader for every draw, worked out once: dynamic combos and specialization attribute ids.</summary>
 internal sealed class ShaderInfo
 {
-	public ShaderFile Shader;
 	public int[] ComboIds;
 	public string[] ComboNames;
 	public int[] SpecializationIds;
 
 	static readonly ConditionalWeakTable<ShaderFile, ShaderInfo> table = new();
-	static readonly ShaderInfo[] recent = new ShaderInfo[4];
-	static int next;
-
-	public static ShaderInfo Of( ShaderFile shader )
-	{
-		var ring = recent;
-		for ( int i = 0; i < ring.Length; i++ )
-		{
-			var info = ring[i];
-			if ( info is not null && ReferenceEquals( info.Shader, shader ) ) return info;
-		}
-
-		var made = table.GetValue( shader, static s => new ShaderInfo( s ) );
-		ring[System.Threading.Interlocked.Increment( ref next ) & 3] = made;
-		return made;
-	}
+	public static ShaderInfo Of( ShaderFile shader ) => table.GetValue( shader, static s => new ShaderInfo( s ) );
 
 	ShaderInfo( ShaderFile shader )
 	{
-		Shader = shader;
 		ReadOnlySpan<ShaderProgramType> types = [ShaderProgramType.Vertex, ShaderProgramType.Pixel, ShaderProgramType.Compute];
 		var names = new List<string>();
 		foreach ( var type in types )
@@ -605,8 +641,8 @@ internal sealed class ShaderInfo
 			if ( shader[type] is { } program ) names.AddRange( program.DynamicCombos.Select( c => c.Name ) );
 		}
 
-		ComboNames = [.. names];
-		ComboIds = [.. names.Select( AttributeIds.Of )];
+		ComboNames = [.. names.Distinct( StringComparer.Ordinal )];
+		ComboIds = [.. ComboNames.Select( AttributeIds.Of )];
 		SpecializationIds = [.. types.ToArray()
 			.SelectMany( t => shader[t]?.Variables ?? [] )
 			.Where( v => v.Register == RegisterType.Specialization && v.Source == VariableSource.Attribute && !string.IsNullOrEmpty( v.Attribute ) )
@@ -627,6 +663,8 @@ public sealed class VertexStreamLayout( int stride, params VertexField[] fields 
 {
 	/// <summary>Bytes per vertex.</summary>
 	public int Stride { get; } = stride;
+
+	internal bool PerInstance { get; init; }
 
 	/// <summary>Its fields.</summary>
 	public IReadOnlyList<VertexField> Fields { get; } = fields;
@@ -735,7 +773,8 @@ public sealed partial class ShaderDrawer : IDisposable
 	readonly ShaderDefaults defaults;
 	// Lookup accelerators only: ShaderLibrary owns the variants. Bound these so old shaders and combinations fall out.
 	const int MaxCachedVariants = 4096;
-	readonly Dictionary<(ShaderFile Shader, string Mode, string Combos, FeatureKey Features, ulong Specialization), ShaderVariant> variants = new();
+	readonly Dictionary<(ShaderFile Shader, string Mode, string Inputs, FeatureKey Features), ShaderVariant> variants = new();
+	readonly ConditionalWeakTable<ShaderFile, ReadInputs> learnedInputs = new();
 
 	// Variants by their combos' values packed (ShaderAttributes.ComboBits) and the material's feature values, built with no
 	// strings: what most draws find theirs by
@@ -963,17 +1002,9 @@ public sealed partial class ShaderDrawer : IDisposable
 	public void Dispose()
 	{
 		// A variant being made aside makes device modules: done before what it makes them on goes
-		foreach ( var making in makingVariants.Values )
-		{
-			try
-			{
-				making.Wait();
-			}
-			catch ( AggregateException )
-			{
-				// Asked for again by nobody: the drawer is going
-			}
-		}
+		foreach ( var making in makingVariants.Values ) JoinVariant( making );
+		foreach ( var making in drainingVariants ) JoinVariant( making );
+		drainingVariants.Clear();
 
 		makingVariants.Clear();
 		foreach ( var pipeline in pipelines.Values ) gpu.Destroy( pipeline );
@@ -982,12 +1013,25 @@ public sealed partial class ShaderDrawer : IDisposable
 		computePipelines.Clear();
 		computeObjects.Clear();
 		variants.Clear();
+		waitedVariants.Clear();
 		packedVariants.Clear();
 		featureKeys.Clear();
 		idsLayouts.Clear();
 		ReleasePass();
 		if ( ownsCache ) cache?.Dispose();
 		cache = null;
+	}
+
+	static void JoinVariant( Task making )
+	{
+		try
+		{
+			making.GetAwaiter().GetResult();
+		}
+		catch ( Exception ) when ( making.IsFaulted || making.IsCanceled )
+		{
+			// A variant no draw will ask for again: only its use of the device has to end here.
+		}
 	}
 
 	// Last lookups' variants: a draw asks twice (scope depth, then binds)
@@ -1005,20 +1049,151 @@ public sealed partial class ShaderDrawer : IDisposable
 	const int VariantMemos = 256;
 	readonly VariantMemo[] variantMemo = new VariantMemo[VariantMemos];
 
-	// The shader files' generation (ShaderLibrary.FilesGeneration) the lookups above were made in: a source written since can
-	// change a module's stages under the same ShaderFile (a Slang .shader edited while running), so they're made again
-	long variantsGeneration = -1;
-
-	void ForgetVariantsIfFilesChanged()
+	// Standalone shaders without mode fallbacks have a tracked source revision. Compiled shaders may acquire a new
+	// source beside them, and fallbacks may change which shader supplies the mode: keep the generation check there.
+	sealed class VariantRevision( ShaderFile shader )
 	{
-		var generation = shaders.FilesGeneration;
-		if ( generation == variantsGeneration ) return;
-		variantsGeneration = generation;
-		variants.Clear();
-		packedVariants.Clear();
-		makingVariants.Clear();
-		waitedVariants.Clear();
-		Array.Clear( variantMemo );
+		public readonly bool Tracked = shader.ModuleOnly && shader.Modes.All( static mode => string.IsNullOrEmpty( mode.Fallback ) );
+		public long Revision = -1;
+	}
+
+	readonly ConditionalWeakTable<ShaderFile, VariantRevision> variantRevisions = new();
+
+	long passRetirementRevision;
+	long fileRetirementRevision;
+	ulong passRetirementFrame = ulong.MaxValue;
+	bool checkRetiringJobs;
+	bool drewRetiredFile;
+
+	void RetireStaleVariants()
+	{
+		var frame = gpu.FrameNumber;
+		if ( frame == passRetirementFrame ) return;
+		passRetirementFrame = frame;
+		var revision = shaders.Modules is PassModules passes ? passes.RetirementRevision : shaders.FilesGeneration;
+		var files = shaders.FileRetirementRevision;
+		var changed = revision != passRetirementRevision || files != fileRetirementRevision;
+		if ( changed || checkRetiringJobs ) CheckRetiringJobs();
+		DrainDetachedVariants();
+		if ( !changed && !drewRetiredFile ) return;
+		drewRetiredFile = false;
+		passRetirementRevision = revision;
+		fileRetirementRevision = files;
+
+		bool Retired( ShaderVariant variant ) => variant is not null && !shaders.HasCurrentSource( variant );
+		bool RetiredStage( ShaderStage stage ) => !shaders.HasCurrentSource( stage );
+		bool RetiredMaterial( BackendMaterial material ) => shaders.IsRetiredFile( material?.Shader );
+
+		foreach ( var (key, value) in variants )
+			if ( shaders.IsRetiredFile( key.Shader ) || Retired( value ) ) variants.Remove( key );
+		foreach ( var (key, value) in packedVariants )
+			if ( shaders.IsRetiredFile( key.Shader ) || Retired( value ) ) packedVariants.Remove( key );
+		for ( int i = 0; i < variantMemo.Length; i++ )
+			if ( shaders.IsRetiredFile( variantMemo[i].Shader ) || Retired( variantMemo[i].Found ) ) variantMemo[i] = default;
+		if ( changed ) waitedVariants.RemoveWhere( key => shaders.IsRetiredFile( key.Item1 ) );
+		for ( int i = 0; i < objectMemo.Length; i++ )
+			if ( Retired( objectMemo[i].Variant ) ) objectMemo[i] = default;
+		foreach ( var (key, pipeline) in pipelines )
+		{
+			if ( !Retired( key.Variant ) ) continue;
+			pipelines.Remove( key );
+			gpu.Destroy( pipeline );
+		}
+		foreach ( var (variant, pipeline) in computePipelines )
+		{
+			if ( !Retired( variant ) ) continue;
+			computePipelines.Remove( variant );
+			gpu.Destroy( pipeline );
+		}
+		foreach ( var variant in computeObjects.Keys )
+			if ( Retired( variant ) ) computeObjects.Remove( variant );
+		foreach ( var key in planCache.Keys )
+			if ( RetiredStage( key.Stage ) || RetiredMaterial( key.Material ) ) planCache.Remove( key );
+		foreach ( var stage in plainPlans.Keys )
+			if ( RetiredStage( stage ) ) plainPlans.Remove( stage );
+		foreach ( var (material, plans) in materialPlans )
+		{
+			if ( RetiredMaterial( material ) ) materialPlans.Remove( material );
+			else
+				foreach ( var stage in plans.Keys )
+					if ( RetiredStage( stage ) ) plans.Remove( stage );
+		}
+		for ( int i = 0; i < recentPlans.Length; i++ )
+			if ( recentPlans[i] is { } plan && (RetiredStage( plan.Stage ) || RetiredMaterial( plan.Material )) ) recentPlans[i] = null;
+		for ( int i = 0; i < recentTextures.Length; i++ )
+			if ( RetiredMaterial( recentTextures[i]?.Material ) ) recentTextures[i] = null;
+		foreach ( var (material, textures) in materialTextures )
+		{
+			if ( RetiredMaterial( material ) )
+			{
+				materialTextures.Remove( material );
+				continue;
+			}
+			foreach ( var layout in textures.ByLayout.Keys )
+				if ( Retired( layout.Variant ) ) textures.ByLayout.Remove( layout );
+			for ( int i = 0; i < textures.Layouts.Length; i++ )
+				if ( Retired( textures.Layouts[i]?.Variant ) ) (textures.Layouts[i], textures.Sets[i]) = (null, null);
+		}
+		checks?.ForgetRetiredVariants( shaders );
+		if ( ownsCache ) cache?.RetireStaleVariants( shaders );
+	}
+
+	void CheckRetiringJobs()
+	{
+		checkRetiringJobs = false;
+		foreach ( var (key, task) in makingVariants )
+		{
+			if ( shaders.IsRetiredFile( key.Item1 ) ) DetachVariant( key, task );
+			else if ( !task.IsCompleted ) checkRetiringJobs = true;
+			else if ( task.IsCompletedSuccessfully && task.Result.Variant is { } variant && !shaders.HasCurrentSource( variant ) ) makingVariants.Remove( key );
+		}
+	}
+
+	void DrainDetachedVariants()
+	{
+		for ( int i = drainingVariants.Count - 1; i >= 0; i-- )
+		{
+			if ( !drainingVariants[i].IsCompleted ) continue;
+			_ = drainingVariants[i].Exception;
+			drainingVariants.RemoveAt( i );
+		}
+	}
+
+	void ForgetVariantsIfFilesChanged( ShaderFile shader )
+	{
+		var cached = variantRevisions.GetValue( shader, static s => new( s ) );
+		var revision = cached.Tracked ? shaders.Modules?.RevisionOf( shader ) ?? 0 : shaders.FilesGeneration;
+		if ( revision == cached.Revision ) return;
+		if ( cached.Revision >= 0 )
+		{
+			learnedInputs.Remove( shader );
+			DropVariantLookups( shader );
+		}
+		cached.Revision = revision;
+	}
+
+	void DropVariantLookups( ShaderFile shader )
+	{
+		foreach ( var key in variants.Keys )
+			if ( ReferenceEquals( key.Shader, shader ) ) variants.Remove( key );
+		foreach ( var key in packedVariants.Keys )
+			if ( ReferenceEquals( key.Shader, shader ) ) packedVariants.Remove( key );
+		// Invalidate the lookup, not ownership of jobs that can still create device modules.
+		DrainDetachedVariants();
+		foreach ( var (key, making) in makingVariants )
+		{
+			if ( ReferenceEquals( key.Item1, shader ) ) DetachVariant( key, making );
+		}
+		waitedVariants.RemoveWhere( key => ReferenceEquals( key.Item1, shader ) );
+		for ( int i = 0; i < variantMemo.Length; i++ )
+			if ( ReferenceEquals( variantMemo[i].Shader, shader ) ) variantMemo[i] = default;
+	}
+
+	void DetachVariant( (ShaderFile, string, string, FeatureKey) key, Task making )
+	{
+		if ( !making.IsCompleted ) drainingVariants.Add( making );
+		else _ = making.Exception;
+		makingVariants.Remove( key );
 	}
 
 	/// <summary>
@@ -1027,13 +1202,15 @@ public sealed partial class ShaderDrawer : IDisposable
 	public ShaderVariant Variant( ShaderFile shader, ShaderAttributes attributes, string mode = null )
 	{
 		pendingVariant = false;
-		ForgetVariantsIfFilesChanged();
+		RetireStaleVariants();
 		mode ??= shader.Modes[0].Name;
 		var material = MaterialOf( shader );
+		if ( shaders.IsRetiredFile( shader ) ) return RetiredVariant( shader, attributes, mode, material );
+
+		ForgetVariantsIfFilesChanged( shader );
 		var materialVersion = material?.Version ?? 0;
 		var version = attributes.Version;
 		var stable = attributes.Stable;
-		pendingVariant = false;
 
 		// By where the lookup lands: a scene draws hundreds of materials, each asking again for every pass
 		var slot = (RuntimeHelpers.GetHashCode( (object)material ?? shader ) + RuntimeHelpers.GetHashCode( attributes ) * 31 + version) & (VariantMemos - 1);
@@ -1054,16 +1231,28 @@ public sealed partial class ShaderDrawer : IDisposable
 		return found;
 	}
 
+	// An explicit holder can still draw this generation; the drawer must not become another owner. Keep the
+	// delegates here so the common path doesn't create a closure just to check whether the file retired.
+	ShaderVariant RetiredVariant( ShaderFile shader, ShaderAttributes attributes, string mode, BackendMaterial material )
+	{
+		int? Combo( string name ) => attributes.GetCombo( AttributeIds.Of( name ) );
+		int? Specialization( string name ) => Specialized( attributes, AttributeIds.Of( name ) );
+		var variant = shaders.Variant( shader, mode, material?.Features ?? [], Combo, Specialization, false, out var pending );
+		pendingVariant = pending;
+		return variant;
+	}
+
 	ShaderVariant FindVariant( ShaderFile shader, ShaderAttributes attributes, string mode, int[] features )
 	{
-		var specialization = SpecializationKey( shader, attributes );
+		var inputs = InputsOf( shader );
 		var featureKey = features.Length == 0 ? null : featureKeys.GetValue( features, static f => new FeatureKey( f ) );
-		if ( attributes.ComboBits( shader, out var bits, out var more ) )
+		if ( Pack( inputs.Combos, attributes, specialization: false, out var bits, out var more ) &&
+			Pack( inputs.Specialization, attributes, specialization: true, out var specialized, out _ ) )
 		{
-			var packed = (shader, mode, featureKey, bits, more, specialization);
+			var packed = (shader, mode, featureKey, bits, more, specialized);
 			if ( packedVariants.TryGetValue( packed, out var found ) ) return found;
-			found = VariantByName( shader, attributes, mode, featureKey, specialization );
-			if ( found is not null && !pendingVariant )
+			found = VariantByName( shader, attributes, mode, featureKey, inputs );
+			if ( found is not null && !pendingVariant && ReferenceEquals( inputs, InputsOf( shader ) ) )
 			{
 				if ( packedVariants.Count >= MaxCachedVariants ) packedVariants.Clear();
 				packedVariants[packed] = found;
@@ -1071,17 +1260,77 @@ public sealed partial class ShaderDrawer : IDisposable
 			return found;
 		}
 
-		return VariantByName( shader, attributes, mode, featureKey, specialization );
+		return VariantByName( shader, attributes, mode, featureKey, inputs );
 	}
 
-	/// <summary>The values of the shader's specialization attributes in <paramref name="attributes"/>, as one key.</summary>
-	ulong SpecializationKey( ShaderFile shader, ShaderAttributes attributes )
+	sealed class ReadInputs( int[] combos, int[] specialization )
 	{
-		var ids = ShaderInfo.Of( shader ).SpecializationIds;
+		public int[] Combos { get; } = combos;
+		public int[] Specialization { get; } = specialization;
+	}
 
-		ulong key = 0;
-		foreach ( var id in ids ) key = key * 1000003 + (uint)(attributes.Get( id ) is float[] { Length: > 0 } f ? (int)f[0] : 0) + 1;
-		return key;
+	ReadInputs InputsOf( ShaderFile shader ) => learnedInputs.GetValue( shader, static s =>
+	{
+		var reflected = ShaderInfo.Of( s );
+		return new( reflected.ComboIds, reflected.SpecializationIds );
+	} );
+
+	static bool Pack( ReadOnlySpan<int> ids, ShaderAttributes attributes, bool specialization, out ulong bits, out ulong more )
+	{
+		bits = more = 0;
+		if ( ids.Length > (specialization ? 8 : 16) ) return false;
+		for ( int i = 0; i < ids.Length; i++ )
+		{
+			var value = specialization ? Specialized( attributes, ids[i] ) : attributes.GetCombo( ids[i] );
+			var code = value is int n ? (ulong)(uint)n + 1 : 0UL;
+			if ( code > byte.MaxValue ) return false;
+			if ( i < 8 ) bits |= code << (i * 8);
+			else more |= code << ((i - 8) * 8);
+		}
+		return true;
+	}
+
+	static int? Specialized( ShaderAttributes attributes, int id ) =>
+		attributes.Get( id ) is float[] { Length: > 0 } values ? (int)values[0] : null;
+
+	static string ValueKey( ReadInputs read, ShaderAttributes attributes )
+	{
+		var key = new System.Text.StringBuilder();
+		foreach ( var id in read.Combos )
+			if ( attributes.GetCombo( id ) is int value ) key.Append( id ).Append( '=' ).Append( value ).Append( ';' );
+		key.Append( '#' );
+		foreach ( var id in read.Specialization )
+			if ( Specialized( attributes, id ) is int value ) key.Append( id ).Append( '=' ).Append( value ).Append( ';' );
+		return key.ToString();
+	}
+
+	sealed class VariantReads( ReadInputs known, ShaderAttributes attributes )
+	{
+		public List<int> NewCombos, NewSpecialization;
+
+		public int? Combo( string name )
+		{
+			var id = AttributeIds.Of( name );
+			if ( !known.Combos.AsSpan().Contains( id ) && !(NewCombos ??= []).Contains( id ) ) NewCombos.Add( id );
+			return attributes.GetCombo( id );
+		}
+
+		public int? Specialization( string name )
+		{
+			var id = AttributeIds.Of( name );
+			if ( !known.Specialization.AsSpan().Contains( id ) && !(NewSpecialization ??= []).Contains( id ) ) NewSpecialization.Add( id );
+			return Specialized( attributes, id );
+		}
+	}
+
+	bool Learned( ShaderFile shader, ReadInputs previous, VariantReads reads )
+	{
+		if ( reads.NewCombos is null && reads.NewSpecialization is null ) return false;
+		learnedInputs.AddOrUpdate( shader, new(
+			reads.NewCombos is { } combos ? [.. previous.Combos, .. combos] : previous.Combos,
+			reads.NewSpecialization is { } specs ? [.. previous.Specialization, .. specs] : previous.Specialization ) );
+		DropVariantLookups( shader );
+		return true;
 	}
 
 	// Feature arrays are immutable once published: cache their hash, but compare values across materials and reloads.
@@ -1116,18 +1365,18 @@ public sealed partial class ShaderDrawer : IDisposable
 	/// </summary>
 	public bool VariantPending => pendingVariant;
 
-	ShaderVariant VariantByName( ShaderFile shader, ShaderAttributes attributes, string mode, FeatureKey features, ulong specialization )
+	ShaderVariant VariantByName( ShaderFile shader, ShaderAttributes attributes, string mode, FeatureKey features, ReadInputs inputs )
 	{
 		pendingVariant = false;
-		var combos = attributes.ComboKey( shader );
-		var key = (shader, mode, combos, features, specialization);
+		var key = (shader, mode, ValueKey( inputs, attributes ), features);
 		if ( variants.TryGetValue( key, out var variant ) ) return variant;
-		if ( MakeVariantsAside && RedrawnEveryFrame.Active && !waitedVariants.Contains( key ) && MadeAside( key, shader, attributes, mode, features, out variant ) ) return variant;
+		if ( MakeVariantsAside && RedrawnEveryFrame.Active && !waitedVariants.Contains( key ) && MadeAside( key, shader, attributes, mode, features, inputs, out variant ) ) return variant;
 
 		// Not kept while its module compiles: its programs draw until then
-		variant = shaders.Variant( shader, mode, features?.Values ?? [], attributes.GetCombo, name => attributes.Get( name ) is float[] { Length: > 0 } f ? (int)f[0] : null, false, out var pending );
+		var reads = new VariantReads( inputs, attributes );
+		variant = shaders.Variant( shader, mode, features?.Values ?? [], reads.Combo, reads.Specialization, false, out var pending );
 		pendingVariant = pending;
-		if ( !pending )
+		if ( !Learned( shader, inputs, reads ) && !pending )
 		{
 			if ( variants.Count >= MaxCachedVariants ) variants.Clear();
 			variants[key] = variant;
@@ -1145,14 +1394,15 @@ public sealed partial class ShaderDrawer : IDisposable
 
 	// Variants being made on a worker for draws redrawn every frame, by key; and those whose made variant still waited for its
 	// module, which are asked for here as before (its programs draw meanwhile, rather than nothing every other frame)
-	readonly Dictionary<(ShaderFile, string, string, FeatureKey, ulong), Task<(ShaderVariant Variant, bool Pending)>> makingVariants = new();
-	readonly HashSet<(ShaderFile, string, string, FeatureKey, ulong)> waitedVariants = new();
+	readonly Dictionary<(ShaderFile, string, string, FeatureKey), Task<(ShaderVariant Variant, bool Pending, VariantReads Reads)>> makingVariants = new();
+	readonly List<Task> drainingVariants = new();
+	readonly HashSet<(ShaderFile, string, string, FeatureKey)> waitedVariants = new();
 
 	/// <summary>Variants a worker is still making for draws redrawn every frame, for tests.</summary>
 	internal int VariantsBeingMadeAside => makingVariants.Values.Count( t => !t.IsCompleted );
 
 	// True with the variant (null: none, or not made yet; pendingVariant set then) when it's made aside; false to ask here
-	bool MadeAside( (ShaderFile, string, string, FeatureKey, ulong) key, ShaderFile shader, ShaderAttributes attributes, string mode, FeatureKey features, out ShaderVariant variant )
+	bool MadeAside( (ShaderFile, string, string, FeatureKey) key, ShaderFile shader, ShaderAttributes attributes, string mode, FeatureKey features, ReadInputs expected, out ShaderVariant variant )
 	{
 		variant = null;
 		if ( !makingVariants.TryGetValue( key, out var making ) )
@@ -1161,8 +1411,9 @@ public sealed partial class ShaderDrawer : IDisposable
 			var library = shaders;
 			makingVariants[key] = Task.Run( () =>
 			{
-				var made = library.Variant( shader, mode, features?.Values ?? [], inputs.GetCombo, name => inputs.Get( name ) is float[] { Length: > 0 } f ? (int)f[0] : null, false, out var pending );
-				return (made, pending);
+				var reads = new VariantReads( expected, inputs );
+				var made = library.Variant( shader, mode, features?.Values ?? [], reads.Combo, reads.Specialization, false, out var pending );
+				return (made, pending, reads);
 			} );
 			pendingVariant = true;
 			return true;
@@ -1177,9 +1428,17 @@ public sealed partial class ShaderDrawer : IDisposable
 		makingVariants.Remove( key );
 		if ( !making.IsCompletedSuccessfully || making.Result.Pending )
 		{
+			_ = making.Exception;
 			// Failed (asked here, it throws where it did before) or its module still compiling: asked here from now on
 			waitedVariants.Add( key );
 			return false;
+		}
+
+		if ( Learned( shader, expected, making.Result.Reads ) )
+		{
+			// This call may have had another value of an input not included in the old key.
+			pendingVariant = true;
+			return true;
 		}
 
 		variant = making.Result.Variant;
@@ -1201,8 +1460,10 @@ public sealed partial class ShaderDrawer : IDisposable
 	/// (<see cref="Format.Unknown"/> for none), which the shader's depth state tests and writes.
 	/// </summary>
 	public bool DrawIndexedInstanced( CommandList list, ShaderFile shader, ShaderAttributes attributes, Format color, Format depth, int samples, BufferHandle indices, int indexCount, int instances, System.Numerics.Vector4 viewport, string mode = null )
+		=> DrawIndexedInstanced( list, Variant( shader, attributes, mode ), attributes, color, depth, samples, indices, indexCount, instances, viewport );
+
+	internal bool DrawIndexedInstanced( CommandList list, ShaderVariant variant, ShaderAttributes attributes, Format color, Format depth, int samples, BufferHandle indices, int indexCount, int instances, System.Numerics.Vector4 viewport )
 	{
-		var variant = Variant( shader, attributes, mode );
 		if ( variant?.Vertex?.Bytecode is null ) return false;
 
 		var ids = BindForDraw( list, variant, attributes, color, depth, samples, null, PrimitiveTopology.TriangleList, viewport );
@@ -1233,8 +1494,10 @@ public sealed partial class ShaderDrawer : IDisposable
 	/// (<see cref="Format.Unknown"/> for none), which the shader's depth state tests and writes.
 	/// </summary>
 	public bool Draw( CommandList list, ShaderFile shader, ShaderAttributes attributes, Format color, Format depth, int samples, BufferHandle vertices, long offset, VertexStreamLayout layout, int vertexCount, PrimitiveTopology topology, System.Numerics.Vector4 viewport, string mode = null )
+		=> Draw( list, Variant( shader, attributes, mode ), attributes, color, depth, samples, vertices, offset, layout, vertexCount, topology, viewport );
+
+	internal bool Draw( CommandList list, ShaderVariant variant, ShaderAttributes attributes, Format color, Format depth, int samples, BufferHandle vertices, long offset, VertexStreamLayout layout, int vertexCount, PrimitiveTopology topology, System.Numerics.Vector4 viewport )
 	{
-		var variant = Variant( shader, attributes, mode );
 		if ( variant?.Vertex?.Bytecode is null ) return false;
 
 		// A vertex stage that expands primitives (where the .shader had a geometry stage) runs its vertices once per
@@ -1265,6 +1528,15 @@ public sealed partial class ShaderDrawer : IDisposable
 		return true;
 	}
 
+	internal void DrawVertexInstances( CommandList list, ShaderVariant variant, ShaderAttributes attributes, Format color, BufferHandle vertices, long offset, VertexStreamLayout layout, int vertexCount, int instances, System.Numerics.Vector4 viewport )
+	{
+		if ( BindForDraw( list, variant, attributes, color, Format.Unknown, 1, layout, PrimitiveTopology.TriangleList, viewport ) )
+			list.SetVertexBuffer( 2, InstanceIds.Buffer, InstanceIds.Offset );
+		list.SetVertexBuffer( 0, vertices, offset );
+		list.SetVertexBuffer( 1, defaults.VertexDefaults );
+		list.Draw( vertexCount, instances );
+	}
+
 	/// <summary>
 	/// Draw <paramref name="instances"/> instances of <paramref name="indexCount"/> 32-bit indices from
 	/// <paramref name="firstIndex"/> in <paramref name="indices"/>, reading vertices of <paramref name="layout"/> from
@@ -1273,8 +1545,10 @@ public sealed partial class ShaderDrawer : IDisposable
 	/// <see cref="Draw(CommandList, ShaderFile, ShaderAttributes, Format, Format, int, BufferHandle, long, VertexStreamLayout, int, PrimitiveTopology, System.Numerics.Vector4, string)"/>.
 	/// </summary>
 	public bool DrawIndexed( CommandList list, ShaderFile shader, ShaderAttributes attributes, Format color, Format depth, int samples, BufferHandle vertices, VertexStreamLayout layout, BufferHandle indices, int firstIndex, int indexCount, int baseVertex, int instances, System.Numerics.Vector4 viewport, string mode = null )
+		=> DrawIndexed( list, Variant( shader, attributes, mode ), attributes, color, depth, samples, vertices, layout, indices, firstIndex, indexCount, baseVertex, instances, viewport );
+
+	internal bool DrawIndexed( CommandList list, ShaderVariant variant, ShaderAttributes attributes, Format color, Format depth, int samples, BufferHandle vertices, VertexStreamLayout layout, BufferHandle indices, int firstIndex, int indexCount, int baseVertex, int instances, System.Numerics.Vector4 viewport )
 	{
-		var variant = Variant( shader, attributes, mode );
 		if ( variant?.Vertex?.Bytecode is null || variant.Expansion.Expands ) return false;
 
 		var ids = BindForDraw( list, variant, attributes, color, depth, samples, layout, PrimitiveTopology.TriangleList, viewport );
@@ -1292,8 +1566,10 @@ public sealed partial class ShaderDrawer : IDisposable
 	/// <see cref="Draw(CommandList, ShaderFile, ShaderAttributes, Format, Format, int, BufferHandle, long, VertexStreamLayout, int, PrimitiveTopology, System.Numerics.Vector4, string)"/>.
 	/// </summary>
 	public bool Draw( CommandList list, ShaderFile shader, ShaderAttributes attributes, Format color, Format depth, int samples, in GeometryDraw draw, System.Numerics.Vector4 viewport, string mode = null )
+		=> Draw( list, Variant( shader, attributes, mode ), attributes, color, depth, samples, draw, viewport );
+
+	internal bool Draw( CommandList list, ShaderVariant variant, ShaderAttributes attributes, Format color, Format depth, int samples, in GeometryDraw draw, System.Numerics.Vector4 viewport )
 	{
-		var variant = Variant( shader, attributes, mode );
 		if ( variant?.Vertex?.Bytecode is null ) return false;
 
 		var layout = draw.Vertices.IsValid ? draw.Layout : null;
@@ -1302,7 +1578,7 @@ public sealed partial class ShaderDrawer : IDisposable
 		if ( variant.Expansion.Expands )
 		{
 			if ( layout is null || indexed || indirect || draw.Instances > 1 ) return false;
-			return Draw( list, shader, attributes, color, depth, samples, draw.Vertices, draw.VertexOffset + (long)draw.First * layout.Stride, layout, draw.Count, draw.Topology, viewport, mode );
+			return Draw( list, variant, attributes, color, depth, samples, draw.Vertices, draw.VertexOffset + (long)draw.First * layout.Stride, layout, draw.Count, draw.Topology, viewport );
 		}
 
 		var ids = BindForDraw( list, variant, attributes, color, depth, samples, layout, draw.Topology, viewport );
@@ -1357,6 +1633,9 @@ public sealed partial class ShaderDrawer : IDisposable
 	// Bind a draw's pipeline and resources; true when it reads the lent instance ids, which the caller binds after its streams
 	bool BindForDraw( CommandList list, ShaderVariant variant, ShaderAttributes attributes, Format color, Format depth, int samples, VertexStreamLayout layout, PrimitiveTopology topology, System.Numerics.Vector4 viewport )
 	{
+		RetireStaleVariants();
+		var retired = shaders.IsRetiredFile( variant.Shader );
+		drewRetiredFile |= retired || shaders.IsRetiredFile( Material?.Shader );
 		if ( BackendDevice.DrawMarkers ) list.Marker( BackendDevice.DrawMarkerName( variant ) );
 		if ( CheckBindings ) Checks.Check( variant, attributes );
 		var ids = ReadsInstanceIds( variant );
@@ -1364,25 +1643,23 @@ public sealed partial class ShaderDrawer : IDisposable
 		var tools = color == Format.Unknown ? ToolsPass.None : ToolsViewStage.ReadyPass( shaders, ToolsPass );
 		var stencil = depth.HasStencil() ? OverlayStencil : OverlayStencil.None;
 		var materialObject = MaterialObjects ? RememberedObject( variant, layout, ids, color, depth, samples, topology, tools, redrawn, stencil ) : null;
-		if ( materialObject is not null ? HasPassSpace( materialObject.Layout ) : Objects( variant ) )
+		if ( MaterialObjects )
 		{
+			if ( retired && !ownsCache ) Cache.NoteRetiredVariantUse();
 			if ( materialObject is null )
 			{
 				var key = new MaterialObjectCache.Key( null, variant, LayoutKey( layout, ids ), color, depth, samples, false, false, topology, Tools: tools, Redrawn: redrawn, Stencil: stencil );
-				materialObject = cache.Get( key, immediate: true, (Drawer: this, Variant: variant, Color: color, Depth: depth, Samples: samples, Layout: layout, Topology: topology, Tools: tools, Ids: ids, Redrawn: redrawn, Stencil: stencil),
+				materialObject = Cache.Get( key, immediate: true, (Drawer: this, Variant: variant, Color: color, Depth: depth, Samples: samples, Layout: layout, Topology: topology, Tools: tools, Ids: ids, Redrawn: redrawn, Stencil: stencil),
 					static ( s, materialLayout ) => s.Drawer.Pipeline( s.Variant, s.Color, s.Depth, s.Samples, s.Layout, s.Topology, materialLayout.Sets, s.Tools, s.Ids, s.Redrawn, s.Stencil ), ownsPipeline: true );
 				objectMemo[ObjectSlot( variant, layout, color, depth, samples )] = new ObjectMemo { Variant = variant, Layout = layout, Ids = ids, Redrawn = redrawn, Color = color, Depth = depth, Samples = samples, Topology = topology, Tools = tools, Stencil = stencil, Found = materialObject };
 			}
-
-			SetViewport( list, viewport );
-			BindObject( list, materialObject, attributes, viewport );
 		}
-		else
+		if ( materialObject is null || !TryBindObject( list, materialObject, attributes, viewport ) )
 		{
 			list.SetPipeline( Pipeline( variant, color, depth, samples, layout, topology, null, tools, ids, redrawn, stencil ) );
-			SetViewport( list, viewport );
 			Bind( list, variant, attributes, viewport );
 		}
+		SetViewport( list, viewport );
 
 		BackendDevice.SetStencilReference( list, depth, stencil, variant.State );
 
@@ -1392,21 +1669,10 @@ public sealed partial class ShaderDrawer : IDisposable
 		return ids;
 	}
 
-	/// <summary>Whether this draw binds through material objects: they're on, and the frame's pass constants have room for it.</summary>
-	bool Objects( ShaderVariant variant ) => MaterialObjects && HasPassSpace( Cache.LayoutOf( variant, immediate: true ) );
-
-	bool HasPassSpace( MaterialLayout layout )
-	{
-		if ( Cache.PassSpace >= layout.ImmediateBytes ) return true;
-		Fallbacks++;
-		return false;
-	}
-
-	void BindObject( CommandList list, MaterialObject materialObject, ShaderAttributes attributes, System.Numerics.Vector4 viewport )
+	bool TryBindObject( CommandList list, MaterialObject materialObject, ShaderAttributes attributes, System.Numerics.Vector4 viewport )
 	{
 		if ( bindings.Slot < 0 ) bindings.Slot = cache.NewSlot();
 		bindings.Viewport = viewport;
-		var bound = default( PipelineHandle );
 		var values = AttributeStateOf( list, attributes, viewport );
 
 		// Read from the state's copy of the values, equal to the draw's: flat, where the draw's may show a set through under it
@@ -1414,8 +1680,16 @@ public sealed partial class ShaderDrawer : IDisposable
 		bindings.AttributesEpoch = values.Id;
 		bindings.Structure = values.Structure >= 0 ? values.Structure : values.Structure = StructureOf( attributes );
 		var material = Material;
-		materialObject.BindImmediate( list, ref bound, material, material?.Version ?? 0, bindings );
-		bindings.Attributes = null;
+		try
+		{
+			if ( materialObject.TryBindImmediate( list, material, material?.Version ?? 0, bindings ) ) return true;
+			Fallbacks++;
+			return false;
+		}
+		finally
+		{
+			bindings.Attributes = null;
+		}
 	}
 
 	// Values draws bound in, per list, frame and viewport. Id: values constants were written from; Structure: handles the sets bind.
@@ -1613,9 +1887,13 @@ public sealed partial class ShaderDrawer : IDisposable
 
 	void BindForDispatch( CommandList list, ShaderVariant variant, ShaderAttributes attributes )
 	{
+		RetireStaleVariants();
+		var retired = shaders.IsRetiredFile( variant.Shader );
+		drewRetiredFile |= retired || shaders.IsRetiredFile( Material?.Shader );
 		if ( CheckBindings ) Checks.Check( variant, attributes );
 		if ( MaterialObjects )
 		{
+			if ( retired && !ownsCache ) Cache.NoteRetiredVariantUse();
 			// Found in the cache once a variant: an object with no material is never made again
 			if ( !computeObjects.TryGetValue( variant, out var materialObject ) )
 			{
@@ -1623,14 +1901,7 @@ public sealed partial class ShaderDrawer : IDisposable
 				computeObjects[variant] = materialObject = Cache.Get( key, immediate: true, (Drawer: this, Variant: variant), static ( s, layout ) => s.Drawer.ComputePipeline( s.Variant, layout.Sets ), ownsPipeline: true );
 			}
 
-			// As Objects: while the frame's pass constants have room for it
-			if ( cache.PassSpace >= materialObject.Layout.ImmediateBytes )
-			{
-				BindObject( list, materialObject, attributes, default );
-				return;
-			}
-
-			Fallbacks++;
+			if ( TryBindObject( list, materialObject, attributes, default ) ) return;
 		}
 
 		list.SetPipeline( ComputePipeline( variant, null ) );
@@ -1644,7 +1915,12 @@ public sealed partial class ShaderDrawer : IDisposable
 	/// The compute pipeline a dispatch of <paramref name="variant"/> binds by reflection with (made once), for a caller that
 	/// fills the variant's transient sets itself.
 	/// </summary>
-	internal PipelineHandle ReflectedComputePipeline( ShaderVariant variant ) => ComputePipeline( variant, null );
+	internal PipelineHandle ReflectedComputePipeline( ShaderVariant variant )
+	{
+		RetireStaleVariants();
+		drewRetiredFile |= shaders.IsRetiredFile( variant.Shader );
+		return ComputePipeline( variant, null );
+	}
 
 	/// <summary>A compute pipeline for the reflection path (cached here) or for a material object's sets (the object keeps it).</summary>
 	PipelineHandle ComputePipeline( ShaderVariant variant, BindingLayoutHandle[] sets )
@@ -1752,7 +2028,8 @@ public sealed partial class ShaderDrawer : IDisposable
 			var attributes = ShaderDefaults.MapVertices( variant.VertexInputs, input =>
 				ids && IsInstanceId( input ) ? new VertexAttribute( 0, 2, VertexFormat.UInt, 0 )
 				: layout.Find( input ) is { } field && SameKind( field, input ) ? new VertexAttribute( 0, 0, Signed( field.Format, input ), field.Offset ) : null, defaultBuffer: 1 );
-			info = variant.PipelineInfo( ids ? [new VertexBufferLayout( layout.Stride ), new VertexBufferLayout( 0 ), idsStream] : [new VertexBufferLayout( layout.Stride ), new VertexBufferLayout( 0 )], attributes, colors, depth, samples, depthBias, null );
+			var stream = new VertexBufferLayout( layout.Stride, layout.PerInstance ? VertexStepRate.Instance : VertexStepRate.Vertex );
+			info = variant.PipelineInfo( ids ? [stream, new VertexBufferLayout( 0 ), idsStream] : [stream, new VertexBufferLayout( 0 )], attributes, colors, depth, samples, depthBias, null );
 		}
 
 		info.Topology = topology;
@@ -2128,6 +2405,7 @@ public sealed partial class ShaderDrawer : IDisposable
 	{
 		public ShaderAttributes Attributes;
 		public System.Numerics.Vector4 Viewport;
+		public long NextOffset;
 
 		public override float[] Floats( string attribute ) => Attributes.Get( attribute ) switch
 		{
@@ -2135,6 +2413,16 @@ public sealed partial class ShaderDrawer : IDisposable
 			BindlessTexture bindless => drawer.SlotOf( bindless ),
 			_ => null,
 		};
+
+		public override int PassConstantSize( in ShaderResource resource, ShaderStage stage ) =>
+			resource.Kind == ShaderResourceKind.MaterialConstants ? stage.MaterialBuffer.Size
+				: drawer.Value( resource, Attributes ) is byte[] data ? ConstantBufferSize( stage, resource.Binding, resource.Name, data.Length ) : 0;
+
+		public override bool TryReservePassConstants( long bytes )
+		{
+			NextOffset = bytes == 0 ? 0 : bytes <= int.MaxValue ? drawer.cache.TryAllocatePassConstants( (int)bytes, out _ ) : -1;
+			return NextOffset >= 0;
+		}
 
 		public override Binding Resolve( MaterialLayout layout, int set, int slot, in ShaderResource resource, ShaderStage stage, bool dynamic, out uint dynamicOffset )
 		{
@@ -2174,10 +2462,10 @@ public sealed partial class ShaderDrawer : IDisposable
 
 		Span<byte> Space( int size, out uint offset )
 		{
-			var start = drawer.cache.TryAllocatePassConstants( size, out var data );
-			if ( start < 0 ) throw new InvalidOperationException( "Pass constant region is full" );
+			var start = NextOffset;
+			NextOffset += drawer.cache.AlignedPassSize( size );
 			offset = (uint)start;
-			return data;
+			return drawer.gpu.Map( drawer.cache.PassBuffer ).Slice( (int)start, size );
 		}
 
 		Binding Constants( in ShaderResource resource, ReadOnlySpan<byte> data, int size, bool dynamic )

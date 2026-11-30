@@ -178,10 +178,12 @@ static class StartupLoadProject
 			Step( $"Loading parent package ({parentPackage})" );
 			using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: ParentPackage" ) )
 			{
-				// A parent the launcher lists as a local project (worked on beside this addon) loads from its source, as
-				// InstallAsync does for any registered project, rather than its last published version
-				if ( Project.FindByIdent( parentPackage ) is null && new ProjectList().GetAll().FirstOrDefault( p => string.Equals( p.Config?.FullIdent, parentPackage, StringComparison.OrdinalIgnoreCase ) ) is { } local )
-					Project.AddFromFile( local.ConfigFilePath, active: false );
+				// Match InstallAsync: a registered local project wins for its org/package even with a version suffix.
+				if ( Package.TryParseIdentParts( parentPackage, out var parent ) && Project.FindByIdent( parent.org, parent.package ) is null
+					&& new ProjectList().GetAll().FirstOrDefault( p => Package.TryParseIdentParts( p.Config?.FullIdent, out var local )
+						&& string.Equals( local.org, parent.org, StringComparison.OrdinalIgnoreCase )
+						&& string.Equals( local.package, parent.package, StringComparison.OrdinalIgnoreCase ) ) is { } projectOnDisk )
+					Project.AddFromFile( projectOnDisk.ConfigFilePath, active: false );
 
 				await PackageManager.InstallAsync( new PackageLoadOptions( parentPackage, "tools" ) );
 			}
@@ -321,8 +323,8 @@ static class StartupLoadProject
 		using ( var _ = Bootstrap.StartupTiming?.ScopeTimer( $"Load Project: CompileAllAssets" ) )
 		{
 			Step( "Compiling shaders" );
-			await CompileAllShaders();
-			await GameSlangShaders.StartupAsync();
+			var checkedShaders = await CompileAllShaders();
+			await GameSlangShaders.StartupAsync( checkedShaders );
 
 			Step( "Compiling assets" );
 			await EditorContentBuild.Startup( project );
@@ -382,7 +384,7 @@ static class StartupLoadProject
 	/// At some point we'll figure out how to do resources so they'll compile properly.
 	/// Until then.. this is what we got.
 	/// </summary>
-	static async Task CompileAllShaders()
+	static async Task<IReadOnlySet<string>> CompileAllShaders()
 	{
 		var projectDir = Path.GetFullPath( Project.Current.RootDirectory.FullName );
 
@@ -399,7 +401,8 @@ static class StartupLoadProject
 			.Select( x => (Asset: x, SourcePath: x.GetSourceFile( true )) )
 			.Where( x => !string.IsNullOrEmpty( x.SourcePath ) && Path.GetFullPath( x.SourcePath ).StartsWith( projectDir, StringComparison.OrdinalIgnoreCase ) )
 			.ToArray();
-		if ( gr.Length == 0 ) return;
+		if ( gr.Length == 0 ) return null;
+		var checkedShaders = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 
 		var options = new ShaderCompileOptions();
 		options.ForceRecompile = false;
@@ -416,6 +419,7 @@ static class StartupLoadProject
 
 			ShaderUpgrade.WarnIfLegacy( sourcePath, asset.RelativePath );
 			var result = await ShaderCompile.Compile( sourcePath, asset.RelativePath, options, default );
+			if ( result is { Success: true, Slang: true } ) checkedShaders.Add( Path.GetFullPath( sourcePath ) );
 			if ( result.Success && !result.Skipped )
 			{
 				// Resident shaders may still have combo offsets from before the compiled file was rewritten.
@@ -427,6 +431,7 @@ static class StartupLoadProject
 		{
 			Log.Info( $"Compiling shaders took {sw.Elapsed.TotalSeconds:0.000}s" );
 		}
+		return checkedShaders;
 	}
 
 	/// <summary>

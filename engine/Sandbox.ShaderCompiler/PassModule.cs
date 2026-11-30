@@ -19,6 +19,9 @@ public sealed partial class PassModule
 	/// <summary>Its text.</summary>
 	public string Text { get; }
 
+	/// <summary>The root file's original contents, fingerprinted before any conversion or source generation.</summary>
+	internal string SourceHash { get; set; }
+
 	ShaderDeclaration declaration;
 
 	/// <summary>
@@ -29,6 +32,9 @@ public sealed partial class PassModule
 
 	/// <summary>What its text declares (<see cref="ShaderDeclaration"/>), read once.</summary>
 	public ShaderDeclaration Declaration => declaration ??= ShaderDeclaration.Parse( Text );
+
+	/// <summary>Includes read to determine the module's stages, features and combo declarations.</summary>
+	internal IReadOnlyCollection<string> DeclarationSources { get; }
 
 	/// <summary>Its features (<c>Feature( F_X, 0..1 )</c>), which static combos can follow.</summary>
 	public IReadOnlyList<PassCombo> Features { get; private set; }
@@ -74,10 +80,12 @@ public sealed partial class PassModule
 
 		// Each stage's lines, its includes' with them: what declares its combos, features and entry point
 		var missing = false;
+		var sources = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 		PassPreprocessor.Includer include = ( from, name ) =>
 		{
 			var found = Include( from, name );
 			missing |= found is null;
+			if ( found is { } source ) sources.Add( source.Path );
 			return found;
 		};
 
@@ -170,6 +178,7 @@ public sealed partial class PassModule
 		// D_CS_VERTEX_ANIMATION) comes from the offline compile's record of what this module declared where they were there,
 		// so draws ask for the combos it compiled
 		if ( missing && SlangOutput.Of( Path )?.DeclarationsOf( Text ) is { } declarations ) ReadDeclarations( declarations );
+		DeclarationSources = sources;
 	}
 
 	/// <summary>
@@ -297,11 +306,12 @@ public sealed partial class PassModule
 	/// </summary>
 	public static PassModule FromText( string path, string text, IReadOnlyList<string> searchPaths = null )
 	{
+		var hash = CompileCache.Hash( text );
 		text = ShaderFormat.ModuleText( path, text );
 		// A module written out of a compiled file finds its package's other files as the package's content root found them
 		if ( SlangCompiler.PackageFolders( path ) is { Count: > 0 } package ) searchPaths = [.. searchPaths ?? [], .. package];
 		var appended = SurfaceDeclarations.Append( path, text, searchPaths, out var layout );
-		return new( path, appended, searchPaths ) { SurfaceLayout = layout };
+		return new( path, appended, searchPaths ) { SurfaceLayout = layout, SourceHash = hash };
 	}
 
 	IReadOnlyCollection<string> bindingNames;
@@ -393,6 +403,31 @@ public sealed partial class PassModule
 		}
 
 		return null;
+	}
+
+	/// <summary>
+	/// The inputs that can change material declarations, following every include irrespective of feature values. Includes
+	/// are resolved again so newly added files and changes in which search path wins also invalidate an earlier read.
+	/// </summary>
+	public (string From, string Name, string Path, string Text)[] MaterialSourceInputs()
+	{
+		var inputs = new List<(string From, string Name, string Path, string Text)>();
+		var visited = new HashSet<string>( StringComparer.Ordinal ) { Path };
+		Scan( Path, Text );
+		return inputs.ToArray();
+
+		void Scan( string from, string text )
+		{
+			var here = System.IO.Path.GetDirectoryName( from );
+			foreach ( var original in PassPreprocessor.IncludeNames( text ) )
+			{
+				var name = original.Replace( '\\', '/' );
+				if ( SlangHeaders.Replaced.TryGetValue( name, out var replacement ) ) name = replacement;
+				var included = FindInclude( here, name );
+				inputs.Add( (from, name, included?.Path, included?.Text) );
+				if ( included is { } file && visited.Add( file.Path ) ) Scan( file.Path, file.Text );
+			}
+		}
 	}
 
 	/// <summary>
@@ -661,6 +696,9 @@ public sealed partial class PassModule
 	/// </summary>
 	public bool Allows( StageKind stage, IReadOnlyDictionary<string, int> values ) => Allows( rules, stage, values );
 
+	internal IReadOnlyList<(string Kind, string[] Arguments)> DynamicRules( StageKind stage )
+		=> rules.TryGetValue( stage, out var list ) ? list : [];
+
 	/// <summary>
 	/// Whether a stage's <c>StaticComboRule</c>s allow these combo values, as <see cref="Allows(StageKind, IReadOnlyDictionary{string, int})"/> reads its dynamic ones:
 	/// tools_wireframe's <c>Allow1( S_MODE_DEPTH, S_TRANSLUCENT )</c> leaves a translucent material's depth pass opaque.
@@ -784,6 +822,13 @@ public sealed partial class PassModule
 
 	[GeneratedRegex( @"^[ \t]*Mode\(\s*(?<name>\w+)\s*(?:,(?<args>[^)]*))?\)\s*;", RegexOptions.Multiline )]
 	private static partial Regex ModeLine();
+
+	[GeneratedRegex( @"^[ \t]*//[ \t]*MODES:[ \t]*(?<name>\w+)[ \t]*\((?<args>[^)]*)\)", RegexOptions.Multiline )]
+	private static partial Regex LegacyModeLine();
+
+	/// <summary>Modes from the legacy module converter's source comments.</summary>
+	internal static IReadOnlyList<(string Name, string[] Arguments)> LegacyModes( string text ) =>
+		LegacyModeLine().Matches( text ).Select( m => (m.Groups["name"].Value, m.Groups["args"].Value.Split( ',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries )) ).ToArray();
 
 	[GeneratedRegex( @"^\s*ExpandPrimitives\(\s*(?<from>\w+)\s*,\s*(?<vertices>\d+)\s*,\s*(?<topology>\w+)\s*\)\s*;" )]
 	private static partial Regex ExpansionLine();

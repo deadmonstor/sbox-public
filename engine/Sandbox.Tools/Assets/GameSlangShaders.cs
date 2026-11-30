@@ -70,10 +70,10 @@ internal static class GameSlangShaders
 	}
 
 	/// <summary>As the project loads: its Slang compiled, and what its surfaces' classes are made from noted.</summary>
-	internal static async Task StartupAsync()
+	internal static async Task StartupAsync( IReadOnlySet<string> checkedShaders )
 	{
 		OfflineShaders.GameWarning ??= message => Log.Warning( message );
-		await CompileAsync();
+		await CompileAsync( alreadyChecked: checkedShaders );
 		await DescribeAsync( recompile: false );
 	}
 
@@ -90,7 +90,7 @@ internal static class GameSlangShaders
 	}
 
 	/// <summary>Compile every active project's Slang shaders whose offline compile is missing or out of date; how many failed.</summary>
-	internal static async Task<int> CompileAsync( CancellationToken cancel = default )
+	internal static async Task<int> CompileAsync( CancellationToken cancel = default, IReadOnlySet<string> alreadyChecked = null )
 	{
 		UseProjectContentRoots();
 		var failed = 0;
@@ -100,8 +100,10 @@ internal static class GameSlangShaders
 			failed = 0;
 			foreach ( var folder in Folders() )
 			{
-				failed += await Task.Run( () => OfflineShaders.CompileGameShadersAsync( GameFolder, folder, Report, cancel ), cancel );
+				failed += await Task.Run( () => OfflineShaders.CompileGameShadersAsync( GameFolder, folder, Report, cancel, alreadyChecked ), cancel );
 			}
+			// A source changed during this pass: no result from startup says it is still current.
+			alreadyChecked = null;
 		}
 		while ( again && !cancel.IsCancellationRequested );
 

@@ -184,15 +184,17 @@ internal sealed partial class BackendContext
 		// Buckets split by the materials' features where a pixel stage reads them, each drawn with a pipeline specialised for them
 		var depthOnly = pass.Pass.Pixel is null;
 		var features = depthOnly ? null : program.Features( material );
-		for ( int i = openBucket; i < gpuDrivenBucketCount; i++ )
+		var hash = HashCode.Combine( System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode( pass ), key, noColor, state,
+			System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode( features ), stencil, skinned, System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode( own ) );
+		var head = bucketHeads.GetValueOrDefault( hash, -1 );
+		for ( var i = head; i >= openBucket; i = gpuDrivenBuckets[i].SameHash )
 		{
 			var bucket = gpuDrivenBuckets[i];
 			if ( ReferenceEquals( bucket.Surface, pass ) && bucket.AttributesKey == key && bucket.NoColor == noColor && bucket.SurfaceState == state && ReferenceEquals( bucket.SurfaceFeatures, features )
 				&& bucket.Stencil == stencil && bucket.Skinned == skinned && ReferenceEquals( bucket.Own, own ) ) return bucket;
 		}
 
-		if ( gpuDrivenBucketCount == gpuDrivenBuckets.Count ) gpuDrivenBuckets.Add( new GpuDrivenBucket() );
-		var made = gpuDrivenBuckets[gpuDrivenBucketCount++];
+		var made = NewBucket( hash, head );
 		made.Variant = null;
 		made.Material = null;
 		made.Classic = null;
@@ -214,7 +216,7 @@ internal sealed partial class BackendContext
 		made.Own = own;
 		made.Fragments = 0;
 		made.MeshletChunks32 = made.MeshletChunks16 = 0;
-		made.LargestIndices = 0;
+		made.LargeFragments = 0;
 		return made;
 	}
 
@@ -251,6 +253,7 @@ internal sealed partial class BackendContext
 	/// drew, each with its depth already written.
 	/// </summary>
 	bool surfaceDepthFromIds;
+	bool surfaceDepthUncertain;
 
 	/// <summary>
 	/// A surface bucket's pipeline (vertices pulled, so no vertex layout) and sets 0 and 1, bound by name from this
@@ -268,7 +271,7 @@ internal sealed partial class BackendContext
 		// equal, keeping early depth testing. The prepass's coverage is then the cut-out's, with visibility or without: colour's
 		// own alpha to coverage covered a few more edge samples than the prepass's (multisampled)
 		var biasedCutout = bucket.SurfaceState.AlphaTest && SurfaceProgram.HasDepthBias( bucket.SurfaceState );
-		var depthEqual = (surfaceDepthFromIds && !biasedCutout || ((DepthDrawnFirst || CutoutsDepthDrawnFirst && bucket.SurfaceState.AlphaTest && !SurfaceProgram.HasDepthBias( bucket.SurfaceState )) && BackendDevice.ColourAfterDepthDrawn)) && !ids && color != Format.Unknown && !bucket.NoColor && !bucket.IdsShader
+		var depthEqual = !surfaceDepthUncertain && (surfaceDepthFromIds && !biasedCutout || ((DepthDrawnFirst || CutoutsDepthDrawnFirst && bucket.SurfaceState.AlphaTest && !biasedCutout) && BackendDevice.ColourAfterDepthDrawn)) && !ids && color != Format.Unknown && !bucket.NoColor && !bucket.IdsShader
 			&& bucket.SurfaceState.DepthWrite && !bucket.SurfaceState.DrawsTranslucent;
 		var vertexConstants = SurfaceConstants( pass.Pass.Vertex, out var vertexKey, gpuDriven: true );
 		ulong pixelKey = 0;
@@ -362,8 +365,8 @@ internal sealed partial class BackendContext
 
 		// The same values as the last bind (nearly always): the same array, so a bind doesn't allocate; values this stage
 		// had before (draws that alternate fading) the array made for them then
-		if ( info.LastConstants is not null && info.LastConstantsKey == key ) return info.LastConstants;
-		if ( info.Made.TryGetValue( key, out var made ) )
+		if ( info.LastConstantsKey == key && Matches( info.LastConstants, values ) ) return info.LastConstants;
+		if ( info.Made.TryGetValue( key, out var made ) && Matches( made, values ) )
 		{
 			(info.LastConstants, info.LastConstantsKey) = (made, key);
 			return made;
@@ -380,6 +383,14 @@ internal sealed partial class BackendContext
 		// What programs compiled later make their parts ahead with
 		for ( int i = 0; i < values.Length; i++ ) device.Surfaces.SpecializationLookedUp( stage.Specializations[i].Attribute, values[i] );
 		return constants;
+	}
+
+	static bool Matches( SpecializationConstant[] constants, ReadOnlySpan<int> values )
+	{
+		if ( constants is null ) return false;
+		for ( int i = 0; i < values.Length; i++ )
+			if ( constants[i].Value != (uint)values[i] ) return false;
+		return true;
 	}
 
 	/// <summary>
@@ -595,14 +606,20 @@ internal sealed partial class BackendContext
 
 			case BindingKind.ConstantBuffer:
 				{
-					var data = Lookup( token ) as byte[];
+					var value = Lookup( token );
+					SceneBindingChecks?.CheckSurface( stage, b, value, scene: true );
+					var data = value as byte[];
 					var size = (Math.Max( data?.Length ?? 0, b.Size ) + 15) & ~15;
 					if ( size == 0 ) return Binding.Uniform( b.Binding, defaults.Uniform, 0, ShaderDefaults.UniformSize );
 					return SurfaceConstantBuffer( token, data, size, b.Binding );
 				}
 
 			case BindingKind.Buffer:
-				return Lookup( token ) is GpuBuffer { Resource: BackendBuffer { Live: true } buffer } ? Binding.Storage( b.Binding, buffer.Handle ) : Binding.Storage( b.Binding, defaults.Storage );
+				{
+					var value = Lookup( token );
+					SceneBindingChecks?.CheckSurface( stage, b, value, scene: true );
+					return value is GpuBuffer { Resource: BackendBuffer { Live: true } buffer } ? Binding.Storage( b.Binding, buffer.Handle ) : Binding.Storage( b.Binding, defaults.Storage );
+				}
 
 			case BindingKind.Sampler:
 				return Binding.SamplerState( b.Binding, sampler );
@@ -621,14 +638,17 @@ internal sealed partial class BackendContext
 						_ => TextureDimension.Texture2D,
 					};
 
-					if ( Lookup( token ) is not BackendTexture { IsValid: true } texture || texture.Dimension != expected || texture.Samples > 1 || SampledLayoutOf( texture ) != ImageLayout.ShaderRead )
+					var value = Lookup( token );
+					var mip = value as TextureMip;
+					var sampled = mip?.Texture ?? value;
+					SceneBindingChecks?.CheckSurface( stage, b, sampled, scene: true );
+					if ( sampled is not BackendTexture { IsValid: true } texture || texture.Dimension != expected || texture.Samples > 1 || SampledLayoutOf( texture ) != ImageLayout.ShaderRead )
 					{
-						if ( Lookup( token ) is BackendTexture { IsValid: true } wrong && (wrong.Dimension != expected || wrong.Samples > 1) ) BindingChecks.WrongShape( b.Name, expected, false, wrong );
 						return Binding.Sampled( b.Binding, defaults.Texture( Dimension( b.Shape ) ) );
 					}
 
 					var srgb = (b.Annotations?.SrgbRead ?? false) && Gpu.InfoOf( texture.Handle ).Format.HasSrgb();
-					return Binding.Sampled( b.Binding, texture.Handle, srgb );
+					return mip is null ? Binding.Sampled( b.Binding, texture.Handle, srgb ) : Binding.Sampled( b.Binding, MipView( texture, mip.Mip, srgb ) );
 				}
 		}
 	}
@@ -691,7 +711,7 @@ internal sealed partial class BackendContext
 		}
 
 		var layout = GlobalLayouts.GetValue( globals, static g => new SurfaceGlobalsLayout( g ) );
-		if ( !globalsWritten.TryGetValue( layout, out var written ) ) globalsWritten[layout] = written = new GlobalsWritten( size );
+		var written = globalsWritten.GetValue( layout, static l => new GlobalsWritten( l.Defaults.Length ) );
 		var session = recording.Started;
 		var cache = device.MaterialCache;
 		var layerNames = device.MaterialObjects ? cache.LayerNames : -2;
@@ -700,12 +720,11 @@ internal sealed partial class BackendContext
 			// Which members an object's attributes can set, as of the cache's layer names (without material objects, which
 			// keep them, any)
 			written.Layered ??= new bool[layout.Bound.Length];
-			written.AnyLayered = false;
 			for ( int a = 0; a < layout.Bound.Length; a++ )
 			{
 				written.Layered[a] = globals.Members[layout.Bound[a]].Attribute != "UncompressedTangentFrame" && (layerNames == -2 || cache.IsLayerName( layout.Tokens[a].Value ));
-				written.AnyLayered |= written.Layered[a];
 			}
+			written.Values = new SurfaceGlobalsValues( layout, globals, written.Layered );
 
 			(written.LayerNames, written.PassEpoch) = (layerNames, -1);
 		}
@@ -737,36 +756,18 @@ internal sealed partial class BackendContext
 			}
 
 			(written.PassEpoch, written.PassSession, written.Tangent) = (passEpoch, session, uncompressedTangentFrame);
+			written.UploadRevision++;
 		}
 
-		// The members an object's attributes can set, over the pass state's block
-		var data = written.PassBlock.AsSpan( 0, size );
-		if ( written.AnyLayered )
+		// Compare only the effective values of reflected layer-bound members, never the entire pass block.
+		var values = written.Values;
+		for ( int a = 0; a < values.Members.Length; a++ )
 		{
-			data = written.Scratch.AsSpan( 0, size );
-			written.PassBlock.AsSpan( 0, size ).CopyTo( data );
-			for ( int a = 0; a < layout.Bound.Length; a++ )
-			{
-				if ( !written.Layered[a] ) continue;
-				var count = Components( Lookup( layout.Tokens[a] ), value );
-				if ( count > 0 ) SurfaceGlobalsLayout.Write( data, globals.Members[layout.Bound[a]], value[..count] );
-			}
+			var count = Components( Lookup( layout.Tokens[values.Members[a]] ), value );
+			values.Set( a, value[..count] );
 		}
 
-		// The same block as one of this layout's last few uploads in this list (objects lit by lightmap and by probe take
-		// turns): bound again
-		for ( int k = 0; k < GlobalsWritten.Kept; k++ )
-		{
-			if ( written.Sessions[k] == session && data.SequenceEqual( written.Uploaded[k].AsSpan( 0, size ) ) ) return Binding.Uniform( binding, written.Buffers[k], written.Offsets[k], size );
-		}
-
-		var allocation = List.AllocateUpload( size, Gpu.Capabilities.UniformAlignment );
-		data.CopyTo( allocation.Data );
-		var next = written.Next;
-		written.Next = (next + 1) % GlobalsWritten.Kept;
-		data.CopyTo( written.Uploaded[next] );
-		(written.Sessions[next], written.Buffers[next], written.Offsets[next]) = (session, allocation.Buffer, allocation.Offset);
-		return Binding.Uniform( binding, allocation.Buffer, allocation.Offset, size );
+		return values.Bind( List, Gpu.Capabilities.UniformAlignment, binding, written.UploadRevision, written.PassBlock );
 	}
 
 	/// <summary>
@@ -775,23 +776,86 @@ internal sealed partial class BackendContext
 	/// </summary>
 	sealed class GlobalsWritten( int size )
 	{
-		public const int Kept = 4;
-		public readonly byte[] PassBlock = new byte[size], Scratch = new byte[size];
+		public readonly byte[] PassBlock = new byte[size];
+		public SurfaceGlobalsValues Values;
 		public bool[] Layered;
 		public int LayerNames = -1;
-		public bool AnyLayered;
 		public long PassEpoch = -1, PassSession = -1;
 		public bool Tangent;
 
-		/// <summary>By upload kept: the list's session it's in, where, and what it holds; the next to replace.</summary>
-		public readonly long[] Sessions = [-1, -1, -1, -1];
-		public readonly BufferHandle[] Buffers = new BufferHandle[Kept];
-		public readonly long[] Offsets = new long[Kept];
-		public readonly byte[][] Uploaded = [new byte[size], new byte[size], new byte[size], new byte[size]];
-		public int Next;
+		public long UploadRevision;
 	}
 
-	readonly Dictionary<SurfaceGlobalsLayout, GlobalsWritten> globalsWritten = new( ReferenceEqualityComparer.Instance );
+	// Compact effective-byte keys for the members supplied by a draw. Defaults and values of the rest of the block
+	// are identified by the caller's base revision; all retained offsets belong to its current recording.
+	internal sealed class SurfaceGlobalsValues
+	{
+		public readonly int[] Members;
+		readonly GlobalMember[] fields;
+		readonly int[] ends;
+		readonly byte[] defaults, values;
+		readonly (long Revision, byte[] Bytes, BufferHandle Buffer, long Offset)[] uploads = new (long, byte[], BufferHandle, long)[4];
+		int next;
+
+		public SurfaceGlobalsValues( SurfaceGlobalsLayout layout, GlobalConstants globals, bool[] include = null )
+		{
+			var count = layout.Bound.Length;
+			if ( include is not null )
+			{
+				count = 0;
+				foreach ( var included in include )
+					if ( included ) count++;
+			}
+			Members = new int[count];
+			for ( int a = 0, i = 0; a < layout.Bound.Length; a++ )
+				if ( include is null || include[a] ) Members[i++] = a;
+			fields = new GlobalMember[Members.Length];
+			ends = new int[Members.Length + 1];
+			for ( int i = 0; i < Members.Length; i++ )
+			{
+				var field = fields[i] = globals.Members[layout.Bound[Members[i]]];
+				ends[i + 1] = ends[i] + Math.Clamp( layout.Defaults.Length - field.Offset, 0, field.Components * sizeof( float ) );
+			}
+
+			defaults = new byte[ends[^1]];
+			values = new byte[defaults.Length];
+			for ( int i = 0; i < fields.Length; i++ )
+			{
+				var width = ends[i + 1] - ends[i];
+				if ( width != 0 ) layout.Defaults.AsSpan( fields[i].Offset, width ).CopyTo( defaults.AsSpan( ends[i] ) );
+			}
+		}
+
+		public void Set( int i, ReadOnlySpan<float> value )
+		{
+			var range = ends[i]..ends[i + 1];
+			var target = values.AsSpan( range );
+			defaults.AsSpan( range ).CopyTo( target );
+			SurfaceGlobalsLayout.Write( target, 0, fields[i].Kind, fields[i].Components, value );
+		}
+
+		public Binding Bind( CommandList list, int alignment, int binding, long revision, ReadOnlySpan<byte> baseBlock )
+		{
+			foreach ( ref readonly var held in uploads.AsSpan() )
+			{
+				if ( held.Buffer.IsValid && held.Revision == revision && values.AsSpan().SequenceEqual( held.Bytes ) )
+					return Binding.Uniform( binding, held.Buffer, held.Offset, baseBlock.Length );
+			}
+
+			var allocation = list.AllocateUpload( baseBlock.Length, alignment );
+			baseBlock.CopyTo( allocation.Data );
+			for ( int i = 0; i < fields.Length; i++ )
+				if ( ends[i + 1] != ends[i] ) values.AsSpan( ends[i]..ends[i + 1] ).CopyTo( allocation.Data[fields[i].Offset..] );
+			ref var made = ref uploads[next];
+			var bytes = made.Bytes ?? new byte[values.Length];
+			values.CopyTo( bytes, 0 );
+			made = (revision, bytes, allocation.Buffer, allocation.Offset);
+			next = (next + 1) % uploads.Length;
+			return Binding.Uniform( binding, allocation.Buffer, allocation.Offset, baseBlock.Length );
+		}
+	}
+
+	readonly ConditionalWeakTable<SurfaceGlobalsLayout, GlobalsWritten> globalsWritten = new();
 
 	internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<GlobalConstants, SurfaceGlobalsLayout> GlobalLayouts = new();
 
@@ -830,11 +894,14 @@ internal sealed partial class BackendContext
 		}
 
 		public static void Write( Span<byte> data, GlobalMember member, ReadOnlySpan<float> value )
+			=> Write( data, member.Offset, member.Kind, member.Components, value );
+
+		public static void Write( Span<byte> data, int offset, ScalarKind kind, int components, ReadOnlySpan<float> value )
 		{
-			for ( int i = 0; i < member.Components && i < value.Length && member.Offset + i * 4 + 4 <= data.Length; i++ )
+			for ( int i = 0; i < components && i < value.Length && offset + i * 4 + 4 <= data.Length; i++ )
 			{
-				var target = data[(member.Offset + i * 4)..];
-				switch ( member.Kind )
+				var target = data[(offset + i * 4)..];
+				switch ( kind )
 				{
 					case ScalarKind.Float:
 						BinaryPrimitives.WriteSingleLittleEndian( target, value[i] );

@@ -433,7 +433,7 @@ internal static class ContentCompilerHost
 	/// <summary>
 	/// A special dependency of the build job this thread compiles for, which its report gets in place of the input
 	/// <paramref name="covers"/>: the build then checks the source against the fingerprint
-	/// (<see cref="Fingerprint(string)"/>), not the file's bytes. Nothing outside a build job, where the input stays.
+	/// <see cref="Fingerprint"/> during the fingerprint query.
 	/// </summary>
 	internal static void AddSpecialDependency( string covers, string compiler, uint data, string name, uint fingerprint )
 		=> CurrentJob?.Special.Enqueue( (covers, $"special\t{compiler}\t{data}\t{fingerprint:x8}\t{name}") );
@@ -587,18 +587,22 @@ internal static class ContentCompilerHost
 	/// "types", each source type managed code takes part in (see <see cref="AssetSystem.ManagedCompilerTypes()"/>), or
 	/// "fingerprints" of the special dependencies given.
 	/// </summary>
-	internal static IReadOnlyList<string> Answer( string mode, IEnumerable<string> input ) => mode == "types"
-		? (EditorTypeLibrary is not null ? AssetSystem.ManagedCompilerTypes() : AssetSystem.ManagedCompilerTypes( deferredCompilerAssemblies )).ToList()
-		: input.Select( Fingerprint ).ToList();
+	internal static IReadOnlyList<string> Answer( string mode, IEnumerable<string> input )
+	{
+		if ( mode == "types" ) return (EditorTypeLibrary is not null ? AssetSystem.ManagedCompilerTypes() : AssetSystem.ManagedCompilerTypes( deferredCompilerAssemblies )).ToList();
+
+		var shaders = new SlangMaterialCompiler.ShaderFingerprintBatch();
+		return input.Select( line => Fingerprint( line, shaders ) ).ToList();
+	}
 
 	/// <summary>
 	/// "compiler \t userdata \t name" to its current fingerprint in hex, or "-" if it can't be calculated here.
 	/// </summary>
-	static string Fingerprint( string line )
+	static string Fingerprint( string line, SlangMaterialCompiler.ShaderFingerprintBatch shaders )
 	{
 		var parts = line.Split( '\t' );
 		if ( parts.Length != 3 || !uint.TryParse( parts[1], out var data ) ) return "-";
-		if ( parts[0] == SlangMaterialCompiler.ShaderSpecial ) return SlangMaterialCompiler.ShaderFingerprint( data, parts[2] )?.ToString( "x8" ) ?? "-";
+		if ( parts[0] == SlangMaterialCompiler.ShaderSpecial ) return shaders.Get( parts[2] )?.ToString( "x8" ) ?? "-";
 
 		var fingerprint = IResourceCompilerSystem.SpecialDependencyFingerprint( parts[0], parts[2], data );
 		return fingerprint < 0 ? "-" : ((uint)fingerprint).ToString( "x8" );

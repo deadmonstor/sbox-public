@@ -18,28 +18,107 @@ public sealed partial class PassModules : IShaderModules
 	readonly BackendDevice device;
 	// Each source path's module (null for none) as of its file's time, when that was last looked at, and the shader files'
 	// generation then (ShaderLibrary.FilesGeneration): a shader file written since is looked at again at once
-	readonly Dictionary<string, (DateTime Time, long Checked, long Generation, PassModule Module)> modules = new( StringComparer.OrdinalIgnoreCase );
+	readonly Dictionary<string, (DateTime Time, long Checked, long Generation, long Revision, PassModule Module)> modules = new( StringComparer.OrdinalIgnoreCase );
 
 	// Each compiled path's module source path, worked out once (draws look their module up every frame); one worked out while
 	// no source was there is a guess, kept with the shader files' generation it was made in and worked out again once that moves
 	readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Path, long Guessed)> slangPaths = new( StringComparer.OrdinalIgnoreCase );
 
-	/// <summary>
-	/// The shader files' generation (<see cref="ShaderLibrary.FilesGeneration"/>): moves when one is written. The first to see
-	/// it move tells the compiler (<see cref="SlangCompiler.SourceChanged"/>), so its caches look at the files again rather
-	/// than trusting a look from under a second ago (an include that wasn't there).
-	/// </summary>
-	long FilesGeneration
+	long FilesGeneration => device.Shaders?.FilesGeneration ?? 0;
+
+	sealed class WatchedSource
 	{
-		get
+		public long Revision;
+		public readonly HashSet<WatchedSource> Readers = new();
+	}
+
+	readonly object sourceGate = new();
+	readonly Dictionary<string, WatchedSource> sourcePaths = new( StringComparer.OrdinalIgnoreCase );
+	readonly System.Runtime.CompilerServices.ConditionalWeakTable<ShaderFile, WatchedSource> shaderSources = new();
+	long sourceRevision;
+
+	long retirementRevision;
+	internal long RetirementRevision => System.Threading.Volatile.Read( ref retirementRevision );
+
+	WatchedSource SourceOf( string path )
+	{
+		path = Path.GetFullPath( path );
+		if ( !sourcePaths.TryGetValue( path, out var found ) ) sourcePaths.Add( path, found = new() );
+		return found;
+	}
+
+	/// <inheritdoc/>
+	public void SourceWritten( string path )
+	{
+		SlangCompiler.SourceChanged();
+		lock ( sourceGate )
 		{
-			var generation = device.Shaders?.FilesGeneration ?? 0;
-			if ( System.Threading.Interlocked.Exchange( ref seenGeneration, generation ) != generation ) SlangCompiler.SourceChanged();
-			return generation;
+			var source = SourceOf( path );
+			System.Threading.Volatile.Write( ref source.Revision, ++sourceRevision );
+			foreach ( var reader in source.Readers ) System.Threading.Volatile.Write( ref reader.Revision, sourceRevision );
+		}
+		// A module which is never drawn again must not retain its old stages until the next lookup.
+		lock ( modules )
+		{
+			foreach ( var (name, entry) in modules )
+				if ( entry.Module is { } module && !Current( module ) ) modules.Remove( name );
+		}
+		lock ( embedded )
+		{
+			foreach ( var (shader, box) in embedded )
+				if ( box.Value is { } module && !Current( module ) ) embedded.Remove( shader );
+		}
+		System.Threading.Interlocked.Increment( ref retirementRevision );
+	}
+
+	/// <inheritdoc/>
+	public long RevisionOf( ShaderFile shader ) =>
+		shader is not null && shaderSources.TryGetValue( shader, out var source ) ? System.Threading.Volatile.Read( ref source.Revision ) : 0;
+
+	sealed class ModuleRead( WatchedSource source, long revision, long snapshot )
+	{
+		public WatchedSource Source { get; } = source;
+		public long Revision { get; } = revision;
+		public long Snapshot { get; } = snapshot;
+		public bool Current => Revision == System.Threading.Volatile.Read( ref Source.Revision );
+	}
+
+	readonly System.Runtime.CompilerServices.ConditionalWeakTable<PassModule, ModuleRead> moduleReads = new();
+
+	void Track( ModuleRead read, IEnumerable<string> paths )
+	{
+		lock ( sourceGate )
+		{
+			foreach ( var path in paths )
+			{
+				var dependency = SourceOf( path );
+				dependency.Readers.Add( read.Source );
+				// The source could have changed before the first compile told us it read this include.
+				if ( dependency.Revision > read.Snapshot && dependency.Revision > read.Source.Revision )
+				{
+					System.Threading.Volatile.Write( ref read.Source.Revision, dependency.Revision );
+					System.Threading.Interlocked.Increment( ref retirementRevision );
+				}
+			}
 		}
 	}
 
-	long seenGeneration;
+	ModuleRead Reading( string path )
+	{
+		lock ( sourceGate )
+		{
+			var source = SourceOf( path );
+			return new( source, source.Revision, sourceRevision );
+		}
+	}
+
+	bool Current( PassModule module ) => !moduleReads.TryGetValue( module, out var read ) || read.Current;
+
+	void TrackShader( ShaderFile shader, PassModule module )
+	{
+		if ( module is not null && moduleReads.TryGetValue( module, out var read ) )
+			shaderSources.AddOrUpdate( shader, read.Source );
+	}
 
 	string SlangPathOf( string compiledPath )
 	{
@@ -63,27 +142,23 @@ public sealed partial class PassModules : IShaderModules
 		slangPaths[compiledPath] = (path, File.Exists( path ) ? -1 : generation);
 		return path;
 	}
-	readonly Dictionary<string, (ModuleStage Stage, IReadOnlyList<SpecializationSlot> Slots, (int Resource, Annotations Annotations)[] FeatureSamplers)> stages = new( StringComparer.Ordinal );
+	readonly object stageGate = new();
+	readonly HashSet<Task<CompiledPassStage>> inFlight = new();
 
-	/// <summary>Stages whose samplers a material's features choose (<see cref="WithFeatureSamplers"/>), by stage key and those features' values.</summary>
-	readonly Dictionary<string, ModuleStage> featured = new( StringComparer.Ordinal );
+	/// <summary>Copies of a stage keyed by the sampler descriptions its features actually selected.</summary>
+	readonly System.Runtime.CompilerServices.ConditionalWeakTable<ModuleStage, List<SamplerChoice>> featured = new();
+	sealed record SamplerChoice( SamplerInfo[] Samplers, ModuleStage Stage, string Key );
 	readonly HashSet<string> reported = new( StringComparer.Ordinal );
-	// Stages that didn't compile, with the shader files' generation their compile started in: a file written since (the
-	// .slang or .slangh one imported or included and didn't find) makes them compile again when next asked for
-	readonly Dictionary<string, (ShaderCompileException Error, long Generation)> failed = new( StringComparer.Ordinal );
+	// Failed stages retry after a shader write; each module generation owns its attempts and compiled stages.
 
-	/// <summary>Why the stage at <paramref name="key"/> didn't compile, if it didn't since the last shader file write; under the stages lock.</summary>
-	ShaderCompileException Failure( string key )
+	/// <summary>Why this stage failed since the last source write; under the stage lock.</summary>
+	ShaderCompileException Failure( ModuleIdentity identity, string key )
 	{
-		if ( !failed.TryGetValue( key, out var known ) ) return null;
+		if ( !identity.Failed.TryGetValue( key, out var known ) ) return null;
 		if ( known.Generation == FilesGeneration ) return known.Error;
-		failed.Remove( key );
+		identity.Failed.Remove( key );
 		return null;
 	}
-	readonly Dictionary<string, Task<CompiledPassStage>> running = new( StringComparer.Ordinal );
-
-	// The shader files' generation each running stage started in
-	readonly Dictionary<string, long> runningSince = new( StringComparer.Ordinal );
 	SlangCompiler compiler;
 
 	internal PassModules( BackendDevice device )
@@ -160,7 +235,7 @@ public sealed partial class PassModules : IShaderModules
 		get
 		{
 			int count;
-			lock ( stages ) count = running.Values.Count( t => !t.IsCompleted && !(mountOnly.TryGetValue( t, out var p ) && !p.Urgent) );
+			lock ( stageGate ) count = inFlight.Count( t => !t.IsCompleted && !(mountOnly.TryGetValue( t, out var p ) && !p.Urgent) );
 			return count + (prewarming is { IsCompleted: false } ? 1 : 0);
 		}
 	}
@@ -206,6 +281,7 @@ public sealed partial class PassModules : IShaderModules
 			{
 				CacheFolder = CacheFolder ?? Path.Combine( game, ".source2", "borealispasses" ),
 				UseOffline = UseOffline,
+				RecordHeader = (RecordDefinitionsHash.HeaderLf, RecordDefinitionsHash.HeaderCrlf),
 				// A module made from a package shader's embedded source never has a _c: told as such
 				Compiled = compile => RuntimeShaderCompiles.Record( compile.Cause == RuntimeCompileCause.NoCompiled && IsEmbedded( compile.Path ) ? compile with { Cause = RuntimeCompileCause.EmbeddedSource } : compile, Info ),
 				Warning = message => Info?.Invoke( $"Borealis.Gpu: {message}" ),
@@ -226,13 +302,8 @@ public sealed partial class PassModules : IShaderModules
 		return System.Threading.Tasks.Task.Run( () =>
 		{
 			using var zone = Zones.PassModulesRead.Start();
-			foreach ( var file in WarmSources( core ) )
-			{
-				ModuleBeside( Path.ChangeExtension( file, ".shader_c" ) );
-
-				// Its offline compile too (a megabyte or more, read and indexed once): the first draw of its shader reads stages from it
-				if ( UseOffline ) SlangOutput.At( SlangOutput.PathOf( file ) );
-			}
+			// Prewarm queues the observed startup stages. Everything else opens its archive only if it draws.
+			foreach ( var file in WarmSources( core ) ) ModuleBeside( Path.ChangeExtension( file, ".shader_c" ) );
 		} );
 	}
 
@@ -245,7 +316,9 @@ public sealed partial class PassModules : IShaderModules
 	/// </summary>
 	public PassModule ModuleOf( ShaderFile shader )
 	{
-		return shader.Outdated is not null ? EmbeddedModule( shader ) : ModuleBeside( shader.Name );
+		var module = shader.Outdated is not null ? EmbeddedModule( shader ) : ModuleBeside( shader.Name );
+		TrackShader( shader, module );
+		return module;
 	}
 
 	/// <summary>The pass module of a compiled file's path (the Slang <c>x.shader</c> for <c>x.shader_c</c>), or null.</summary>
@@ -254,10 +327,11 @@ public sealed partial class PassModules : IShaderModules
 		// Read before looking: a file written after this moves it, and what's kept with it is looked at again
 		var generation = FilesGeneration;
 		var path = SlangPathOf( compiledPath );
+		var read = Reading( path );
 		var now = Environment.TickCount64;
 		lock ( modules )
 		{
-			if ( modules.TryGetValue( path, out var known ) && now - known.Checked < 1000 && known.Generation == generation ) return known.Module;
+			if ( modules.TryGetValue( path, out var known ) && known.Revision == read.Revision && now - known.Checked < 1000 && known.Generation == generation ) return known.Module;
 		}
 
 		var info = new FileInfo( path );
@@ -265,13 +339,12 @@ public sealed partial class PassModules : IShaderModules
 		{
 			if ( !info.Exists )
 			{
-				modules[path] = (default, now, generation, null);
+				if ( read.Current ) modules[path] = (default, now, generation, read.Revision, null);
 				return null;
 			}
 
-			// Unchanged by its time; a file that was no module is read again once a shader file was written whatever its time
-			// says (an editor that keeps the time of a file it fills in)
-			if ( modules.TryGetValue( path, out var known ) && known.Time == info.LastWriteTimeUtc && (known.Module is not null || known.Generation == generation) )
+			// Only reuse its parsed declarations if neither the source nor its known includes changed.
+			if ( modules.TryGetValue( path, out var known ) && known.Revision == read.Revision && known.Time == info.LastWriteTimeUtc && (known.Module is not null || known.Generation == generation) )
 			{
 				modules[path] = known with { Checked = now, Generation = generation };
 				return known.Module;
@@ -281,9 +354,11 @@ public sealed partial class PassModules : IShaderModules
 		// Read outside the lock: a worker reading ahead (Warm) holds no one up. A VFX .shader is the module it converts to;
 		// one the converter refuses has none, and says why once
 		string text;
+		string original = null;
 		try
 		{
-			text = ShaderFormat.ModuleText( info.FullName, File.ReadAllText( path ) );
+			original = File.ReadAllText( path );
+			text = ShaderFormat.ModuleText( info.FullName, original );
 		}
 		catch ( ShaderCompileException e )
 		{
@@ -296,7 +371,20 @@ public sealed partial class PassModules : IShaderModules
 		var module = ShaderDeclaration.KindOf( text ) == ShaderModuleKind.Pass ? Kept( PassModule.FromText( info.FullName, text, IncludeFolders() ) ) : null;
 		ReportNotes( Path.GetFileName( path ), text );
 		module?.ReadDerived();
-		lock ( modules ) modules[path] = (info.LastWriteTimeUtc, now, generation, module);
+		if ( module is not null )
+		{
+			module.SourceHash = CompileCache.Hash( original );
+			moduleReads.Add( module, read );
+			IdentityOf( module ).Read = read;
+			Track( read, module.DeclarationSources );
+		}
+
+		lock ( modules )
+		{
+			if ( !read.Current ) return module;
+			if ( modules.TryGetValue( path, out var known ) && known.Revision == read.Revision && known.Time == info.LastWriteTimeUtc && known.Module is not null ) return known.Module;
+			modules[path] = (info.LastWriteTimeUtc, now, generation, read.Revision, module);
+		}
 		return module;
 	}
 
@@ -336,7 +424,7 @@ public sealed partial class PassModules : IShaderModules
 		}
 
 		// Its BoolAttribute declarations (ReadsSunShadowsOffSurfaces), which compiled combos would otherwise carry
-		return ShaderFile.FromModule( compiledPath, modes, features, programs, () =>
+		var shader = ShaderFile.FromModule( compiledPath, modes, features, programs, () =>
 		{
 			var declared = new Dictionary<string, bool>( StringComparer.OrdinalIgnoreCase );
 			foreach ( var (name, kind, value) in MaterialInputs.ReadAttributes( module, new Dictionary<string, int>() ) )
@@ -346,6 +434,8 @@ public sealed partial class PassModules : IShaderModules
 
 			return declared;
 		} );
+		TrackShader( shader, module );
+		return shader;
 	}
 
 	/// <inheritdoc/>
@@ -369,9 +459,7 @@ public sealed partial class PassModules : IShaderModules
 	/// A module's modes, from the <c>// MODES:</c> lines its <c>.shader</c>'s MODES block became (<c>Depth( S_MODE_DEPTH );</c>
 	/// sets that combo, <c>ToolsWireframe( "tools_wireframe.shader" );</c> names a fallback); <c>Default</c> without any.
 	/// </summary>
-	internal static IReadOnlyList<ShaderMode> Modes( string text ) =>
-		Modes( System.Text.RegularExpressions.Regex.Matches( text, @"^[ \t]*//[ \t]*MODES:[ \t]*(?<name>\w+)[ \t]*\((?<args>[^)]*)\)", System.Text.RegularExpressions.RegexOptions.Multiline )
-			.Select( m => (m.Groups["name"].Value, m.Groups["args"].Value.Split( ',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries )) ).ToList() );
+	internal static IReadOnlyList<ShaderMode> Modes( string text ) => Modes( PassModule.LegacyModes( text ) );
 
 	/// <summary>
 	/// Modes from their names and arguments (a standalone module's <c>Mode( ... )</c> declarations): a combo name sets that
@@ -427,13 +515,18 @@ public sealed partial class PassModules : IShaderModules
 	PassModule EmbeddedModule( ShaderFile shader )
 	{
 		if ( !FromEmbeddedSource ) return null;
-		if ( embedded.TryGetValue( shader, out var known ) ) return known.Value;
+		if ( embedded.TryGetValue( shader, out var known ) && known.Value is { } previous && Current( previous ) ) return previous;
 		var folders = IncludeFolders();
 		var (file, report) = Conversion( shader, StandIns, folders );
 		Tell( report );
 		fileReports.AddOrUpdate( shader, report );
 		if ( report.Module is null ) return null;
-		return embedded.GetValue( shader, s => new( MakeEmbedded( s, file, report, folders ) ) ).Value;
+		var module = MakeEmbedded( shader, file, report, folders );
+		lock ( embedded )
+		{
+			if ( Current( module ) ) embedded.AddOrUpdate( shader, new( module ) );
+		}
+		return module;
 	}
 
 	/// <summary>
@@ -588,12 +681,13 @@ public sealed partial class PassModules : IShaderModules
 	PassModule MakeEmbedded( ShaderFile shader, string name, ConversionReport report, IReadOnlyList<string> folders )
 	{
 		var text = report.Module;
-		var folder = EmbeddedFolder ?? Path.Combine( Path.GetDirectoryName( Core ), ".source2", "borealisembedded" );
-		var path = Path.Combine( folder, name );
+		var folderPath = EmbeddedFolder ?? Path.Combine( Path.GetDirectoryName( Core ), ".source2", "borealisembedded" );
+		var path = Path.Combine( folderPath, name );
+		var read = Reading( path );
 
 		try
 		{
-			Directory.CreateDirectory( folder );
+			Directory.CreateDirectory( folderPath );
 			if ( !File.Exists( path ) ) File.WriteAllText( path, text );
 		}
 		catch ( IOException )
@@ -607,12 +701,20 @@ public sealed partial class PassModules : IShaderModules
 		lock ( embeddedPaths )
 		{
 			embeddedPaths.Add( Path.GetFullPath( path ) );
-			if ( embeddedModules.TryGetValue( path, out var weak ) && weak.TryGetTarget( out var known ) && known.Text == text ) return known;
+			if ( embeddedModules.TryGetValue( path, out var weak ) && weak.TryGetTarget( out var known ) && known.Text == text && Current( known ) ) return known;
 		}
 
 		var module = Kept( PassModule.FromText( path, text, folders ) );
+		moduleReads.Add( module, read );
+		IdentityOf( module ).Read = read;
+		Track( read, module.DeclarationSources );
 		reports.AddOrUpdate( module, report );
-		lock ( embeddedPaths ) embeddedModules[path] = new( module );
+		lock ( embeddedPaths )
+		{
+			if ( !read.Current ) return module;
+			if ( embeddedModules.TryGetValue( path, out var weak ) && weak.TryGetTarget( out var known ) && known.Text == text && Current( known ) ) return known;
+			embeddedModules[path] = new( module );
+		}
 		return module;
 	}
 
@@ -738,29 +840,30 @@ public sealed partial class PassModules : IShaderModules
 
 		var waiting = false;
 		var samplerKey = "";
-		ModuleStage Stage( StageKind kind, out Dictionary<string, int> values, bool start = false )
+		(Dictionary<string, int> Values, bool Entry) Prepare( StageKind kind )
 		{
-			values = null;
-			if ( !module.MayHave( kind ) ) return null;
+			if ( !module.MayHave( kind ) ) return default;
 			// A GPU-driven form where the stage's condition doesn't hold for the values asked (a skinned draw's) is none at all,
 			// even where other rules would take those values back
 			if ( gpuDriven && module.HasGpuDriven( kind ) && !module.GpuDrivenAllows( kind, AskedValues( module, kind, settings, featureValues, dynamicCombos ) ) ) throw new NoGpuDrivenForm();
-			values = StageValues( module, kind, settings, featureValues, dynamicCombos );
+			var values = StageValues( module, kind, settings, featureValues, dynamicCombos );
 			if ( gpuDriven && module.HasGpuDriven( kind ) && !module.Allows( kind, values ) ) throw new NoGpuDrivenForm();
 
 			// No entry point with these values (a depth pass without a pixel shader): a stage with no code, for the render states
-			if ( !module.Has( kind, values ) ) return kind == StageKind.Pixel ? new ModuleStage { Type = ShaderProgramType.Pixel, Name = $"{Path.GetFileName( module.Path )} pixel (none)" } : null;
+			if ( !module.Has( kind, values ) ) return (values, false);
 
 			// A device without wave operations in vertex shaders (Lavapipe) rejects vertex modules that use them: modules
 			// leave them out where this is set
-			if ( kind == StageKind.Vertex && !VertexWaves ) values[NoVertexWaves] = 1;
-			if ( start )
-			{
-				waiting |= Start( module, kind, values ) is { IsCompleted: false };
-				return null;
-			}
+			if ( kind == StageKind.Vertex && !VertexWaves && module.BindingNames().Contains( NoVertexWaves ) ) values[NoVertexWaves] = 1;
+			waiting |= Start( module, kind, values ) is { IsCompleted: false };
+			return (values, true);
+		}
 
-			var stage = Compiled( shader, module, kind, values, attributes, featureValues, out var featureKey );
+		ModuleStage Stage( StageKind kind, (Dictionary<string, int> Values, bool Entry) ready )
+		{
+			if ( ready.Values is null ) return null;
+			if ( !ready.Entry ) return kind == StageKind.Pixel ? new ModuleStage { Type = ShaderProgramType.Pixel, Name = $"{Path.GetFileName( module.Path )} pixel (none)" } : null;
+			var stage = Compiled( shader, module, kind, ready.Values, attributes, featureValues, out var featureKey );
 			if ( featureKey is not null ) samplerKey += $"{kind}:{featureKey}|";
 			return stage;
 		}
@@ -769,25 +872,31 @@ public sealed partial class PassModules : IShaderModules
 		{
 			// Every stage it needs compiles at once, on the compile threads; then each is waited for in turn, or, in the
 			// background, none is: the shader's programs draw until they're done. Drawn unseen, nothing draws meanwhile
-			foreach ( var kind in Kinds ) Stage( kind, out _, start: true );
+			var vertexRequest = Prepare( StageKind.Vertex );
+			var pixelRequest = Prepare( StageKind.Pixel );
+			var computeRequest = Prepare( StageKind.Compute );
+			var taskRequest = Prepare( StageKind.Task );
+			var meshRequest = Prepare( StageKind.Mesh );
 			if ( waiting && !Borealis( module ) && (System.Threading.Volatile.Read( ref unseen ) > 0 || (CompileInBackground && !shader.ModuleOnly)) )
 			{
 				System.Threading.Interlocked.Increment( ref pendingAsks );
 				return ModuleProgram.Pending;
 			}
-			var vertex = Stage( StageKind.Vertex, out var vertexValues );
-			if ( vertex?.Spirv is not null && module.Expansion( vertexValues ) is { } expansion )
+			var vertex = Stage( StageKind.Vertex, vertexRequest );
+			if ( vertex?.Spirv is not null && module.Expansion( vertexRequest.Values ) is { } expansion )
 				vertex = Copy( vertex, expansion: PrimitiveExpansion.Parse( expansion.From, expansion.Vertices, expansion.Topology ) );
-			var pixel = Stage( StageKind.Pixel, out var pixelValues );
-			var compute = Stage( StageKind.Compute, out _ );
-			var task = Stage( StageKind.Task, out _ );
-			var mesh = Stage( StageKind.Mesh, out _ );
+			var pixel = Stage( StageKind.Pixel, pixelRequest );
+			var compute = Stage( StageKind.Compute, computeRequest );
+			var task = Stage( StageKind.Task, taskRequest );
+			var mesh = Stage( StageKind.Mesh, meshRequest );
 			if ( pixel is not null )
 			{
-				var all = new Dictionary<string, int>( pixelValues );
+				var all = new Dictionary<string, int>( pixelRequest.Values );
 				foreach ( var (name, value) in featureValues ) all[name] = value;
 				pixel = WithRenderStates( pixel, module.RenderStates( all ) );
 			}
+
+			if ( !Current( module ) ) return ModuleProgram.Pending;
 
 			return new ModuleProgram
 			{
@@ -796,7 +905,8 @@ public sealed partial class PassModules : IShaderModules
 				Compute = compute,
 				Task = task,
 				Mesh = mesh,
-				Key = $"{module.Text.GetHashCode()}|{(gpuDriven ? "gpudriven|" : "")}{vertex?.Name}|{pixel?.Name}|{compute?.Name}|{task?.Name}|{mesh?.Name}|{Key( pixel?.RenderStates )}|{Key( vertex )}{Key( pixel )}{Key( compute )}{Key( task )}{Key( mesh )}{samplerKey}",
+				Generation = IdentityOf( module ),
+				Key = $"{IdentityOf( module ).Id}|{(gpuDriven ? "gpudriven|" : "")}{vertex?.Name}|{pixel?.Name}|{compute?.Name}|{task?.Name}|{mesh?.Name}|{Key( pixel?.RenderStates )}|{Key( vertex )}{Key( pixel )}{Key( compute )}{Key( task )}{Key( mesh )}{samplerKey}",
 			};
 		}
 		catch ( NoGpuDrivenForm )
@@ -901,8 +1011,6 @@ public sealed partial class PassModules : IShaderModules
 
 	static string Key( ModuleStage stage ) => stage is null ? "|" : string.Join( ',', stage.Constants.Select( c => $"{c.Id}={c.Value}" ) ) + "|";
 
-	static readonly StageKind[] Kinds = [StageKind.Vertex, StageKind.Pixel, StageKind.Compute, StageKind.Task, StageKind.Mesh];
-
 	/// <summary>
 	/// Borealis's own passes (<c>borealis_*</c>: GPU-driven culling, ids, shadow tiles): waited for even in the background,
 	/// since the draws that follow read exactly what they write, and their compiled programs may be older than the module.
@@ -911,13 +1019,26 @@ public sealed partial class PassModules : IShaderModules
 
 	static string StageKey( PassModule module, StageKind kind, Dictionary<string, int> values )
 	{
-		// Made once per module, stage and distinct values: each draw's variant asks with values made again
-		var known = stageKeys.GetValue( module, static _ => new() );
+		// Runtime identity is local to this read of the source and its includes, not the text of its root alone.
+		var identity = IdentityOf( module );
 		var valuesKey = module.KeyOf( values );
-		return known.TryGetValue( (kind, valuesKey), out var key ) ? key : known.GetOrAdd( (kind, valuesKey), $"{module.Path}|{module.Text.GetHashCode()}|{kind}|{valuesKey}" );
+		return identity.Keys.TryGetValue( (kind, valuesKey), out var key ) ? key : identity.Keys.GetOrAdd( (kind, valuesKey), $"{identity.Id}|{kind}|{valuesKey}" );
 	}
 
-	static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PassModule, System.Collections.Concurrent.ConcurrentDictionary<(StageKind, string), string>> stageKeys = new();
+	sealed class ModuleIdentity : IShaderModuleGeneration
+	{
+		public readonly long Id = System.Threading.Interlocked.Increment( ref nextModuleId );
+		internal ModuleRead Read;
+		public bool IsCurrent => Read?.Current != false;
+		public readonly System.Collections.Concurrent.ConcurrentDictionary<(StageKind, string), string> Keys = new();
+		public readonly Dictionary<string, (ModuleStage Stage, IReadOnlyList<SpecializationSlot> Slots, (int Resource, Annotations Annotations)[] FeatureSamplers)> Stages = new( StringComparer.Ordinal );
+		public readonly Dictionary<string, (ShaderCompileException Error, long Generation)> Failed = new( StringComparer.Ordinal );
+		public readonly Dictionary<string, (Task<CompiledPassStage> Task, long Generation)> Running = new( StringComparer.Ordinal );
+	}
+
+	static long nextModuleId;
+	static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PassModule, ModuleIdentity> stageKeys = new();
+	static ModuleIdentity IdentityOf( PassModule module ) => stageKeys.GetValue( module, static _ => new() );
 
 	/// <summary>
 	/// Start compiling a stage on the compile threads unless it's compiled, failed or compiling; its task. A draw's ask
@@ -926,41 +1047,38 @@ public sealed partial class PassModules : IShaderModules
 	/// </summary>
 	internal Task<CompiledPassStage> Start( PassModule module, StageKind kind, Dictionary<string, int> values, bool asked = true, CompilePriority priority = null, bool forMount = false )
 	{
+		var identity = IdentityOf( module );
 		var key = StageKey( module, kind, values );
 		if ( asked ) Remember( key, module, kind, values );
 		var generation = FilesGeneration;
-		lock ( stages )
+		lock ( stageGate )
 		{
-			if ( stages.ContainsKey( key ) || Failure( key ) is not null ) return null;
-			if ( running.TryGetValue( key, out var known ) )
+			if ( identity.Stages.ContainsKey( key ) || Failure( identity, key ) is not null ) return null;
+			if ( identity.Running.TryGetValue( key, out var known ) )
 			{
-				// One that failed before a shader file was written (a stage started beside another that failed first, never
-				// waited for) compiles again rather than giving its old failure
-				if ( !(known.IsFaulted && runningSince.GetValueOrDefault( key ) != generation) )
+				if ( !(known.Task.IsFaulted && known.Generation != generation) )
 				{
-					if ( asked && priorities.TryGetValue( known, out var queued ) ) queued.Urgent = true;
-					return known;
+					if ( asked && priorities.TryGetValue( known.Task, out var queued ) ) queued.Urgent = true;
+					return known.Task;
 				}
-
-				running.Remove( key );
-				runningSince.Remove( key );
+				identity.Running.Remove( key );
 			}
 		}
 
 		// The stage's entry is reserved before its compile starts (that can read the cache from disk, so not under the lock):
 		// whoever asks meanwhile, a mount or a draw, gets the same task, and one compile runs
 		var reserved = new TaskCompletionSource<CompiledPassStage>( TaskCreationOptions.RunContinuationsAsynchronously );
-		lock ( stages )
+		lock ( stageGate )
 		{
-			if ( stages.ContainsKey( key ) || failed.ContainsKey( key ) ) return null;
-			if ( running.TryGetValue( key, out var raced ) && !(raced.IsFaulted && runningSince.GetValueOrDefault( key ) != generation) )
+			if ( identity.Stages.ContainsKey( key ) || Failure( identity, key ) is not null ) return null;
+			if ( identity.Running.TryGetValue( key, out var raced ) && !(raced.Task.IsFaulted && raced.Generation != generation) )
 			{
-				if ( asked && priorities.TryGetValue( raced, out var queued ) ) queued.Urgent = true;
-				return raced;
+				if ( asked && priorities.TryGetValue( raced.Task, out var queued ) ) queued.Urgent = true;
+				return raced.Task;
 			}
 
-			running[key] = reserved.Task;
-			runningSince[key] = generation;
+			identity.Running[key] = (reserved.Task, generation);
+			inFlight.Add( reserved.Task );
 			if ( priority is not null ) priorities.AddOrUpdate( reserved.Task, priority );
 
 			// Marked a mount's with the reservation, so a load counting Compiling never sees it unmarked
@@ -970,11 +1088,16 @@ public sealed partial class PassModules : IShaderModules
 		System.Threading.Interlocked.Increment( ref compilesStarted );
 		try
 		{
-			static void Forward( Task<CompiledPassStage> t, TaskCompletionSource<CompiledPassStage> to )
+			void Forward( Task<CompiledPassStage> t, TaskCompletionSource<CompiledPassStage> to )
 			{
 				if ( t.IsFaulted ) to.TrySetException( t.Exception.InnerExceptions );
 				else if ( t.IsCanceled ) to.TrySetCanceled();
-				else to.TrySetResult( t.Result );
+				else
+				{
+					if ( moduleReads.TryGetValue( module, out var read ) ) Track( read, t.Result.Dependencies );
+					to.TrySetResult( t.Result );
+				}
+				lock ( stageGate ) inFlight.Remove( to.Task );
 			}
 
 			// A cache hit comes back finished: the reservation is finished at once, so the draw asking now has it
@@ -985,6 +1108,7 @@ public sealed partial class PassModules : IShaderModules
 		catch ( Exception e )
 		{
 			reserved.TrySetException( e );
+			lock ( stageGate ) inFlight.Remove( reserved.Task );
 		}
 
 		return reserved.Task;
@@ -1013,14 +1137,15 @@ public sealed partial class PassModules : IShaderModules
 	ModuleStage Compiled( ShaderFile shader, PassModule module, StageKind kind, Dictionary<string, int> values, Func<string, int?> attributes, Dictionary<string, int> featureValues, out string featureKey )
 	{
 		featureKey = null;
+		var identity = IdentityOf( module );
 		var key = StageKey( module, kind, values );
 		var generation = FilesGeneration;
 		(ModuleStage Stage, IReadOnlyList<SpecializationSlot> Slots, (int Resource, Annotations Annotations)[] FeatureSamplers) entry;
 		ShaderCompileException failure;
-		lock ( stages )
+		lock ( stageGate )
 		{
-			stages.TryGetValue( key, out entry );
-			failure = Failure( key );
+			identity.Stages.TryGetValue( key, out entry );
+			failure = Failure( identity, key );
 		}
 
 		// Not compiled again each time it's asked for: a changed module is another key, and a shader file written is a retry
@@ -1041,27 +1166,28 @@ public sealed partial class PassModules : IShaderModules
 			}
 			catch ( ShaderCompileException e )
 			{
-				lock ( stages )
+				lock ( stageGate )
 				{
-					failed[key] = (e, generation);
-					running.Remove( key );
-					runningSince.Remove( key );
+					if ( identity.Running.TryGetValue( key, out var running ) && ReferenceEquals( running.Task, task ) )
+					{
+						identity.Failed[key] = (e, generation);
+						identity.Running.Remove( key );
+					}
 				}
 
 				throw;
 			}
 
-			lock ( stages )
+			lock ( stageGate )
 			{
-				running.Remove( key );
-				runningSince.Remove( key );
+				if ( identity.Running.TryGetValue( key, out var running ) && ReferenceEquals( running.Task, task ) ) identity.Running.Remove( key );
 				if ( compiled is null )
 				{
 					// Another caller recorded it meanwhile
-					if ( Failure( key ) is { } recorded ) throw recorded;
-					entry = stages[key];
+					if ( Failure( identity, key ) is { } recorded ) throw recorded;
+					entry = identity.Stages[key];
 				}
-				else if ( stages.TryGetValue( key, out var made ) )
+				else if ( identity.Stages.TryGetValue( key, out var made ) )
 				{
 					entry = made;
 				}
@@ -1069,7 +1195,7 @@ public sealed partial class PassModules : IShaderModules
 				{
 					var described = Describe( shader, kind, compiled, key, values.GetValueOrDefault( PassModule.GpuDrivenCombo ) == 1, values, out var featureSamplers );
 					entry = (described, compiled.Stage.Specializations, featureSamplers);
-					stages[key] = entry;
+					identity.Stages[key] = entry;
 					StagesCompiled++;
 				}
 			}
@@ -1077,7 +1203,7 @@ public sealed partial class PassModules : IShaderModules
 
 		// Samplers a material's features choose (Material.CommonInputs.hlsl's TextureFiltering) are the material's
 		var stage = entry.Stage;
-		if ( entry.FeatureSamplers.Length > 0 ) stage = WithFeatureSamplers( key, entry.Stage, entry.FeatureSamplers, values, featureValues, out featureKey );
+		if ( entry.FeatureSamplers.Length > 0 ) stage = WithFeatureSamplers( entry.Stage, entry.FeatureSamplers, values, featureValues, out featureKey );
 
 		// Specialization constants (SpecializedConstant() globals) take their attributes' values, as for compiled programs
 		if ( entry.Slots.Count == 0 || attributes is null ) return stage;
@@ -1088,23 +1214,35 @@ public sealed partial class PassModules : IShaderModules
 	}
 
 	/// <summary>
-	/// A stage with the samplers whose annotations read features (<c>Filter( F_TEXTURE_FILTERING == 0 ? ANISOTROPIC : ... )</c>)
-	/// made with these features' values, as vfx evaluates a material's annotations; one per stage and set of values.
+	/// A stage with samplers from conditional annotations: materials selecting the same samplers share its resource list.
 	/// </summary>
-	ModuleStage WithFeatureSamplers( string key, ModuleStage stage, (int Resource, Annotations Annotations)[] samplers, Dictionary<string, int> values, Dictionary<string, int> featureValues, out string featureKey )
+	ModuleStage WithFeatureSamplers( ModuleStage stage, (int Resource, Annotations Annotations)[] samplers, Dictionary<string, int> values, Dictionary<string, int> featureValues, out string featureKey )
 	{
-		featureKey = string.Join( ';', featureValues.OrderBy( v => v.Key, StringComparer.Ordinal ).Select( v => $"{v.Key}={v.Value}" ) );
-		var full = $"{key}|{featureKey}";
-		lock ( stages )
-		{
-			if ( featured.TryGetValue( full, out var known ) ) return known;
-		}
-
 		int? Value( string name ) => values.TryGetValue( name, out var combo ) ? combo : featureValues.TryGetValue( name, out var feature ) ? feature : null;
-		var resources = stage.Resources.ToArray();
-		foreach ( var (index, annotations) in samplers ) resources[index] = resources[index] with { Sampler = BackendContext.SurfaceSampler( annotations, Value ) };
-		var made = Copy( stage, resources: resources );
-		lock ( stages ) return featured.TryAdd( full, made ) ? made : featured[full];
+		Span<SamplerInfo> choices = samplers.Length <= 32 ? stackalloc SamplerInfo[samplers.Length] : new SamplerInfo[samplers.Length];
+		for ( int i = 0; i < choices.Length; i++ ) choices[i] = BackendContext.SurfaceSampler( samplers[i].Annotations, Value );
+
+		var variants = featured.GetValue( stage, static _ => new() );
+		lock ( variants )
+		{
+			foreach ( var known in variants )
+			{
+				if ( !choices.SequenceEqual( known.Samplers ) ) continue;
+				featureKey = known.Key;
+				return known.Stage;
+			}
+
+			var resources = stage.Resources.ToArray();
+			for ( int i = 0; i < choices.Length; i++ )
+			{
+				var index = samplers[i].Resource;
+				resources[index] = resources[index] with { Sampler = choices[i] };
+			}
+			var made = Copy( stage, resources: resources );
+			featureKey = variants.Count.ToString( System.Globalization.CultureInfo.InvariantCulture );
+			variants.Add( new( choices.ToArray(), made, featureKey ) );
+			return made;
+		}
 	}
 
 	static ModuleStage WithRenderStates( ModuleStage stage, IReadOnlyList<(string State, string Value)> states ) => Copy( stage, renderStates: Literals( states ) );
@@ -1173,7 +1311,12 @@ public sealed partial class PassModules : IShaderModules
 						continue;
 					}
 
-					resources.Add( new ModuleResource( b.Set, b.Binding, b.Variable.Length == 0 ? null : Variable( b, VariableType.StructuredBuffer, RegisterType.Uav ) ) );
+					resources.Add( new ModuleResource( b.Set, b.Binding, b.Variable.Length == 0 ? null : Variable( b, b.BufferType switch
+					{
+						BufferBindingKind.ByteAddress => VariableType.ByteAddressBuffer,
+						BufferBindingKind.Structured => VariableType.StructuredBuffer,
+						_ => VariableType.Undefined,
+					}, RegisterType.Uav ) ) );
 					continue;
 				case BindingKind.StorageTexture:
 					resources.Add( new ModuleResource( b.Set, b.Binding, Variable( b, VariableType.RWTexture2D, RegisterType.Uav ) ) );

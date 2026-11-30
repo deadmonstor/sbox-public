@@ -11,6 +11,12 @@ internal static class ShaderCacheFile
 {
 	const int Magic = 0x43534253; // "SBSC"
 
+	internal const string MissingHash = "missing";
+
+	// Include lookup decisions are part of the compile. Entries made before absent higher-priority candidates
+	// were recorded must not be consumed (or resealed into a current offline archive).
+	internal const string DependencyPolicy = "include-search2";
+
 	/// <summary>An entry's bytes: <paramref name="key"/>, <paramref name="dependencies"/> as given (paths and hashes), the payload compressed.</summary>
 	public static byte[] Write( string key, IEnumerable<(string Path, string Hash)> dependencies, Action<BinaryWriter> payload )
 	{
@@ -47,11 +53,15 @@ internal static class ShaderCacheFile
 	/// install has no private headers its compile read (the build leaves them out), and compiling again couldn't find them.
 	/// </summary>
 	public static bool TryRead<T>( ReadOnlySpan<byte> bytes, string key, Func<string, string> resolve, Func<BinaryReader, List<string>, T> payload, out T value )
+		=> TryRead( bytes.ToArray().AsMemory(), key, resolve, payload, out value, out _ );
+
+	internal static bool TryRead<T>( ReadOnlyMemory<byte> bytes, string key, Func<string, string> resolve, Func<BinaryReader, List<string>, T> payload, out T value, out IReadOnlyDictionary<string, string> hashes, (string Lf, string Crlf) recordHeader = default )
 	{
 		value = default;
+		hashes = null;
 		try
 		{
-			using var stream = new MemoryStream( bytes.ToArray(), writable: false );
+			using var stream = Open( bytes );
 			using var r = new BinaryReader( stream );
 			if ( r.ReadInt32() != Magic || r.ReadInt32() != ShaderBinary.Format || r.ReadString() != key ) return false;
 
@@ -59,14 +69,25 @@ internal static class ShaderCacheFile
 			var count = r.ReadInt32();
 			if ( count < 0 || (long)count * 2 > stream.Length - stream.Position ) return false;
 			var dependencies = new List<string>( count );
+			var validated = new Dictionary<string, string>( count, StringComparer.OrdinalIgnoreCase );
 			for ( int i = 0; i < count; i++ )
 			{
-				var path = resolve( r.ReadString() );
+				var name = r.ReadString();
 				var hash = r.ReadString();
+				if ( !RecordHeaderMatches( name, hash, recordHeader ) ) return false;
+				var path = resolve( name );
+				if ( hash == MissingHash )
+				{
+					if ( path is null || PathCase.Existing( path ) is not null ) return false;
+					dependencies.Add( path );
+					validated[path] = hash;
+					continue;
+				}
 				var current = path is null ? null : PassCache.FileHash( path );
 				if ( current == hash )
 				{
 					dependencies.Add( path );
+					validated[path] = hash;
 					continue;
 				}
 
@@ -75,9 +96,10 @@ internal static class ShaderCacheFile
 
 			var length = r.ReadInt32();
 			if ( length < 0 || length > stream.Length - stream.Position ) return false;
-			using var zip = new ZLibStream( new MemoryStream( r.ReadBytes( length ), writable: false ), CompressionMode.Decompress );
+			using var zip = new ZLibStream( Open( bytes.Slice( (int)stream.Position, length ) ), CompressionMode.Decompress );
 			using var body = new BinaryReader( zip );
 			value = payload( body, dependencies );
+			hashes = validated;
 			return true;
 		}
 		catch ( Exception e ) when ( e is IOException or InvalidDataException or EndOfStreamException or ArgumentException or IndexOutOfRangeException or InvalidCastException )
@@ -85,6 +107,16 @@ internal static class ShaderCacheFile
 			return false;
 		}
 	}
+
+	static MemoryStream Open( ReadOnlyMemory<byte> bytes ) =>
+		System.Runtime.InteropServices.MemoryMarshal.TryGetArray( bytes, out var data )
+			? new MemoryStream( data.Array, data.Offset, data.Count, writable: false )
+			: new MemoryStream( bytes.ToArray(), writable: false );
+
+	internal static bool RecordHeaderMatches( string path, string hash, (string Lf, string Crlf) expected )
+		=> expected.Lf is null || hash == expected.Lf || hash == expected.Crlf || hash == MissingHash
+			|| !(path.EndsWith( "/" + RecordWriter.HlslFile, StringComparison.OrdinalIgnoreCase )
+				|| path.EndsWith( "\\sbox\\record_offsets.slangh", StringComparison.OrdinalIgnoreCase ));
 
 	/// <summary>
 	/// An entry's bytes with its key left out (written empty): what <see cref="SlangOutput"/> keeps, once for every key whose

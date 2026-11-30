@@ -34,6 +34,10 @@ internal abstract class PassBindings
 	/// <summary>An attribute as floats, for the material constants read from attributes; null when it isn't set.</summary>
 	public abstract float[] Floats( string attribute );
 
+	// Immediate resolvers reserve a draw's dynamic writes atomically. Scene resolvers don't use this preflight.
+	public virtual int PassConstantSize( in ShaderResource resource, ShaderStage stage ) => 0;
+	public virtual bool TryReservePassConstants( long bytes ) => true;
+
 	/// <summary>
 	/// Which object attributes the next bind reads over the pass's: 0 for none, else a number this context hasn't used
 	/// for anything else, new whenever the object's attributes (or their values) change.
@@ -243,7 +247,7 @@ internal sealed class MaterialLayout
 		{
 			if ( resolver.LayerFloats( attribute ) is not { } values ) continue;
 			constants = (constants ^ (ulong)attribute.GetHashCode()) * 1099511628211UL;
-			foreach ( var v in values ) constants = (constants ^ BitConverter.SingleToUInt32Bits( v )) * 1099511628211UL;
+			constants = MixConstantField( constants, values );
 		}
 
 		state.Constants = constants;
@@ -305,14 +309,42 @@ internal sealed class MaterialLayout
 		{
 			foreach ( var variable in variables )
 			{
-				var values = resolver.Floats( variable.Attribute );
-				if ( values is null ) constants = (constants ^ 0xFFFF) * 1099511628211UL;
-				else foreach ( var v in values ) constants = (constants ^ BitConverter.SingleToUInt32Bits( v )) * 1099511628211UL;
+				constants = MixConstantField( constants, resolver.Floats( variable.Attribute ) );
 			}
 		}
 
 		pass.Constants = constants;
 		return pass;
+	}
+
+	// The writer pads each shader field independently; its value cannot run into the next field's key.
+	static ulong MixConstantField( ulong hash, float[] values )
+	{
+		hash = (hash ^ (values is null ? uint.MaxValue : (uint)values.Length)) * 1099511628211UL;
+		if ( values is not null )
+			foreach ( var value in values ) hash = (hash ^ BitConverter.SingleToUInt32Bits( value )) * 1099511628211UL;
+		return hash;
+	}
+
+	public bool ReserveImmediate( PassBindings resolver, bool resolve )
+	{
+		var pass = signature < resolver.States.Length ? resolver.States[signature] : null;
+		var values = resolver.AttributesEpoch;
+		var reuseAttributes = resolve && values >= 0 && pass?.Attributes == values;
+		long bytes = 0;
+		for ( int set = 0; set < Sets.Length; set++ )
+		{
+			if ( DynamicSlots[set] is not { } slots ) continue;
+			var stage = StageOf( set );
+			var held = pass?.Dynamic[set];
+			foreach ( var (_, resource, index, material) in slots )
+			{
+				if ( !material && (resolve ? reuseAttributes : values >= 0 && held is not null && held[index].Values == values) ) continue;
+				var size = resolver.PassConstantSize( Resources[set][resource], stage );
+				if ( size != 0 ) bytes += cache.AlignedPassSize( size );
+			}
+		}
+		return resolver.TryReservePassConstants( bytes );
 	}
 
 	/// <summary>Rewrites an immediate draw's dynamic constants (the material's and the attribute-decided) into <paramref name="offsets"/>, leaving its other bindings.</summary>
@@ -792,13 +824,8 @@ internal sealed class MaterialObject
 	/// at is that buffer, alive for the cache's life, and the material's textures; the sets themselves stay while
 	/// <see cref="SetEntry.LastUsed"/> moves on, and one evicted is made again.
 	/// </summary>
-	public void BindImmediate( CommandList list, ref PipelineHandle bound, BackendMaterial material, int materialVersion, PassBindings pass )
+	public bool TryBindImmediate( CommandList list, BackendMaterial material, int materialVersion, PassBindings pass )
 	{
-		if ( bound != Pipeline )
-		{
-			list.SetPipeline( Pipeline );
-			bound = Pipeline;
-		}
 
 		var context = ContextState( pass.Slot );
 		var node = material is null ? context : context.ForMaterial( material );
@@ -807,16 +834,22 @@ internal sealed class MaterialObject
 		var values = pass.AttributesEpoch;
 		var frame = cache.Frame;
 		var current = structure >= 0 && state.Structure == structure && state.MaterialVersion == materialVersion && !AnyDead( state );
-		if ( !current || (state.Values != values && !Layout.Refreshable) )
+		var resolve = !current || (state.Values != values && !Layout.Refreshable);
+		var refresh = !resolve && state.Values != values;
+		if ( (resolve || refresh) && !Layout.ReserveImmediate( pass, resolve ) ) return false;
+
+		if ( resolve )
 		{
 			Resolve( state, cache.NextEpoch(), pass );
 			(state.Structure, state.MaterialVersion, state.Values) = (structure, materialVersion, values);
 		}
-		else if ( state.Values != values )
+		else if ( refresh )
 		{
 			Layout.RefreshDynamic( pass, state.Offsets );
 			state.Values = values;
 		}
+
+		list.SetPipeline( Pipeline );
 
 		for ( int set = 0; set < state.Bound.Length; set++ )
 		{
@@ -824,6 +857,7 @@ internal sealed class MaterialObject
 			entry.LastUsed = frame;
 			list.SetBindingSet( set, entry.Handle, state.Offsets[set] );
 		}
+		return true;
 	}
 
 	static bool AnyDead( Resolved state )
@@ -1377,6 +1411,32 @@ internal sealed class MaterialObjectCache : IDisposable
 		return made;
 	}
 
+	// A recording can still hold and explicitly draw an old variant after the frame's retirement sweep.
+	// The frame-services thread retires any objects it made for that generation at the next boundary.
+	int usedRetiredVariant;
+	internal void NoteRetiredVariantUse() => Volatile.Write( ref usedRetiredVariant, 1 );
+	internal bool TakeRetiredVariantUse() => Volatile.Read( ref usedRetiredVariant ) != 0 && Interlocked.Exchange( ref usedRetiredVariant, 0 ) != 0;
+
+	internal void RetireStaleVariants( ShaderLibrary shaders )
+	{
+		lock ( variantLayouts )
+			foreach ( var key in variantLayouts.Keys )
+				if ( !shaders.HasCurrentSource( key.Variant ) ) variantLayouts.Remove( key );
+
+		List<MaterialObject> stale = null;
+		lock ( objects )
+		{
+			foreach ( var (key, value) in objects )
+			{
+				if ( shaders.HasCurrentSource( key.Variant ) || !objects.TryRemove( key, out _ ) ) continue;
+				allObjects.Remove( value );
+				(stale ??= new()).Add( value );
+			}
+		}
+		if ( stale is not null )
+			foreach ( var value in stale ) Retire( value );
+	}
+
 	/// <summary>Drop a material's objects, after it changed: they're made again, with its new values, when it next draws.</summary>
 	public void Invalidate( GpuMaterial material ) => Invalidate( material, null );
 
@@ -1523,6 +1583,7 @@ internal sealed class MaterialObjectCache : IDisposable
 		? offset
 		: throw new InvalidOperationException( "Pass constant region is full" );
 
+	internal int AlignedPassSize( int size ) => (size + alignment - 1) / alignment * alignment;
 	/// <summary>Space for pass constants in this frame's region, or -1 when it's full.</summary>
 	public long TryAllocatePassConstants( int size, out Span<byte> data )
 	{

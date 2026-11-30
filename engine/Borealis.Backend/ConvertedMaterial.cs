@@ -20,6 +20,11 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 
 	ConvertedMaterial( string shader, Sandbox.ShaderCompiler.MaterialLayout layout ) : base( shader, layout.Size, Described( layout ).Hash, Described( layout ).States )
 	{
+		SetLayout( layout );
+	}
+
+	void SetLayout( Sandbox.ShaderCompiler.MaterialLayout layout )
+	{
 		this.layout = layout;
 
 		// The words of fields its render state or pipelines' features read
@@ -32,8 +37,10 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 		}
 	}
 
-	readonly Sandbox.ShaderCompiler.MaterialLayout layout;
-	readonly bool[] stateWords;
+	Sandbox.ShaderCompiler.MaterialLayout layout;
+	bool[] stateWords;
+	internal CompiledShader Schema { get; private set; }
+	readonly Dictionary<string, object> overrides = new( StringComparer.OrdinalIgnoreCase );
 
 	private protected override bool AffectsState( int offset ) => offset < 0 || offset / 4 >= stateWords.Length || stateWords[offset / 4];
 
@@ -43,17 +50,28 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 	/// </summary>
 	public bool Set( string variable, ReadOnlySpan<float> value )
 	{
+		if ( !SetFloatFields( variable, value ) ) return false;
+		lock ( overrides )
+		{
+			if ( overrides.GetValueOrDefault( variable ) is float[] previous && previous.Length == value.Length )
+			{
+				if ( !System.Runtime.InteropServices.MemoryMarshal.AsBytes( value ).SequenceEqual( System.Runtime.InteropServices.MemoryMarshal.AsBytes( previous.AsSpan() ) ) )
+					value.CopyTo( previous );
+			}
+			else overrides[variable] = value.ToArray();
+		}
+		return true;
+	}
+
+	bool SetFloatFields( string variable, ReadOnlySpan<float> value )
+	{
 		var found = false;
 		for ( int f = 0; f < layout.Fields.Count; f++ )
 		{
 			var field = layout.Fields[f];
 			if ( field.IsTexture || !Fills( field, variable ) ) continue;
 			found = true;
-			for ( int i = 0; i < field.Components && i < value.Length; i++ )
-			{
-				if ( field.Kind == MaterialFieldKind.Float ) SetFloat( field.Offset + i * 4, value[i] );
-				else SetInt( field.Offset + i * 4, field.Kind == MaterialFieldKind.Bool ? (value[i] != 0 ? 1 : 0) : (int)MathF.Round( value[i] ) );
-			}
+			WriteField( field, value );
 		}
 
 		return found;
@@ -71,6 +89,8 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 			SetTexture( field.Offset, texture, field.Srgb );
 		}
 
+		if ( found )
+			lock ( overrides ) overrides[variable] = texture;
 		return found;
 	}
 
@@ -79,6 +99,14 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 	/// exactly, a bool by non-zero, a float as the float of it. False when the surface has no such field.
 	/// </summary>
 	public bool Set( string variable, int value )
+	{
+		if ( !SetIntFields( variable, value ) ) return false;
+		lock ( overrides )
+			if ( overrides.GetValueOrDefault( variable ) is not int previous || previous != value ) overrides[variable] = value;
+		return true;
+	}
+
+	bool SetIntFields( string variable, int value )
 	{
 		var found = false;
 		for ( int f = 0; f < layout.Fields.Count; f++ )
@@ -99,6 +127,7 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 	/// </summary>
 	public void ResetTexture( string variable )
 	{
+		lock ( overrides ) overrides.Remove( variable );
 		for ( int f = 0; f < layout.Fields.Count; f++ )
 		{
 			var field = layout.Fields[f];
@@ -192,38 +221,43 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 	/// code set, so one no longer set goes back to the material's value (its file's, else off). The surface's feature rules
 	/// apply to the two together, as native applies a shader's to them, so a feature code sets can turn off one of the
 	/// file's (and back on once code stops setting it). The surface's fields whose <c>[Source]</c> is the feature take it;
-	/// features it has no field for change nothing.
+	/// features it has no field for can still affect module attributes used by the scene.
 	/// </summary>
 	public void SetFeatures( IReadOnlyDictionary<string, int> features )
 	{
-		var values = new Dictionary<string, int>( StringComparer.OrdinalIgnoreCase );
-		foreach ( var (name, value) in File?.Ints ?? new Dictionary<string, int>() )
+		var previouslyDeclared = ModuleAttributes();
+		var values = EffectiveFeatures( features );
+
+		if ( featuresSet is not null )
 		{
-			if ( name.StartsWith( "F_", StringComparison.OrdinalIgnoreCase ) ) values[name] = value;
+			foreach ( var (name, _) in featuresSet )
+				if ( !values.ContainsKey( name ) ) SetIntFields( name, 0 );
 		}
 
-		foreach ( var (name, value) in features ?? new Dictionary<string, int>() ) values[name] = value;
-		rules.ApplyInPlace( values );
-
-		Span<float> one = stackalloc float[1];
-		foreach ( var (name, _) in featuresSet ?? new Dictionary<string, int>() )
-		{
-			if ( values.ContainsKey( name ) ) continue;
-			one[0] = 0;
-			Set( name, one );
-		}
-
-		foreach ( var (name, value) in values )
-		{
-			one[0] = value;
-			Set( name, one );
-		}
+		foreach ( var (name, value) in values ) SetIntFields( name, value );
 
 		featuresSet = features is { Count: > 0 } ? new Dictionary<string, int>( features, StringComparer.OrdinalIgnoreCase ) : null;
 
 		// A field of its own or not (Create)
 		var twoSided = Backfaces( values );
 		if ( TwoSided != twoSided ) TwoSided = twoSided;
+
+		var declared = DeclaredAttributes( Shader, values );
+		Volatile.Write( ref moduleAttributes, declared );
+		if ( !ReferenceEquals( previouslyDeclared, declared ) &&
+			(previouslyDeclared.Count != declared.Count || previouslyDeclared.Any( item => !declared.TryGetValue( item.Key, out var value ) || value != item.Value )) ) Restamp();
+	}
+
+	Dictionary<string, int> EffectiveFeatures( IReadOnlyDictionary<string, int> overrides )
+	{
+		var values = new Dictionary<string, int>( StringComparer.OrdinalIgnoreCase );
+		if ( File?.Ints is { } file )
+			foreach ( var (name, value) in file )
+				if ( name.StartsWith( "F_", StringComparison.OrdinalIgnoreCase ) ) values[name] = value;
+		if ( overrides is not null )
+			foreach ( var (name, value) in overrides ) values[name] = value;
+		rules.ApplyInPlace( values );
+		return values;
 	}
 
 	/// <summary>
@@ -242,11 +276,14 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 	/// values, as the material compiler reads them (<see cref="MaterialInputs.Attributes"/>), shared by materials with the
 	/// same features.
 	/// </summary>
-	private protected override bool? ModuleAttribute( string name )
+	private protected override bool? ModuleAttribute( string name ) =>
+		ModuleAttributes().TryGetValue( name, out var value ) ? value : null;
+
+	Dictionary<string, bool> ModuleAttributes()
 	{
 		var declared = Volatile.Read( ref moduleAttributes );
-		if ( declared is null ) Volatile.Write( ref moduleAttributes, declared = DeclaredAttributes( Shader, File?.Ints ) );
-		return declared.TryGetValue( name, out var value ) ? value : null;
+		if ( declared is null ) Volatile.Write( ref moduleAttributes, declared = DeclaredAttributes( Shader, EffectiveFeatures( featuresSet ) ) );
+		return declared;
 	}
 
 	static readonly Dictionary<string, (PassModule Module, Dictionary<string, bool> Attributes)> declaredAttributes = new( StringComparer.OrdinalIgnoreCase );
@@ -369,7 +406,7 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 	/// </summary>
 	internal static ConvertedMaterial Create( CompiledShader compiled, MaterialFile file, string name, Func<string, string, GpuTexture> loadTexture )
 	{
-		var material = new ConvertedMaterial( compiled.Path, compiled.Material ) { DisplayName = name, File = file, rules = RulesFor( compiled, file.Shader ), textureLoader = loadTexture };
+		var material = new ConvertedMaterial( compiled.Path, compiled.Material ) { DisplayName = name, File = file, Schema = compiled, rules = RulesFor( compiled, file.Shader ), textureLoader = loadTexture };
 		material.Apply( file, loadTexture );
 		return material;
 	}
@@ -377,25 +414,46 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 	/// <summary>
 	/// Take a compiled material's new form in place, after its file changed on disk (its shader still this surface), so the
 	/// draws holding it draw the new one: every field and texture from the file, then the features code set over it.
-	/// Values set in code are the file's again. Call between frames.
+	/// Code overrides are reapplied against the incoming field definitions. Call between frames.
 	/// </summary>
 	public void Reload( CompiledShader compiled, MaterialFile file, Func<string, GpuTexture> loadTexture )
-		=> Reload( file, RulesFor( compiled, file.Shader ), loadTexture );
+		=> Reload( compiled, file, RulesFor( compiled, file.Shader ), loadTexture );
 
-	internal void Reload( MaterialFile file, FeatureRules rules, Func<string, GpuTexture> loadTexture )
+	internal void Reload( CompiledShader compiled, MaterialFile file, FeatureRules rules, Func<string, GpuTexture> loadTexture )
 	{
+		Schema = compiled;
+		var changedLayout = !ReferenceEquals( layout, compiled.Material );
+		if ( changedLayout )
+		{
+			Program = null; // Don't draw the rebuilt record through the previous generation.
+			SetLayout( compiled.Material );
+			var described = Described( layout );
+			RebuildRecord( layout.Size, described.Hash, described.States );
+		}
 		File = file;
 		this.rules = rules;
 		textureLoader = ( _, texture ) => loadTexture( texture );
 		Volatile.Write( ref moduleAttributes, null );
-		Apply( file, ( _, texture ) => loadTexture( texture ), reload: true );
+		Apply( file, ( _, texture ) => loadTexture( texture ), reload: !changedLayout );
+		if ( unsetFill is { } fill ) FillUnsetTextures( fill );
 		if ( featuresSet is { } features ) SetFeatures( features );
+		lock ( overrides )
+		{
+			foreach ( var (name, value) in overrides.ToArray() )
+			{
+				switch ( value )
+				{
+					case int integer: SetIntFields( name, integer ); break;
+					case float[] floats: SetFloatFields( name, floats ); break;
+					case GpuTexture texture: Set( name, texture ); break;
+				}
+			}
+		}
 	}
 
 	/// <summary>
-	/// Write a compiled material's fields and textures into the record (<see cref="Create(CompiledShader, MaterialFile, string, Func{string, GpuTexture})"/>, <see cref="Reload(MaterialFile, FeatureRules, Func{string, GpuTexture})"/>). Reloading,
-	/// a field the file doesn't set is zero again, as a new material's record is, and so is a texture field it no longer
-	/// names. Textures are loaded by variable and path for the fields that take them, and no others.
+	/// Write a compiled material's fields and textures into the record.
+	/// An unset field returns to zero. Textures are loaded by variable and path for the fields that take them.
 	/// </summary>
 	void Apply( MaterialFile file, Func<string, string, GpuTexture> loadTexture, bool reload = false )
 	{
@@ -419,15 +477,26 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 				value = new float[field.Components];
 			}
 
-			for ( int i = 0; i < field.Components && i < value.Length; i++ )
-			{
-				if ( field.Kind == MaterialFieldKind.Float ) SetFloat( field.Offset + i * 4, value[i] );
-				else SetInt( field.Offset + i * 4, field.Kind == MaterialFieldKind.Bool ? (value[i] != 0 ? 1 : 0) : (int)MathF.Round( value[i] ) );
-			}
+			WriteField( field, value );
 		}
 
 		// Two-sided whether or not the surface has a field for it: no shader has to declare F_RENDER_BACKFACES
 		TwoSided = Backfaces( features ?? file.Ints );
+	}
+
+	void WriteField( MaterialField field, ReadOnlySpan<float> values )
+	{
+		values = values[..Math.Min( field.Components, values.Length )];
+		if ( field.Kind == MaterialFieldKind.Float )
+		{
+			Write( field.Offset, values );
+			return;
+		}
+
+		Span<int> converted = stackalloc int[values.Length];
+		for ( int i = 0; i < converted.Length; i++ )
+			converted[i] = field.Kind == MaterialFieldKind.Bool ? (values[i] != 0 ? 1 : 0) : (int)MathF.Round( values[i] );
+		WriteWords( field.Offset, converted );
 	}
 
 	/// <summary>Whether feature values turn <c>F_RENDER_BACKFACES</c> on.</summary>
@@ -534,8 +603,8 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 		return -1;
 	}
 
-	/// <summary>The textures <paramref name="file"/> gives this material's texture fields, by path: what <see cref="Reload(MaterialFile, FeatureRules, Func{string, GpuTexture})"/> loads.</summary>
-	internal IEnumerable<string> TexturesTaken( MaterialFile file )
+	/// <summary>The textures the file gives the incoming schema's texture fields, by path.</summary>
+	internal static IEnumerable<string> TexturesTaken( MaterialFile file, Sandbox.ShaderCompiler.MaterialLayout layout )
 	{
 		foreach ( var field in layout.Fields )
 		{

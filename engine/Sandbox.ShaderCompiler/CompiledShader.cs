@@ -40,6 +40,9 @@ public sealed class CompiledShader
 	/// <summary>Every file the compile read (the module, the modules it imports, the core includes), full paths.</summary>
 	public IReadOnlyList<string> Dependencies { get; init; } = [];
 
+	/// <summary>The content hashes of the sources actually read, or validated when this came from a cache.</summary>
+	internal IReadOnlyDictionary<string, string> DependencyHashes { get; set; }
+
 	/// <summary>Whether it came from the compiler's disk cache (<see cref="SlangCompiler.CacheFolder"/>).</summary>
 	public bool FromCache { get; init; }
 
@@ -197,6 +200,20 @@ public sealed record ShaderBinding( string Variable, int Set, int Binding, Bindi
 
 	/// <summary>A constant buffer's size in bytes, as compiled; 0 for other bindings.</summary>
 	public int Size { get; init; }
+
+	/// <summary>How Slang declared a buffer; old archives may not specify it.</summary>
+	public BufferBindingKind BufferType { get; init; }
+}
+
+/// <summary>The source type of a reflected storage buffer, when known.</summary>
+public enum BufferBindingKind
+{
+	/// <summary>No source metadata was supplied.</summary>
+	Unspecified,
+	/// <summary>A raw, byte-address buffer.</summary>
+	ByteAddress,
+	/// <summary>A buffer of typed elements.</summary>
+	Structured,
 }
 
 /// <summary>The <c>$Globals</c> constant buffer: where it is, how big, and its members.</summary>

@@ -15,38 +15,45 @@ internal static class AnnotationExpression
 		var question = TopLevel( text, "?", 0 );
 		if ( question < 0 ) return text;
 
-		// The ':' that pairs with this '?', past nested conditionals in the true branch
-		var depth = 0;
-		var colon = -1;
-		for ( int i = question + 1; i < text.Length && colon < 0; i++ )
+		var colon = MatchingColon( text, question );
+		if ( colon < 0 ) return text;
+		return Condition( text[..question], values ) != 0 ? Choose( text[(question + 1)..colon], values ) : Choose( text[(colon + 1)..], values );
+	}
+
+	static int MatchingColon( string text, int question )
+	{
+		int parentheses = 0, nested = 0;
+		for ( int i = question + 1; i < text.Length; i++ )
 		{
 			switch ( text[i] )
 			{
-				case '(': depth++; break;
-				case ')': depth--; break;
-				case '?' when depth == 0: depth += 1000; break;
-				case ':' when depth >= 1000: depth -= 1000; break;
-				case ':' when depth == 0: colon = i; break;
+				case '(': parentheses++; break;
+				case ')': parentheses--; break;
+				case '?' when parentheses == 0: nested++; break;
+				case ':' when parentheses == 0:
+					if ( nested-- == 0 ) return i;
+					break;
 			}
 		}
 
-		if ( colon < 0 ) return text;
-		return Condition( text[..question], values ) != 0 ? Choose( text[(question + 1)..colon], values ) : Choose( text[(colon + 1)..], values );
+		return -1;
 	}
 
 	/// <summary>A condition's value: comparisons 1 or 0, a name its value.</summary>
 	static int Condition( string text, Func<string, int?> values )
 	{
 		text = Unwrap( text );
+		var question = TopLevel( text, "?", 0 );
+		if ( question >= 0 && MatchingColon( text, question ) is var colon and >= 0 )
+			return Condition( Condition( text[..question], values ) != 0 ? text[(question + 1)..colon] : text[(colon + 1)..], values );
 		var either = TopLevel( text, "||", 0 );
 		if ( either >= 0 ) return Condition( text[..either], values ) != 0 || Condition( text[(either + 2)..], values ) != 0 ? 1 : 0;
 		var both = TopLevel( text, "&&", 0 );
 		if ( both >= 0 ) return Condition( text[..both], values ) != 0 && Condition( text[(both + 2)..], values ) != 0 ? 1 : 0;
 
-		foreach ( var op in Comparisons )
+		var (at, op) = Comparison( text );
+		if ( at >= 0 )
 		{
-			var at = TopLevel( text, op, 0 );
-			if ( at < 0 ) continue;
 			var a = Condition( text[..at], values );
 			var b = Condition( text[(at + op.Length)..], values );
 			return op switch
@@ -66,8 +73,25 @@ internal static class AnnotationExpression
 		return values?.Invoke( text ) ?? 0;
 	}
 
-	// Two-character ones first, so "<=" isn't read as "<"
+	// Equality binds less tightly than relational comparisons; at the same precedence take the rightmost operator
+	// so the expression to its left is evaluated before combining it with the right operand.
 	static readonly string[] Comparisons = ["==", "!=", "<=", ">=", "<", ">"];
+
+	static (int At, string Op) Comparison( string text )
+	{
+		var result = (At: -1, Op: (string)null);
+		for ( int i = 0; i < Comparisons.Length; i++ )
+		{
+			if ( i == 2 && result.At >= 0 ) break;
+			var op = Comparisons[i];
+			for ( int at = TopLevel( text, op, 0 ); at >= 0; at = TopLevel( text, op, at + op.Length ) )
+			{
+				if ( at > result.At ) result = (at, op);
+			}
+		}
+
+		return result;
+	}
 
 	/// <summary>The text trimmed, without parentheses around all of it.</summary>
 	static string Unwrap( string text )

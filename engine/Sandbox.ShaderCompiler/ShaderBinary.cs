@@ -131,7 +131,8 @@ internal static class ShaderBinary
 			w.Write( b.Count );
 			w.Write( (byte)b.Shape );
 			Annotations( w, b.Annotations );
-			w.Write( b.Size );
+			// Storage buffers never used this size word; old archives store zero, i.e. Unspecified.
+			w.Write( b.Kind == BindingKind.Buffer ? (int)b.BufferType : b.Size );
 		} );
 		w.Write( stage.Globals is not null );
 		if ( stage.Globals is { } g )
@@ -171,7 +172,17 @@ internal static class ShaderBinary
 		var kind = (StageKind)r.ReadByte();
 		var entry = Str( r );
 		var spirv = r.ReadBytes( r.ReadInt32() );
-		var bindings = List( r, () => new ShaderBinding( Str( r ), r.ReadInt32(), r.ReadInt32(), (BindingKind)r.ReadByte(), r.ReadInt32(), (TextureShape)r.ReadByte(), Annotations( r ) ) { Size = r.ReadInt32() } );
+		var bindings = List( r, () =>
+		{
+			var name = Str( r );
+			var (set, binding, bindingKind, count, shape, annotations) = (r.ReadInt32(), r.ReadInt32(), (BindingKind)r.ReadByte(), r.ReadInt32(), (TextureShape)r.ReadByte(), Annotations( r ));
+			var size = r.ReadInt32();
+			return new ShaderBinding( name, set, binding, bindingKind, count, shape, annotations )
+			{
+				Size = bindingKind == BindingKind.Buffer ? 0 : size,
+				BufferType = bindingKind == BindingKind.Buffer ? (BufferBindingKind)size : default,
+			};
+		} );
 		GlobalConstants globals = null;
 		if ( r.ReadBoolean() )
 		{

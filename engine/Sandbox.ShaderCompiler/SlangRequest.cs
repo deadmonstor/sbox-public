@@ -28,9 +28,10 @@ internal sealed unsafe class SlangRequest : IDisposable
 	/// searching <paramref name="searchPaths"/>. <paramref name="load"/> gets each file's full path and returns what Slang
 	/// compiles of it.
 	/// </summary>
-	public SlangRequest( string slangDirectory, IReadOnlyList<string> searchPaths, IReadOnlyDictionary<string, string> defines, bool vertex, bool optimizeAfter, Func<string, string> load, bool validateUniformity = true )
+	public SlangRequest( string slangDirectory, IReadOnlyList<string> searchPaths, IReadOnlyDictionary<string, string> defines, bool vertex, bool optimizeAfter, Func<string, string> load, bool validateUniformity = true, Action<string> missing = null )
 	{
 		this.load = load;
+		this.missing = missing;
 		using ( SlangCompiler.Zone( CompilePhase.Session ) ) session = SlangApi.Rent( slangDirectory );
 		handle = SlangApi.CreateCompileRequest( session );
 		files = new SlangFileSystem( Load );
@@ -94,6 +95,8 @@ internal sealed unsafe class SlangRequest : IDisposable
 		return args;
 	}
 
+	readonly Action<string> missing;
+
 	string Load( string path )
 	{
 		var full = Path.GetFullPath( path );
@@ -101,9 +104,14 @@ internal sealed unsafe class SlangRequest : IDisposable
 		else
 		{
 			// Imports find x.slang, a module; a Slang x.shader is found too (a surface's instance unit imports its own shader this way)
+			missing?.Invoke( full );
 			if ( !full.EndsWith( ".slang", StringComparison.OrdinalIgnoreCase ) ) return null;
 			full = Path.ChangeExtension( full, ".shader" );
-			if ( !ShaderFormat.IsSlangSourceFile( full ) ) return null;
+			if ( !ShaderFormat.IsSlangSourceFile( full ) )
+			{
+				if ( !File.Exists( full ) ) missing?.Invoke( full );
+				return null;
+			}
 		}
 
 		return load( full );

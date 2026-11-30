@@ -40,7 +40,7 @@ internal static class CompileCache
 	/// before; <paramref name="salt"/> when it's known already), the file's name and its text; whether it's the layout entry.
 	/// </summary>
 	public static string Key( string slangDirectory, ShaderTier tier, string path, string text, bool layout, string salt = null ) =>
-		Hash( $"{Format}|{Identity( slangDirectory )}|{tier}{salt ?? ShaderDeclaration.CacheSalt( text )}|{Path.GetFileName( path ).ToLowerInvariant()}|{layout}|{text}" );
+		Hash( $"{Format}|{ShaderCacheFile.DependencyPolicy}|{Identity( slangDirectory )}|{tier}{salt ?? ShaderDeclaration.CacheSalt( text )}|{Path.GetFileName( path ).ToLowerInvariant()}|{layout}|{text}" );
 
 	/// <summary>The file an entry for <paramref name="path"/> lives in, and the prefix every entry for that file shares.</summary>
 	static (string File, string Prefix) Place( string folder, string path, string key, bool layout )
@@ -56,15 +56,20 @@ internal static class CompileCache
 	/// compiles kept their hooks takes them from the text's declaration, every hook, so a compile made from it (an offline
 	/// compile from an older cache) keeps them whole.
 	/// </summary>
-	public static CompiledShader Load( string folder, IReadOnlyList<SlangOutput> offline, DependencyPaths paths, string slangDirectory, ShaderTier tier, string path, string text, bool layout = false, ShaderDeclaration declaration = null, string salt = null )
+	public static CompiledShader Load( string folder, IReadOnlyList<SlangOutput> offline, DependencyPaths paths, string slangDirectory, ShaderTier tier, string path, string text, bool layout = false, ShaderDeclaration declaration = null, string salt = null, (string Lf, string Crlf) recordHeader = default )
 	{
 		var key = Key( slangDirectory, tier, path, text, layout, salt ?? (declaration is null ? null : ShaderDeclaration.CacheSalt( declaration )) );
 		SurfaceHooks Declared() => tier == ShaderTier.Surface ? (declaration ??= ShaderDeclaration.Parse( text )).Material?.Hooks ?? SurfaceHooks.None : SurfaceHooks.None;
-		CompiledShader Read( ReadOnlySpan<byte> bytes, bool fromOffline ) => ShaderCacheFile.TryRead( bytes, fromOffline ? "" : key, paths.Resolve, ( r, dependencies ) => ShaderBinary.ReadShader( r, path, dependencies, fromOffline, Declared ), out var shader ) ? shader : null;
+		CompiledShader Read( ReadOnlyMemory<byte> bytes, bool fromOffline )
+		{
+			if ( !ShaderCacheFile.TryRead( bytes, fromOffline ? "" : key, paths.Resolve, ( r, dependencies ) => ShaderBinary.ReadShader( r, path, dependencies, fromOffline, Declared ), out var shader, out var hashes, recordHeader ) ) return null;
+			shader.DependencyHashes = hashes;
+			return shader;
+		}
 
 		foreach ( var output in offline )
 		{
-			if ( output.TryGet( key, out var bytes ) && Read( bytes.Span, true ) is { } compiled ) return compiled;
+			if ( output.TryGet( key, out var bytes ) && Read( bytes, true ) is { } compiled ) return compiled;
 		}
 
 		if ( folder is not null )
@@ -89,10 +94,16 @@ internal static class CompileCache
 	public static (string Key, byte[] Bytes, List<(string Name, string Hash)> Dependencies)? Entry( DependencyPaths paths, string slangDirectory, string path, string text, CompiledShader shader, bool layout, string salt = null )
 	{
 		var dependencies = new List<(string, string)>();
-		foreach ( var dependency in shader.Dependencies )
+		if ( shader.DependencyHashes is null ) return null;
+		foreach ( var (dependency, hash) in shader.DependencyHashes )
 		{
-			if ( paths.Name( dependency ) is not { } name ) return null;
-			dependencies.Add( (name, PassCache.FileHash( dependency )) );
+			var name = paths.Name( dependency );
+			if ( name is null )
+			{
+				if ( hash == ShaderCacheFile.MissingHash ) continue;
+				return null;
+			}
+			dependencies.Add( (name, hash) );
 		}
 
 		var key = Key( slangDirectory, shader.Tier, path, text, layout, salt );

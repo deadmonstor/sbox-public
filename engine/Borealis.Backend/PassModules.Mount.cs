@@ -142,11 +142,14 @@ public sealed partial class PassModules
 				catch ( ShaderCompileException e )
 				{
 					failedStages++;
-					lock ( stages )
+					var identity = IdentityOf( module );
+					lock ( stageGate )
 					{
-						failed[key] = (e, generation);
-						running.Remove( key );
-						runningSince.Remove( key );
+						if ( identity.Running.TryGetValue( key, out var running ) && ReferenceEquals( running.Task, task ) )
+						{
+							identity.Failed[key] = (e, generation);
+							identity.Running.Remove( key );
+						}
 					}
 
 					bool first;
@@ -213,7 +216,7 @@ public sealed partial class PassModules
 				if ( !module.Has( kind ) ) continue;
 				var values = StageValues( module, kind, settings, featureValues, null );
 				if ( !module.Has( kind, values ) ) continue;
-				if ( kind == StageKind.Vertex && !vertexWaves ) values[NoVertexWaves] = 1;
+				if ( kind == StageKind.Vertex && !vertexWaves && module.BindingNames().Contains( NoVertexWaves ) ) values[NoVertexWaves] = 1;
 				var key = StageKey( module, kind, values );
 				if ( !at.TryGetValue( key, out var i ) )
 				{
