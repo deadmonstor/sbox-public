@@ -71,21 +71,6 @@ struct AmbientLight
 
             float3 envMapColor = SampleEnvironmentMapLevel(localNormal, 1.0f, index, EnvMapTexture(asDynamicUniform(UniformIndex(index))));
 
-            // Adjust for subsurface scattering if enabled
-            /*#if (S_SUBSURFACE_SCATTERING == SUBSURFACE_SCATTERING_PREINTEGRATED)
-            {
-                float flSSSMask = 0;
-
-                float3 normalR = normalize(lerp(WorldNormal, vNormalWs, g_vAmbientNormalSoftness.r * flSSSMask));
-                float3 normalG = normalize(lerp(WorldNormal, vNormalWs, g_vAmbientNormalSoftness.g * flSSSMask));
-                float3 normalB = normalize(lerp(WorldNormal, vNormalWs, g_vAmbientNormalSoftness.b * flSSSMask));
-            
-                envMapColor.r = SampleEnvironmentMapLevel(normalR, 1.0f, index).r;
-                envMapColor.g = SampleEnvironmentMapLevel(normalG, 1.0f, index).g;
-                envMapColor.b = SampleEnvironmentMapLevel(normalB, 1.0f, index).b;
-            }
-            #endif*/
-
             // Over what the earlier probes left uncovered, until the pixel is covered
             ambientLightColor = lerp(ambientLightColor, envMapColor, 1.0 - accumulatedDistance);
             if ( blend.Cover( accumulatedDistance ) )
