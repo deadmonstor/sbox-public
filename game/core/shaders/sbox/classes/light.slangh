@@ -263,7 +263,7 @@ struct Light
         if ( !LightData.HasLightCookie() )
             return 1.0f;
 
-        float4 vSample = LightData.SampleLightCookie( LightData.GetCookieUV( vPositionWs ) );
+        float4 vSample = LightData.SampleLightCookieAt( vPositionWs );
         return vSample.rgb * vSample.a;
     }
 
@@ -307,8 +307,9 @@ struct Light
         if ( LightData.Type == LightType::LightTypeDirectional )
             return LightData.GetDirection();
 
-        float3 vLightDir = normalize(GetLightPosition() - vPositionWs);
-        return vLightDir;
+        float3 ray = GetLightPosition() - vPositionWs;
+        float distanceSq = dot( ray, ray );
+        return distanceSq > 1e-12f ? ray * rsqrt( distanceSq ) : 0.0f;
     }
 
     float GetLightAttenuation(float3 vPositionWs)
@@ -317,8 +318,10 @@ struct Light
             return 1.0f;
 
         const float3 vPositionToLightRayWs = GetLightPosition() - vPositionWs.xyz; // "L"
-        const float3 vPositionToLightDirWs = normalize(vPositionToLightRayWs.xyz);
-        const float flDistToLightSq = dot(vPositionToLightRayWs.xyz, vPositionToLightRayWs.xyz);
+        const float flDistToLightSq = dot( vPositionToLightRayWs, vPositionToLightRayWs );
+        if ( flDistToLightSq <= 1e-12f )
+            return 0.0f;
+        const float3 vPositionToLightDirWs = vPositionToLightRayWs * rsqrt( flDistToLightSq );
 
         float flOuterConeCos = LightData.SpotLightInnerOuterConeCosines.y;
         float flConeToDirection = dot(vPositionToLightDirWs.xyz, -LightData.GetDirection()) - flOuterConeCos;

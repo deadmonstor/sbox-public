@@ -24,6 +24,12 @@ Mode( Default );
     #define GROUP_SIZE_Z 4
     #define GROUP_SIZE ( GROUP_SIZE_X * GROUP_SIZE_Y * GROUP_SIZE_Z ) // two mask words, see PublishCandidates
 
+    // Four depth slices per slab. Each type's uint4 records candidate start, count, output start and capacity per cluster.
+    StructuredBuffer<uint4> CoarseClusterRanges < Attribute( "CoarseClusterRanges" ); >;
+    StructuredBuffer<uint> CoarseClusterIndices < Attribute( "CoarseClusterIndices" ); >;
+    RWByteAddressBuffer DecalAnimationExtras < Attribute( "DecalAnimationExtras" ); >;
+    groupshared uint SharedIndices[GROUP_SIZE];
+
     groupshared float4 SharedSphere[GROUP_SIZE]; // bounding sphere in cluster space, w = radius
     groupshared float4 SharedApex[GROUP_SIZE];   // spot apex in cluster space, w = range
     groupshared float4 SharedAxis[GROUP_SIZE];   // spot axis in cluster space, w = outer cone cosine, below -1 for no cone
@@ -156,9 +162,11 @@ Mode( Default );
         static ClusterBox From( ClusterSpace space, uint3 first, uint3 last )
         {
             ClusterBox box;
-            float2 uvMin = float2( first.xy ) * ClusterInvCounts.xy;
-            float2 uvMax = float2( last.xy + 1 ) * ClusterInvCounts.xy;
-            space.Bounds( uvMin, uvMax, Cluster::SliceToDepth( first.z ), Cluster::SliceToDepth( last.z + 1 ), box.Min, box.Max );
+            // Raster readers use their quad's top-left pixel for XY; widen both rejecting levels to enclose the reader.
+            float2 pad = 2.0f * ClusterScreenParams.zw;
+            float2 uvMin = float2( first.xy ) * ClusterInvCounts.xy - pad;
+            float2 uvMax = float2( last.xy + 1 ) * ClusterInvCounts.xy + pad;
+            space.Bounds( uvMin, uvMax, Cluster::SliceToDepth( first.z ) * 0.99f, Cluster::SliceToDepth( last.z + 1 ) * 1.01f, box.Min, box.Max );
             box.Sphere = float4( ( box.Min + box.Max ) * 0.5f, length( box.Max - box.Min ) * 0.5f );
             return box;
         }
@@ -194,7 +202,7 @@ Mode( Default );
         // the matrix can give it (bounded by its Frobenius norm), so a scaled envmap is never missed.
         bool TouchesEnvMap( EnvMapBounds envMap )
         {
-            float feather = max( envMap.Feathering, 0.0f );
+            float feather = max( envMap.Feathering, 0.0f ) + EnvMapEdgePad;
             float3 boxMin = envMap.BoxMin - feather;
             float3 boxMax = envMap.BoxMax + feather;
 
@@ -211,7 +219,7 @@ Mode( Default );
         // feathering and half a unit outside its box on each axis, plus a unit for rounding
         bool TouchesEnvMapBox( EnvMapBounds envMap )
         {
-            float grow = max( envMap.Feathering, 0.0f ) + 1.5f;
+            float grow = max( envMap.Feathering, 0.0f ) + EnvMapEdgePad + 1.0f;
             float3 boxMin = envMap.BoxMin - grow;
             float3 boxMax = envMap.BoxMax + grow;
 
@@ -304,6 +312,37 @@ Mode( Default );
         return 32 + bit;
     }
 
+    uint PopHighest( inout uint2 mask )
+    {
+        if ( mask.y != 0 )
+        {
+            uint bit = firstbithigh( mask.y );
+            mask.y &= ~( 1u << bit );
+            return 32 + bit;
+        }
+
+        uint bit = firstbithigh( mask.x );
+        mask.x &= ~( 1u << bit );
+        return bit;
+    }
+
+    void PrepareDecalAnimation( uint index )
+    {
+        const int offset = DecalBuffer[index].ExtraDataOffset;
+        if ( offset < 0 )
+            return;
+        const uint sequence = DecalAnimationExtras.Load( offset + 16 );
+        if ( sequence == 0xFFFFFF )
+            return;
+
+        float4 frame0, frame1;
+        float blend;
+        DecalSheetFrames( asfloat( DecalAnimationExtras.Load4( offset ) ), sequence, g_flTime, frame0, frame1, blend );
+        DecalAnimationExtras.Store4( offset + 52, asuint( frame0 ) );
+        DecalAnimationExtras.Store4( offset + 68, asuint( frame1 ) );
+        DecalAnimationExtras.Store( offset + 84, asuint( blend ) );
+    }
+
     [numthreads( GROUP_SIZE_X, GROUP_SIZE_Y, GROUP_SIZE_Z )]
     [shader( "compute" )] void MainCs( uint3 vThreadId : SV_DispatchThreadID, uint3 vGroupId : SV_GroupID, uint nGroupIndex : SV_GroupIndex )
     {
@@ -311,6 +350,25 @@ Mode( Default );
         const uint3 counts = uint3( ClusterCounts.xyz );
         const bool active = all( vThreadId < counts );
         const uint flatIndex = active ? Cluster::Flatten( vThreadId ) : 0;
+        if ( active && flatIndex < NumDecals )
+            PrepareDecalAnimation( flatIndex );
+        uint slab = vGroupId.z;
+        uint localIndex = flatIndex - slab * ( counts.x * counts.y * GROUP_SIZE_Z );
+        const uint4 lightRange = CoarseClusterRanges[slab * 3 + ClusterItemType_Light];
+        const uint4 decalRange = CoarseClusterRanges[slab * 3 + ClusterItemType_Decal];
+        const uint4 envRange = CoarseClusterRanges[slab * 3 + ClusterItemType_EnvMap];
+
+        // The entire group's slab is empty. Publish empty lists without preparing any cluster boxes.
+        if ( ( lightRange.y | decalRange.y | envRange.y ) == 0 )
+        {
+            if ( active )
+            {
+                ClusterItemCounts[Cluster::CountSlot( ClusterItemType_Light, flatIndex )] = 0;
+                ClusterItemCounts[Cluster::CountSlot( ClusterItemType_Decal, flatIndex )] = 0;
+                ClusterItemCounts[Cluster::CountSlot( ClusterItemType_EnvMap, flatIndex )] = 0;
+            }
+            return;
+        }
 
         ClusterSpace space = ClusterSpace::Create();
 
@@ -331,19 +389,21 @@ Mode( Default );
         // Lights
         //
         {
-            const uint itemCount = NumDynamicLights;
-            const uint capacity = Cluster::Capacity( ClusterItemType_Light );
-            const uint baseOffset = Cluster::IndexBase( ClusterItemType_Light, flatIndex );
+            const uint itemCount = lightRange.y;
+            const uint capacity = lightRange.w;
+            const uint baseOffset = lightRange.z + localIndex * capacity;
             uint count = 0;
             uint features = 0;
 
             for ( uint first = 0; first < itemCount; first += GROUP_SIZE, batch++ )
             {
-                const uint item = first + nGroupIndex;
+                const uint candidateIndex = first + nGroupIndex;
                 bool candidate = false;
 
-                if ( item < itemCount )
+                if ( candidateIndex < itemCount )
                 {
+                    const uint item = CoarseClusterIndices[lightRange.x + candidateIndex];
+                    SharedIndices[nGroupIndex] = item;
                     float4 sphere, apex, axis;
                     LightBounds( space, item, sphere, apex, axis );
                     SharedSphere[nGroupIndex] = sphere;
@@ -365,7 +425,7 @@ Mode( Default );
                         // the first dropped one measured the same as skipping (A10, saturated and ordinary views)
                         if ( count < capacity )
                         {
-                            ClusterItemIndices[baseOffset + count] = first + slot;
+                            ClusterItemIndices[baseOffset + count] = SharedIndices[slot];
                             features |= SharedFeatures[slot];
                             count++;
                         }
@@ -380,25 +440,30 @@ Mode( Default );
             }
 
             if ( active )
-                ClusterItemCounts[Cluster::CountSlot( ClusterItemType_Light, flatIndex )] = count | ( features << ClusterFeatureShift );
+                ClusterItemCounts[Cluster::CountSlot( ClusterItemType_Light, flatIndex )] = Cluster::PackRange( count, baseOffset, features );
         }
 
         //
         // Decals
         //
         {
-            const uint itemCount = NumDecals;
-            const uint capacity = Cluster::Capacity( ClusterItemType_Decal );
-            const uint baseOffset = Cluster::IndexBase( ClusterItemType_Decal, flatIndex );
+            const uint itemCount = decalRange.y;
+            const uint capacity = decalRange.w;
+            const uint end = decalRange.z + ( localIndex + 1 ) * capacity;
             uint count = 0;
+            uint features = 0;
 
-            for ( uint first = 0; first < itemCount; first += GROUP_SIZE, batch++ )
+            // Keep the highest paint-order decals and write them back to front into an ascending run.
+            for ( uint remaining = itemCount; remaining != 0; batch++ )
             {
-                const uint item = first + nGroupIndex;
+                const uint first = ( remaining - 1 ) & ~( GROUP_SIZE - 1u );
+                const uint candidateIndex = first + nGroupIndex;
                 bool candidate = false;
 
-                if ( item < itemCount )
+                if ( candidateIndex < remaining )
                 {
+                    const uint item = CoarseClusterIndices[decalRange.x + candidateIndex];
+                    SharedIndices[nGroupIndex] = item;
                     float4 sphere = DecalBounds( space, item );
                     SharedSphere[nGroupIndex] = sphere;
                     candidate = groupBox.TouchesSphere( sphere );
@@ -409,19 +474,22 @@ Mode( Default );
                 [loop]
                 while ( any( mask != 0 ) )
                 {
-                    const uint slot = PopLowest( mask );
-                    if ( active && count < capacity && clusterBox.TouchesSphere( SharedSphere[slot] ) )
+                    const uint slot = PopHighest( mask );
+                    if ( active && features == 0 && clusterBox.TouchesSphere( SharedSphere[slot] ) )
                     {
-                        ClusterItemIndices[baseOffset + count] = first + slot;
-                        count++;
+                        if ( count < capacity )
+                            ClusterItemIndices[end - ++count] = SharedIndices[slot];
+                        else
+                            features = ClusterFeature_Overflow;
                     }
                 }
 
                 EndBatch();
+                remaining = first;
             }
 
             if ( active )
-                ClusterItemCounts[Cluster::CountSlot( ClusterItemType_Decal, flatIndex )] = count;
+                ClusterItemCounts[Cluster::CountSlot( ClusterItemType_Decal, flatIndex )] = Cluster::PackRange( count, count == 0 ? 0 : end - count, features );
         }
 
         //
@@ -429,45 +497,25 @@ Mode( Default );
         // each cluster's sphere and then its pixels' box, lowest index first so the list stays sorted
         //
         {
-            // Made here, not with the other boxes: live through the lights and decals they cost 19 VGPRs (96 to 77 on RDNA 2).
-            // The cluster's pixels for the envmaps' box test: a pixel takes its quad's top-left pixel's tile (Cluster::ComputeIndex),
-            // so two pixels wider each way, and its own depth slice, a percent deeper each way for the logarithm's rounding
-            ClusterBox pixelBox;
-            {
-                float2 pad = 2.0f * ClusterScreenParams.zw;
-                float2 uvMin = float2( clusterCoord.xy ) * ClusterInvCounts.xy - pad;
-                float2 uvMax = float2( clusterCoord.xy + 1 ) * ClusterInvCounts.xy + pad;
-                space.Bounds( uvMin, uvMax, Cluster::SliceToDepth( clusterCoord.z ) * 0.99f, Cluster::SliceToDepth( clusterCoord.z + 1 ) * 1.01f, pixelBox.Min, pixelBox.Max );
-                pixelBox.Sphere = 0;
-            }
-
-            // The group's, padded the same: it holds every cluster's pixel box, so an envmap it misses no cluster of the group takes
-            ClusterBox groupPixelBox;
-            {
-                float2 pad = 2.0f * ClusterScreenParams.zw;
-                float2 uvMin = float2( groupFirst.xy ) * ClusterInvCounts.xy - pad;
-                float2 uvMax = float2( groupLast.xy + 1 ) * ClusterInvCounts.xy + pad;
-                space.Bounds( uvMin, uvMax, Cluster::SliceToDepth( groupFirst.z ) * 0.99f, Cluster::SliceToDepth( groupLast.z + 1 ) * 1.01f, groupPixelBox.Min, groupPixelBox.Max );
-                groupPixelBox.Sphere = 0;
-            }
-
-            const uint itemCount = NumEnvironmentMaps;
+            const uint itemCount = envRange.y;
             const bool boxTest = ClusterCapacitiesVec.w != 0;
-            const uint capacity = Cluster::Capacity( ClusterItemType_EnvMap );
-            const uint baseOffset = Cluster::IndexBase( ClusterItemType_EnvMap, flatIndex );
+            const uint capacity = envRange.w;
+            const uint baseOffset = envRange.z + localIndex * capacity;
             uint count = 0;
             uint features = 0;
 
             for ( uint first = 0; first < itemCount; first += GROUP_SIZE, batch++ )
             {
-                const uint item = first + nGroupIndex;
+                const uint candidateIndex = first + nGroupIndex;
                 bool candidate = false;
 
-                if ( item < itemCount )
+                if ( candidateIndex < itemCount )
                 {
+                    const uint item = CoarseClusterIndices[envRange.x + candidateIndex];
+                    SharedIndices[nGroupIndex] = item;
                     EnvMapBounds envMap = EnvMapBounds::Load( space, item );
                     envMap.Store( nGroupIndex );
-                    candidate = groupBox.TouchesEnvMap( envMap ) && ( !boxTest || groupPixelBox.TouchesEnvMapBox( envMap ) );
+                    candidate = groupBox.TouchesEnvMap( envMap ) && ( !boxTest || groupBox.TouchesEnvMapBox( envMap ) );
                 }
 
                 uint2 mask = PublishCandidates( batch, nGroupIndex, candidate );
@@ -479,10 +527,10 @@ Mode( Default );
                     if ( active )
                     {
                         EnvMapBounds envMap = EnvMapBounds::Staged( slot );
-                        if ( clusterBox.TouchesEnvMap( envMap ) && ( !boxTest || pixelBox.TouchesEnvMapBox( envMap ) ) )
+                        if ( clusterBox.TouchesEnvMap( envMap ) && ( !boxTest || clusterBox.TouchesEnvMapBox( envMap ) ) )
                         {
                             if ( count < capacity )
-                                ClusterItemIndices[baseOffset + count++] = first + slot;
+                                ClusterItemIndices[baseOffset + count++] = SharedIndices[slot];
                             else
                                 features |= ClusterFeature_Overflow;
                         }
@@ -493,7 +541,7 @@ Mode( Default );
             }
 
             if ( active )
-                ClusterItemCounts[Cluster::CountSlot( ClusterItemType_EnvMap, flatIndex )] = count | ( features << ClusterFeatureShift );
+                ClusterItemCounts[Cluster::CountSlot( ClusterItemType_EnvMap, flatIndex )] = Cluster::PackRange( count, baseOffset, features );
         }
     }
 

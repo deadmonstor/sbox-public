@@ -188,7 +188,7 @@ public struct SurfaceInput
 	public float3 CameraDirection;   // world, the camera's forward
 	public bool Orthographic;        // the view's projection is orthographic: view rays are parallel, along CameraDirection
 	public float4x4 WorldToProjection;   // world to clip space; a direction (w 0) relative to the camera projects as a point relative to it
-	public float3 ScenePosition;     // world: where the view ray through the pixel meets the opaque scene behind it (the depth buffer), as RecoverWorldPosFromProjectedDepthAndRay finds it
+	public float3 ScenePosition;     // world: where the view ray through the pixel meets the opaque scene behind it
 	public float2 FrameBufferUvScale;  // ScreenUv to the frame-buffer copy's uv (it may be larger than the view)
 	public bool Skybox;              // drawn in the 3D skybox's view (today's D_SKYBOX combo), whose reprojection from the world is wrong
 	public float ToneMapScale;       // the view's tone map scalar (g_flToneMapScalarLinear): what the frame's exposure multiplies by

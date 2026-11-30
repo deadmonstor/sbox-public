@@ -35,6 +35,9 @@ struct Decal
 StructuredBuffer<Decal> DecalBuffer EXTERNAL_DESC_SET( t, g_viewSet, 2 );
 ByteAddressBuffer DecalsExtraDataBuffer EXTERNAL_DESC_SET( t, g_viewSet, 3 );
 
+// A draw can set these receiver bits in its render attributes; objects with no bits accept every decal.
+uint g_nDecalReceiverMask < Attribute( "DecalReceiverMask" ); Default( 0 ); >;
+
 float4 UnpackColor(uint packedColor)
 {
     float a = ((packedColor >> 24) & 0xFF) / 255.0;
@@ -132,19 +135,15 @@ float3x3 DecalRotation( float4 quat )
 	return rot;
 }
 
-// A decal's sheet frames, as Sheet::Blended takes them before the decal's UV: frame 0 and 1 as offset and size, and the
-// blend between them. A decal's sheet data and sequence are the wave's own (ClusterForEach) and the time is the frame's,
-// so every lookup is the same for the whole wave, and what's worked out from them is read back to scalar registers as
-// it's made, rather than four lookups held in vector ones at once. (The compiler drops a read of a lookup itself.) Same
-// lookups and the same sums as SampleSheetData
-bool DecalSheetFrames( float4 data, float sequence, float time, out float4 frame0, out float4 frame1, out float blend )
+#ifdef CLUSTERED_LIGHT_CULLING_CS
+// Prepared once per decal by the culling dispatch, before any receiving fragment reads it.
+void DecalSheetFrames( float4 data, uint sequence, float time, out float4 frame0, out float4 frame1, out float blend )
 {
 	frame0 = float4( 0, 0, 1, 1 );
-	frame1 = float4( 0, 0, 1, 1 );
+	frame1 = frame0;
 	blend = 0;
-
 	if ( data.w == 0 )
-		return false;
+		return;
 
 	SheetDataSamplerParams_t params;
 	params.m_flSheetTextureBaseV = data.x;
@@ -153,50 +152,34 @@ bool DecalSheetFrames( float4 data, float sequence, float time, out float4 frame
 	params.m_flSheetTextureWidth = data.y;
 	params.m_flSheetSequenceCount = data.w;
 	params.m_flSequenceAnimationTimescale = 1.0f;
-	params.m_flSequenceIndex = fmod( sequence, data.w );
+	params.m_flSequenceIndex = fmod( float( sequence ), data.w );
 	params.m_flSequenceAnimationTime = time;
 
-	float flV = SheetTextureVCoord( params );
-	float flClamp = WaveReadLaneFirst( g_SheetTexture.SampleLevel( g_sPointWrap, float2( 0, flV ), 0 ).z );
-
-	float flSequenceIndexingTime = 1.0 * params.m_flSheetTextureWidth * 0.5 * params.m_flSequenceAnimationTime * params.m_flSequenceAnimationTimescale;
-	float flFractionalFrameIndex = frac( flSequenceIndexingTime );
-	float flTexFrameIndex = 2.0 * floor( flSequenceIndexingTime );
-	if ( flClamp > 0 )
-		flTexFrameIndex = min( params.m_flSheetTextureWidth - 2, flTexFrameIndex );
-	else
-		flTexFrameIndex = fmod( flTexFrameIndex, params.m_flSheetTextureWidth );
-	flTexFrameIndex = flTexFrameIndex * params.m_flOOSheetTextureWidth;
-
-	float2 vControl = WaveReadLaneFirst( g_SheetTexture.SampleLevel( g_sPointWrap, float2( flTexFrameIndex, flV ), 0 ).xw );
-	blend = WaveReadLaneFirst( lerp( vControl.x, vControl.y, flFractionalFrameIndex ) );
-
-	float4 vCrop = WaveReadLaneFirst( g_SheetTexture.SampleLevel( g_sPointWrap, float2( flTexFrameIndex + params.m_flOOSheetTextureWidth, flV + params.m_flOOSheetTextureHeight ), 0 ) );
-	float2 vCroppedSize = WaveReadLaneFirst( vCrop.zw - vCrop.xy );
-
-	float4 vBounds = WaveReadLaneFirst( g_SheetTexture.SampleLevel( g_sPointWrap, float2( flTexFrameIndex, flV + params.m_flOOSheetTextureHeight ), 0 ) );
-	float2 vUncroppedSize = ( vBounds.zw - vBounds.xy ) / vCroppedSize.xy;
-	vBounds.xy -= vCrop.xy * vUncroppedSize.xy;
-	vBounds.zw = vBounds.xy + vUncroppedSize.xy;
-	frame0 = WaveReadLaneFirst( float4( vBounds.xy, vBounds.zw - vBounds.xy ) );
-
-	vBounds = WaveReadLaneFirst( g_SheetTexture.SampleLevel( g_sPointWrap, float2( flTexFrameIndex, flV + 2.0 * params.m_flOOSheetTextureHeight ), 0 ) );
-	vUncroppedSize = ( vBounds.zw - vBounds.xy ) / vCroppedSize.xy;
-	vBounds.xy -= vCrop.xy * vUncroppedSize.xy;
-	vBounds.zw = vBounds.xy + vUncroppedSize.xy;
-	frame1 = WaveReadLaneFirst( float4( vBounds.xy, vBounds.zw - vBounds.xy ) );
-
-	return true;
+	SheetDataSamplerOutput_t frames = SampleSheetData( g_sPointWrap, g_SheetTexture, params, false );
+	frame0 = float4( frames.m_vFrame0Bounds.xy, frames.m_vFrame0Bounds.zw - frames.m_vFrame0Bounds.xy );
+	frame1 = float4( frames.m_vFrame1Bounds.xy, frames.m_vFrame1Bounds.zw - frames.m_vFrame1Bounds.xy );
+	blend = frames.m_flAnimationBlendValue;
 }
+#endif
 
 struct Decals
 {
+	static float4 Sample( Texture2D texture, int samplerIndex, float2 uv, float2 dx, float2 dy )
+	{
+		if ( samplerIndex < 0 )
+			return texture.SampleGrad( g_sTrilinearClamp, uv, dx, dy );
+		return texture.SampleGrad( Bindless::GetSampler( asDynamicUniform( samplerIndex ) ), uv, dx, dy );
+	}
+
 	static bool Resolve(
 		Decal decal,
 		float3 worldPosition, float3 ddxWorldPos, float3 ddyWorldPos,
 		in out Material material
 	)
 	{
+		if ( ( decal.ExclusionBitMask & g_nDecalReceiverMask ) != 0 )
+			return false;
+
 		float3 decalPosition = TransformPoint( decal, worldPosition );
 	    [branch] if (all(decalPosition.xyz >= -0.5.xxx) && all(decalPosition.xyz <= 0.5.xxx))
         {
@@ -226,7 +209,6 @@ struct Decals
 
 			// Only reached from ClusterForEach, so the decal and every index read from it are wave-uniform.
 			// Slang can't prove it, hence asDynamicUniform
-			int samplerIndex = 0;
 
 			if ( color > 0 )
 			{
@@ -234,20 +216,19 @@ struct Decals
 				uint blendMode = 0;
 				float4 decal_albedo = float4( 0, 0, 0, 0 );
 				float flHeightCoverageMask = 1;
+				uint emissionIdx = 0;
+				int samplerIndex = -1;
 
 				Texture2D texture = Bindless::GetTexture2D( asDynamicUniform( UniformIndex( color ) ) );
 
 				if ( decal.ExtraDataOffset >= 0 )
 				{
-					float4 sheetData = asfloat( DecalsExtraDataBuffer.Load4( decal.ExtraDataOffset ) );
 					uint sequence = DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 16 );
 					colorMix = asfloat( DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 20 ) );
 					blendMode = DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 24 ) & 3;
 					uint heightIdx = DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 28 );
-					samplerIndex = DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 36 );
-					uint emissionIdx = DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 40 );
-
-					SamplerState textureSampler = Bindless::GetSampler( asDynamicUniform( samplerIndex ) );
+					samplerIndex = asint( DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 36 ) );
+					emissionIdx = DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 40 );
 
 					if ( heightIdx > 0 )
 					{
@@ -257,15 +238,12 @@ struct Decals
 						Texture2D tHeightmap = Bindless::GetTexture2D( asDynamicUniform( UniformIndex( heightIdx ) ) );
 	
 						float3x3 rot = DecalRotation( decal.Quat );
-						ParallaxOcclusion_Grad(
-							decalUV,
-							normalize(g_vCameraPositionWs - worldPosition),
-							float3x3(-rot[1], -rot[2], -rot[0]),
-							strength,
-							decalUV.xy, gradUV.xy, gradUV.zw,
-							tHeightmap,
-							textureSampler
-						);
+						float3 view = normalize( g_vCameraPositionWs - worldPosition );
+						float3x3 basis = float3x3( -rot[1], -rot[2], -rot[0] );
+						if ( samplerIndex < 0 )
+							ParallaxOcclusion_Grad( decalUV, view, basis, strength, decalUV, gradUV.xy, gradUV.zw, tHeightmap, g_sTrilinearClamp );
+						else
+							ParallaxOcclusion_Grad( decalUV, view, basis, strength, decalUV, gradUV.xy, gradUV.zw, tHeightmap, Bindless::GetSampler( asDynamicUniform( samplerIndex ) ) );
 
 						// Sanity
 						decalUV = saturate( decalUV );
@@ -277,7 +255,7 @@ struct Decals
 						
 						// Compute the height coverage mask
 
-						float flHeightmap = tHeightmap.SampleGrad( textureSampler, decalUV.xy, gradUV.xy, gradUV.zw ).r;
+						float flHeightmap = Sample( tHeightmap, samplerIndex, decalUV, gradUV.xy, gradUV.zw ).r;
 						if ( flCoverageAmount > 0.0f )
 						{
 							float flCoverageRangeClamped = min( flCoverageRange, min( flCoverageAmount, 1.0f - flCoverageAmount ) );
@@ -287,31 +265,23 @@ struct Decals
 
 					if ( sequence != 0xFFFFFF )
 					{
-						// As Sheet::Blended
-						float4 frame0, frame1;
-						float blend;
-						DecalSheetFrames( sheetData, sequence, g_flTime, frame0, frame1, blend );
+						float4 frame0 = asfloat( DecalsExtraDataBuffer.Load4( decal.ExtraDataOffset + 52 ) );
+						float4 frame1 = asfloat( DecalsExtraDataBuffer.Load4( decal.ExtraDataOffset + 68 ) );
+						float blend = asfloat( DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 84 ) );
 						float2 a = frame0.xy + ( decalUV * frame0.zw );
 						float2 b = frame1.xy + ( decalUV * frame1.zw );
 
-						decal_albedo = texture.SampleGrad( textureSampler, a.xy, gradUV.xy, gradUV.zw );
+						decal_albedo = Sample( texture, samplerIndex, a, gradUV.xy * frame0.zw, gradUV.zw * frame0.zw );
 
 						if ( blend > 0 )
 						{
-							float4 col2 = texture.SampleGrad( textureSampler, b.xy, gradUV.xy, gradUV.zw );
+							float4 col2 = Sample( texture, samplerIndex, b, gradUV.xy * frame1.zw, gradUV.zw * frame1.zw );
 							decal_albedo = lerp( decal_albedo, col2, blend );
 						}
 					}
 					else
 					{
-						decal_albedo = texture.SampleGrad( textureSampler, decalUV.xy, gradUV.xy, gradUV.zw );
-					}
-					
-					if ( emissionIdx > 0 )
-					{
-						float strength = asfloat( DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 44 ) );
-						float4 decal_emission = Bindless::GetTexture2D( asDynamicUniform( UniformIndex( emissionIdx ) ) ).SampleGrad( textureSampler, decalUV.xy, gradUV.xy, gradUV.zw );
-						material.Emission = lerp( material.Emission, decal_emission.rgb * strength, decal_albedo.a );
+						decal_albedo = Sample( texture, samplerIndex, decalUV, gradUV.xy, gradUV.zw );
 					}
 				}
 				else
@@ -336,6 +306,16 @@ struct Decals
 					decal_albedo.rgb *= decalAttenuation;
 				decal_albedo.a *= decalAttenuation;
 				decal_albedo.a *= flHeightCoverageMask;
+				if ( decal_albedo.a <= 0.0f )
+					return false;
+
+				if ( emissionIdx > 0 )
+				{
+					float strength = asfloat( DecalsExtraDataBuffer.Load( decal.ExtraDataOffset + 44 ) );
+					Texture2D emissionTexture = Bindless::GetTexture2D( asDynamicUniform( UniformIndex( emissionIdx ) ) );
+					float3 emission = Sample( emissionTexture, samplerIndex, decalUV, gradUV.xy, gradUV.zw ).rgb;
+					material.Emission = lerp( material.Emission, emission * strength, decal_albedo.a );
+				}
 
 				if ( blendMode == 1 )
 					material.Albedo *= lerp( 1, decal_albedo.rgb, colorMix * decal_albedo.a );
@@ -349,8 +329,8 @@ struct Decals
 				{
 					// The rotation before the lookup: worked out after it, its nine values were made while the lookup was held
 					float3x3 rot = DecalRotation( decal.Quat );
-					SamplerState textureSampler = Bindless::GetSampler( asDynamicUniform( samplerIndex ) );
-					float3 normalts = DecodeNormal( Bindless::GetTexture2D( asDynamicUniform( UniformIndex( normal ) ) ).SampleGrad( textureSampler, decalUV.xy, gradUV.xy, gradUV.zw ).xyz );
+					Texture2D normalTexture = Bindless::GetTexture2D( asDynamicUniform( UniformIndex( normal ) ) );
+					float3 normalts = DecodeNormal( Sample( normalTexture, samplerIndex, decalUV, gradUV.xy, gradUV.zw ).xyz );
 
 					float3 normal = TransformNormal( normalts, -rot[0], -rot[1], -rot[2] );
 
@@ -359,19 +339,13 @@ struct Decals
 
 				if ( rma > 0 )
 				{
-					SamplerState textureSampler = Bindless::GetSampler( asDynamicUniform( samplerIndex ) );
-					float4 decal_rma = Bindless::GetTexture2D( asDynamicUniform( UniformIndex( rma ) ) ).SampleGrad( textureSampler, decalUV.xy, gradUV.xy, gradUV.zw );
+					Texture2D rmaTexture = Bindless::GetTexture2D( asDynamicUniform( UniformIndex( rma ) ) );
+					float4 decal_rma = Sample( rmaTexture, samplerIndex, decalUV, gradUV.xy, gradUV.zw );
 					material.Roughness = lerp( material.Roughness, decal_rma.r, decal_albedo.a );
 					material.Metalness = lerp( material.Metalness, decal_rma.g, decal_albedo.a );
 					material.AmbientOcclusion = lerp( material.AmbientOcclusion, decal_rma.b, decal_albedo.a );
 				}
 			}
-
-			// we can do masks here, we just need to pass them through instance data per object
-			// if ( decal.Mask & instance.mask == 0 )
-			// {
-			// 		continue;
-			// }
 
 			return true;
 		}

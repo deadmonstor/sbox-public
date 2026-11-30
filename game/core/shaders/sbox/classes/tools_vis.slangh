@@ -200,11 +200,13 @@ struct ToolsVis
     #endif
     }
 
-    // Where the pixel's cluster left lights or probes out for want of room (ClusterFeature_Overflow): diagonal magenta
+    // Where the pixel's cluster left items out for want of room (ClusterFeature_Overflow): diagonal magenta
     // stripes over the view's colour, so a creator sees where a crowded spot drops some
     void HandleClusterOverflow(inout float4 vColor, ClusterRange lightRange, ClusterRange envRange, float4 PositionSs)
     {
-        bool overflow = ( ( lightRange.Features | envRange.Features ) & ClusterFeature_Overflow ) != 0;
+        uint decalSlot = Cluster::CountSlot( ClusterItemType_Decal, Cluster::Index( PositionSs ) );
+        uint decalFeatures = ClusterItemCounts[decalSlot] >> ClusterFeatureShift;
+        bool overflow = ( ( lightRange.Features | envRange.Features | decalFeatures ) & ClusterFeature_Overflow ) != 0;
         if ( overflow && ( ( uint( PositionSs.x + PositionSs.y ) / 6 ) & 1 ) != 0 )
             vColor.rgb = float3( 1.0, 0.0, 1.0 );
     }

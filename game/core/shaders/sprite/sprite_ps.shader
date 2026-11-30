@@ -466,7 +466,7 @@ void UnpackFogAndAlpha( uint packed, out float fogStrength, out float alphaCutof
 
 	if ( sprite.DepthFeather > 0 )
 	{
-		float3 pos = Depth::GetWorldPosition( i.vPositionSs.xy );
+		float3 pos = Depth::GetWorldPosition( i.vPositionSs.xy - g_vViewportOffset );
 		float3 spriteWorldPos = i.vPositionWithOffsetWs.xyz + g_vHighPrecisionLightingOffsetWs.xyz;
 
 		float dist = distance( pos, spriteWorldPos );

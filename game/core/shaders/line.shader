@@ -113,7 +113,7 @@ static float4 ShadeLine( Material m )
 	// Do alpha calculations early
 	if ( g_DepthFeather > 0 )
 	{
-		float3 pos = Depth::GetWorldPosition( m.ScreenPosition.xy );
+		float3 pos = Depth::GetWorldPosition( m.ScreenPosition.xy - g_vViewportOffset );
 
 		float dist = distance( pos, m.WorldPosition.xyz );
 		float feather = clamp(dist / g_DepthFeather, 0.0, 1.0 );

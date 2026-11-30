@@ -396,7 +396,7 @@ SurfaceInput MakeSurfaceInput( PixelInput i )
 	s.Camera = g_vCameraPositionWs;
 	s.Time = g_flTime;
 	s.ScreenPosition = i.vPositionSs;
-	s.ScreenUv = i.vPositionSs.xy * g_vInvViewportSize;
+	s.ScreenUv = CalculateViewportUv( i.vPositionSs.xy );
 	s.View = normalize( g_vCameraPositionWs - s.Position );
 	// From the lighting origin (the main view's camera, also in its shadow views), so distance fades agree across passes
 	s.ViewDistance = length( i.vPositionWithOffsetWs.xyz );
@@ -417,9 +417,7 @@ SurfaceInput MakeSurfaceInput( PixelInput i )
 	s.CameraDirection = g_vCameraDirWs;
 	s.Orthographic = g_matViewToProjection[3].w != 0;
 	s.WorldToProjection = g_matWorldToProjection;
-	// As glass.shader finds it: the ray along the camera's forward in an orthographic view, through the pixel otherwise
-	float3 ray = s.Orthographic ? g_vCameraDirWs : normalize( i.vPositionWithOffsetWs.xyz );
-	s.ScenePosition = RecoverWorldPosFromProjectedDepthAndRay( 1.0 - Depth::GetNormalized( i.vPositionSs.xy ), ray );
+	s.ScenePosition = Depth::GetWorldPosition( i.vPositionSs.xy - g_vViewportOffset );
 	s.FrameBufferUvScale = g_vFrameBufferCopyInvSizeAndUvScale.zw;
 	s.Skybox = kSurfaceSkybox;
 	s.ToneMapScale = g_flToneMapScalarLinear;

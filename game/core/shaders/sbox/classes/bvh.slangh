@@ -44,7 +44,8 @@ struct Bvh
         hit.Normal = float3( 0.0, 0.0, 0.0 );
         hit.Barycentrics = float2( 0.0, 0.0 );
 
-        const float3 vInverse = 1.0 / vDirection;
+        const bool3 parallel = vDirection == 0.0f;
+        const float3 vInverse = 1.0f / select( parallel, 1.0f, vDirection );
         bool bFound = false;
         bool bFacing = false;
 
@@ -57,10 +58,16 @@ struct Bvh
         {
             const BvhNode node = g_BvhNodes[i];
 
+            if ( any( parallel && ( vOrigin < node.Mins || vOrigin > node.Maxs ) ) )
+            {
+                i = node.Skip;
+                continue;
+            }
+
             const float3 t0 = ( node.Mins - vOrigin ) * vInverse;
             const float3 t1 = ( node.Maxs - vOrigin ) * vInverse;
-            const float3 lo = min( t0, t1 );
-            const float3 hi = max( t0, t1 );
+            const float3 lo = select( parallel, -3.402823e38f, min( t0, t1 ) );
+            const float3 hi = select( parallel, 3.402823e38f, max( t0, t1 ) );
             const float flNear = max( max( lo.x, lo.y ), lo.z );
             const float flFar = min( min( hi.x, hi.y ), hi.z );
 

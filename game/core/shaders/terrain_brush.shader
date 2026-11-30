@@ -23,7 +23,6 @@ struct PixelInput
 	float3 DecalRight			: TEXCOORD1;
 	float3 DecalForward			: TEXCOORD2;
 	float3 DecalUp				: TEXCOORD3;
-	float3 CameraToPositionRay	: TEXCOORD4;
 	float3 DecalOrigin			: TEXCOORD5;
 
     #if ( PROGRAM == VFX_PROGRAM_VS )
@@ -52,7 +51,6 @@ struct PixelInput
 		o.DecalForward = float3( 1.0, 0, 0 );
 		o.DecalUp = float3( 0, 0, 1.0 );
 
-        o.CameraToPositionRay.xyz = CalculateCameraToPositionRayWs( vVertexPosWs );
 
 		return o;
 	}
@@ -93,13 +91,6 @@ struct PixelInput
 
     #include "sbox/final_combiner.slangh"
 
-	// Could use Depth::GetWorldPosition in the future if it supports giving rays?
-	float3 CalculateWorldSpacePosition( float3 vCameraToPositionRayWs, float2 vPositionSs )
-	{
-		float depth = Depth::GetNormalized( vPositionSs.xy );
-		return RecoverWorldPosFromProjectedDepthAndRay( depth, vCameraToPositionRayWs );
-	}
-	
 	//-----------------------------------------------------------------------------------------------------------------
 	float3 CaclulateDecalSpacePosition( float3 vPositionWs, float3 vDecalOrigin, float3 DecalRight, float3 DecalUp, float3 DecalForward )
 	{
@@ -129,7 +120,7 @@ struct PixelInput
 
 	[shader( "pixel" )] float4 MainPs( PixelInput i ) : SV_Target0
 	{
-        float3 vPositionWs = CalculateWorldSpacePosition( i.CameraToPositionRay, i.ScreenPosition.xy );
+        float3 vPositionWs = Depth::GetWorldPosition( i.ScreenPosition.xy - g_vViewportOffset );
 		float3 vPositionDs = CaclulateDecalSpacePosition( vPositionWs, i.DecalOrigin, i.DecalRight, i.DecalUp, i.DecalForward );
 
 		if ( InDecalBounds( vPositionWs, i.DecalOrigin, i.DecalRight, i.DecalUp, i.DecalForward ) )

@@ -74,8 +74,7 @@ public struct Glass : ICompositeSurface, IShadowSurface
 
 		if ( Quality != GlassSimple )
 		{
-			float3 behind = i.ScenePosition - i.Camera;
-			float distanceVs = distance( i.PositionFromOrigin, behind );
+			float distanceVs = distance( i.Position, i.ScenePosition );
 			float3 refracted = i.PositionFromOrigin + refract( ray, m.Normal, 1.0 / RefractionStrength ) * distanceVs;
 
 			// Where the refracted ray lands on screen; an orthographic view and the 3D skybox keep the pixel's own
@@ -88,9 +87,9 @@ public struct Glass : ICompositeSurface, IShadowSurface
 			}
 
 			// Blurred by roughness and the grazing angle, through the copy's mips
-			float amount = BlurAmount * m.Roughness * ( 1.0 - ( 1.0 / distanceVs ) );
-			amount /= nDotV;
-			float4 refraction = GlassFrameBufferCopy.SampleLevel( GlassTrilinearMirror, screen * i.FrameBufferUvScale, sqrt( amount ) * 7 );
+			float amount = BlurAmount * m.Roughness * ( 1.0 - rcp( max( distanceVs, 1.0 ) ) );
+			float lod = sqrt( saturate( amount / max( nDotV, 1.0e-4 ) ) ) * 7.0;
+			float4 refraction = GlassFrameBufferCopy.SampleLevel( GlassTrilinearMirror, screen * i.FrameBufferUvScale, lod );
 
 			m.Emission = lerp( refraction.xyz, 0.0, environment );
 			m.Emission *= m.Albedo * ( 1.0 - m.Roughness * AlbedoAbsorption );

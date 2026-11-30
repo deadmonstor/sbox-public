@@ -27,10 +27,8 @@ DynamicCombo( D_MSAA_NORMALS, 0..1, Sys( PC ) );
 
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------
 #if ( PROGRAM == VFX_PROGRAM_CS )
-    #include "sbox/classes/depth.slangh"
     #include "sbox/classes/forward_normals.slangh"
     #include "sbox/classes/screen_space_trace.slangh"
-    #include "sbox/classes/motion.slangh"
 
     int                    PreviousFrameColorIndex < Attribute( "PreviousFrameColorIndex" ); >;
     float                  RoughnessCutoff         < Attribute( "RoughnessCutoff" ); Default( 0.5 ); >;
@@ -80,32 +78,40 @@ DynamicCombo( D_MSAA_NORMALS, 0..1, Sys( PC ) );
         return ( tileCoord * groupsPerAxis + subGroupCoord ) * 8u + groupThreadId;
     }
 
-    // Zero depth marks texels the upscale skips
-    float4 SurfaceGuide( int2 vPixel )
+    struct ReflectionSurface
     {
-        float flDepth = Depth::GetNormalized( vPixel );
-        float flRoughness = Roughness::Sample( vPixel );
-        if ( flDepth <= 0 || flRoughness >= RoughnessCutoff )
-            return 0;
+        float Depth;
+        float Roughness;
+        float3 Normal;
+    };
 
-        return float4( Depth::Linearize( flDepth, vPixel + 0.5 ), flRoughness, EncodeNormal2D( normalize( Normals::Sample( vPixel ) ) ) );
+    ReflectionSurface ReadSurface( int2 pixel )
+    {
+        ReflectionSurface surface = {};
+        float depth = Depth::GetNormalized( pixel );
+        if ( depth <= 0 )
+            return surface;
+
+        float4 previous = SSRHistory::LoadSurface( pixel );
+        if ( previous.a < 0.5f || previous.z >= RoughnessCutoff )
+            return surface;
+
+        surface.Depth = Depth::Linearize( depth, pixel + 0.5f );
+        surface.Roughness = previous.z;
+        surface.Normal = Normals::Decode( previous.xy );
+        return surface;
     }
 
     //--------------------------------------------------------------------------------------
     // Intersect: one mirror trace, cone footprint at the hit picks the color mip
     //--------------------------------------------------------------------------------------
-    float4 Pass_Intersect( int2 vPixel )
+    float4 Pass_Intersect( int2 vPixel, ReflectionSurface surface )
     {
-        if ( any( vPixel < 0 ) || any( vPixel >= int2( Dimensions ) ) || Depth::GetNormalized( vPixel ) <= 0 )
-            return 0;
-
-        float flRoughness = Roughness::Sample( vPixel );
-        if ( flRoughness >= RoughnessCutoff )
-            return 0;
-
-        float3 vNormal = normalize( Normals::Sample( vPixel ) );
-        float3 vPositionWs = Depth::GetWorldPosition( vPixel + 0.5 );
-        float3 vRayWs = normalize( vPositionWs - g_vCameraPositionWs );
+        const float flRoughness = surface.Roughness;
+        const float3 vNormal = surface.Normal;
+        const float3 vPositionWs = Depth::GetWorldPosition( vPixel + 0.5 );
+        const bool orthographic = g_matViewToProjection[3].w != 0;
+        const float3 vRayWs = orthographic ? g_vCameraDirWs : normalize( vPositionWs - g_vCameraPositionWs );
 
         float flFade = 1 - smoothstep( RoughnessCutoff * 0.8, RoughnessCutoff, flRoughness );
         if ( dot( vNormal, -vRayWs ) <= 0.01 )
@@ -120,10 +126,10 @@ DynamicCombo( D_MSAA_NORMALS, 0..1, Sys( PC ) );
         // Reproject the surface under the hit pixel rather than the ray's own depth
         int2 vHitPixel = int2( trace.HitUv * Dimensions );
         float3 vHitLastFrameSs = Motion::Get( vHitPixel + 0.5 );
-        float2 vHitLastFrameUv = vHitLastFrameSs.xy * g_vInvViewportSize;
-        // Motion::Get returns z = 0 for near-camera surfaces that skip reprojection.
-        if ( !all( vHitLastFrameUv >= 0 ) || !all( vHitLastFrameUv < 1 ) || !( vHitLastFrameSs.z >= 0 && vHitLastFrameSs.z < 1 ) )
+        int2 previousTexel;
+        if ( !SSRHistory::MatchesDepth( vHitLastFrameSs, previousTexel ) )
             return 0;
+        float2 vHitLastFrameUv = vHitLastFrameSs.xy * g_vInvViewportSize;
 
         Texture2D tColor = Bindless::GetTexture2D( PreviousFrameColorIndex );
 
@@ -153,17 +159,9 @@ DynamicCombo( D_MSAA_NORMALS, 0..1, Sys( PC ) );
         int2 baseCoord = (int2)floor(lowCoord);
         float2 fractional = lowCoord - float2(baseCoord);
 
-        float centerDepth = Depth::GetNormalized(pixel_coordinate);
-        float centerRoughness = Roughness::Sample(pixel_coordinate);
-        if ( centerDepth <= 0 || centerRoughness >= RoughnessCutoff )
+        const ReflectionSurface center = ReadSurface( int2( pixel_coordinate ) );
+        if ( center.Depth <= 0 )
             return 0;
-        centerDepth = Depth::Linearize( centerDepth, pixel_coordinate + 0.5 );
-
-        // Near-mirror surfaces can't hide the half-res reconstruction, trace them at full res
-        //if ( centerRoughness < 0.1f )
-        //    return Pass_Intersect( pixel_coordinate );
-
-        float3 centerNormal = normalize( Normals::Sample(pixel_coordinate) );
 
         float4 accum = 0.0f;
         float accumWeight = 0.0f;
@@ -190,9 +188,9 @@ DynamicCombo( D_MSAA_NORMALS, 0..1, Sys( PC ) );
                 if ( guide.x <= 0 )
                     continue;
 
-                float depthWeight = exp(-abs(centerDepth - guide.x) / max(centerDepth, 1e-4f) * kDepthSharpness);
-                float roughWeight = exp(-abs(centerRoughness - guide.y) * kRoughnessSharpness);
-                float normalWeight = pow(saturate(dot(centerNormal, DecodeNormal2D(guide.zw))), kNormalSharpness);
+                float depthWeight = exp(-abs(center.Depth - guide.x) / max(center.Depth, 1e-4f) * kDepthSharpness);
+                float roughWeight = exp(-abs(center.Roughness - guide.y) * kRoughnessSharpness);
+                float normalWeight = pow(saturate(dot(center.Normal, DecodeNormal2D(guide.zw))), kNormalSharpness);
 
                 float weight = spatialWeight * depthWeight * roughWeight * normalWeight;
 
@@ -216,8 +214,11 @@ DynamicCombo( D_MSAA_NORMALS, 0..1, Sys( PC ) );
             return;
 
         #if ( D_PASS == PASS_INTERSECT )
-            OutGuide[vDispatch] = SurfaceGuide( SurfacePixel( int2( vDispatch ) ) );
-            OutRadiance[vDispatch] = Pass_Intersect( SurfacePixel( int2( vDispatch ) ) );
+            const int2 pixel = SurfacePixel( int2( vDispatch ) );
+            const ReflectionSurface surface = ReadSurface( pixel );
+            OutGuide[vDispatch] = surface.Depth > 0
+                ? float4( surface.Depth, surface.Roughness, EncodeNormal2D( surface.Normal ) ) : 0.0f;
+            OutRadiance[vDispatch] = surface.Depth > 0 ? Pass_Intersect( pixel, surface ) : 0.0f;
         #else
             if ( any( vDispatch >= uint2( Dimensions ) ) )
                 return;

@@ -21,6 +21,7 @@ struct Plane
         return FromPoints( p0, p1, p2 );
     }
 
+    // Distance is in world units along the unit normal, not the offset of an unnormalised equation.
     static Plane FromNormal( float3 normal, float distance )
     {
         Plane plane;
@@ -46,9 +47,22 @@ struct Plane
 
     Plane TransformToLocal( float4x3 worldToLocal )
     {
-        Plane planeLocal;
-        planeLocal.Normal = normalize( mul( float4( Normal, 0.0f ), worldToLocal ).xyz );
-        planeLocal.Distance = dot( planeLocal.Normal, mul( float4( Normal * Distance, 1.0f ), worldToLocal ).xyz );
+        // A row-vector position transforms by the matrix; its normal is a covector.
+        float3 c0 = cross( worldToLocal[1], worldToLocal[2] );
+        float3 c1 = cross( worldToLocal[2], worldToLocal[0] );
+        float3 c2 = cross( worldToLocal[0], worldToLocal[1] );
+        float determinant = dot( worldToLocal[0], c0 );
+        float3 localNormal = Normal.x * c0 + Normal.y * c1 + Normal.z * c2;
+        float lengthSquared = dot( localNormal, localNormal );
+
+        Plane planeLocal = {};
+        // A collapsed transform has no inverse. This plane cannot reject the box safely.
+        if ( determinant != 0.0f && lengthSquared > 0.0f )
+        {
+            float inverseLength = rsqrt( lengthSquared );
+            planeLocal.Normal = localNormal * ( determinant < 0.0f ? -inverseLength : inverseLength );
+            planeLocal.Distance = Distance * abs( determinant ) * inverseLength + dot( planeLocal.Normal, worldToLocal[3] );
+        }
         return planeLocal;
     }
 
@@ -62,21 +76,7 @@ struct Plane
 
     bool AABBOutside( float3 aabbMin, float3 aabbMax, float4x3 worldToLocal )
     {
-        Plane planeLocal = TransformToLocal( worldToLocal );
-
-        [unroll]
-        for ( int i = 0; i < 8; ++i )
-        {
-            float3 corner = float3(
-                ( i & 1 ) ? aabbMax.x : aabbMin.x,
-                ( i & 2 ) ? aabbMax.y : aabbMin.y,
-                ( i & 4 ) ? aabbMax.z : aabbMin.z );
-
-            if ( !planeLocal.PointOutside( corner ) )
-                return false;
-        }
-
-        return true;
+        return TransformToLocal( worldToLocal ).AABBOutside( aabbMin, aabbMax );
     }
 
     bool ConeOutside( float3 apex, float3 direction, float3 up, float height, float outerConeCosine )

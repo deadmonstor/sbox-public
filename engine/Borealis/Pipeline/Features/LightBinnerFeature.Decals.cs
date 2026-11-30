@@ -58,18 +58,25 @@ internal sealed partial class LightBinnerFeature
 	/// Native <c>GPUDecalExtraData</c>'s size: 13 words, read by byte offset (Decals.hlsl).
 	/// </summary>
 	const int ExtraWords = 13;
+	const int AnimationWords = 9;
 
 	readonly UploadRing<GpuDecal> decalRing = new( "Borealis decals" );
 	readonly UploadRing<uint> decalExtraRing = new( "Borealis decal extras", GpuBuffer.UsageFlags.ByteAddress );
 	GpuDecal[] decals = new GpuDecal[8];
 	uint[] decalExtras = new uint[8 * ExtraWords];
 	DecalObject[] decalObjects = new DecalObject[8];
+	ulong[] decalKeys = new ulong[8];
+	readonly PriorityQueue<DecalObject, ulong> decalSelection = new();
 	int decalExtraWords;
+	bool hasDecalAnimation;
 
 	/// <summary>
 	/// Decals binned for the current view.
 	/// </summary>
 	public int DecalCount { get; private set; }
+
+	/// <summary>Visible decals not packed because the current view reached its decal limit.</summary>
+	public int DecalsDropped { get; private set; }
 
 	/// <summary>
 	/// The binned decals, in the order they apply.
@@ -80,11 +87,14 @@ internal sealed partial class LightBinnerFeature
 	internal ReadOnlySpan<GpuDecal> PackedDecals => decals.AsSpan( 0, DecalCount );
 
 	/// <summary>
-	/// Extract decals with a stable sort. Defer packing until setup can resolve texture indices.
+	/// Keep the highest paint orders when the view is full, then sort the retained decals in application order.
 	/// </summary>
 	void PrepareDecals( ReadOnlySpan<RenderObject> objects, List<int> visible )
 	{
 		DecalCount = 0;
+		DecalsDropped = 0;
+		var sequence = 0u;
+		decalSelection.Clear();
 
 		var span = CollectionsMarshal.AsSpan( visible );
 		var kept = 0;
@@ -96,21 +106,46 @@ internal sealed partial class LightBinnerFeature
 				continue;
 			}
 
-			if ( !decal.Visible || DecalCount == MaxDecals ) continue;
-			if ( DecalCount == decalObjects.Length ) Array.Resize( ref decalObjects, Math.Min( decalObjects.Length * 2, MaxDecals ) );
-
-			// Insertion sort on sort order, stable: there are few, and they're mostly in order
-			var slot = DecalCount++;
-			while ( slot > 0 && decalObjects[slot - 1].SortOrder > decal.SortOrder )
+			if ( !decal.Visible ) continue;
+			var key = (ulong)decal.SortOrder << 32 | sequence++;
+			if ( DecalCount < MaxDecals )
 			{
-				decalObjects[slot] = decalObjects[slot - 1];
-				slot--;
+				if ( DecalCount == decalObjects.Length )
+				{
+					Array.Resize( ref decalObjects, Math.Min( decalObjects.Length * 2, MaxDecals ) );
+					Array.Resize( ref decalKeys, decalObjects.Length );
+				}
+				decalKeys[DecalCount] = key;
+				decalObjects[DecalCount++] = decal;
+				continue;
 			}
 
-			decalObjects[slot] = decal;
+			// For equal paint orders keep the earlier candidate; reverse the tie only in the eviction heap.
+			DecalsDropped++;
+			if ( decalSelection.Count == 0 )
+			{
+				for ( int i = 0; i < DecalCount; i++ ) decalSelection.Enqueue( decalObjects[i], decalKeys[i] ^ uint.MaxValue );
+			}
+			decalSelection.EnqueueDequeue( decal, key ^ uint.MaxValue );
 		}
 
 		CollectionsMarshal.SetCount( visible, kept );
+
+		if ( decalSelection.Count > 0 )
+		{
+			for ( int i = 0; decalSelection.TryDequeue( out var decal, out var priority ); i++ )
+			{
+				decalKeys[i] = priority ^ uint.MaxValue;
+				decalObjects[i] = decal;
+			}
+		}
+		var keys = decalKeys.AsSpan( 0, DecalCount );
+		for ( int i = 1; i < keys.Length; i++ )
+		{
+			if ( keys[i - 1] <= keys[i] ) continue;
+			keys.Sort( decalObjects.AsSpan( 0, DecalCount ) );
+			break;
+		}
 
 		// Don't keep removed decals alive
 		decalObjects.AsSpan( DecalCount ).Clear();
@@ -122,8 +157,10 @@ internal sealed partial class LightBinnerFeature
 	internal void PackDecals()
 	{
 		if ( decals.Length < DecalCount ) Array.Resize( ref decals, decalObjects.Length );
-		if ( decalExtras.Length < DecalCount * ExtraWords ) Array.Resize( ref decalExtras, decalObjects.Length * ExtraWords );
+		var maxExtraWords = ExtraWords + AnimationWords;
+		if ( decalExtras.Length < DecalCount * maxExtraWords ) Array.Resize( ref decalExtras, decalObjects.Length * maxExtraWords );
 		decalExtraWords = 0;
+		hasDecalAnimation = false;
 
 		for ( int i = 0; i < DecalCount; i++ )
 		{
@@ -156,11 +193,11 @@ internal sealed partial class LightBinnerFeature
 			var colorMix = 1.0f;
 			uint heightIndex = 0;
 			var parallax = 1.0f;
-			var sampler = -1;
+			var sampler = decal.SamplerIndex;
 			uint emissionIndex = 0;
 			var emissionEnergy = 1.0f;
 			uint coverage = 0xFF;
-			var hasExtra = decal.BlendMode != DecalBlendMode.Alpha;
+			var hasExtra = decal.BlendMode != DecalBlendMode.Alpha || sampler >= 0;
 
 			if ( decal.Height is { } height )
 			{
@@ -195,12 +232,6 @@ internal sealed partial class LightBinnerFeature
 					colorMix = decal.ColorMix;
 					hasExtra = true;
 				}
-
-				if ( decal.SamplerIndex >= 0 )
-				{
-					sampler = decal.SamplerIndex;
-					hasExtra = true;
-				}
 			}
 
 			if ( !hasExtra ) continue;
@@ -216,11 +247,13 @@ internal sealed partial class LightBinnerFeature
 			extra[6] = (uint)decal.BlendMode;
 			extra[7] = heightIndex;
 			extra[8] = BitConverter.SingleToUInt32Bits( parallax );
-			extra[9] = (uint)sampler;
+			extra[9] = unchecked((uint)sampler);
 			extra[10] = emissionIndex;
 			extra[11] = BitConverter.SingleToUInt32Bits( emissionEnergy );
 			extra[12] = coverage;
-			decalExtraWords += ExtraWords;
+			var animated = sequence != 0xFFFFFF;
+			hasDecalAnimation |= animated;
+			decalExtraWords += ExtraWords + (animated ? AnimationWords : 0);
 		}
 	}
 

@@ -94,11 +94,10 @@ internal sealed partial class LightBinnerFeature
 		// What's left is the lights
 		visible.RemoveRange( lightCount, visible.Count - lightCount );
 
-		// Sort only the object references, then copy each packed record of the best once in GPU order.
-		var probes = envMapObjects.AsSpan( 0, found );
-		if ( probes.Length > 1 ) envMapKeys.AsSpan( 0, probes.Length ).Sort( probes );
 		EnvMapCount = Math.Min( found, MaxEnvMaps );
 		EnvMapsDropped = found - EnvMapCount;
+		var probes = envMapObjects.AsSpan( 0, found );
+		SortBest( envMapKeys.AsSpan( 0, found ), probes, EnvMapCount );
 		if ( EnvMapCount > envMaps.Length ) Array.Resize( ref envMaps, Math.Min( Math.Max( EnvMapCount, envMaps.Length * 2 ), MaxEnvMaps ) );
 		for ( int i = 0; i < EnvMapCount; i++ ) envMaps[i] = probes[i].Packed;
 
@@ -111,12 +110,10 @@ internal sealed partial class LightBinnerFeature
 	/// </summary>
 	internal static GpuEnvMap Pack( EnvMapObject envMap )
 	{
-		// Match native InverseTR (MatrixInvert): diag(scale) * R^T * (x - t), divided by the first axis's squared scale unless
-		// that is 1 - the inverse for a uniform scale. Map probes can use scale -1, reversing box projection.
+		// Inverse TRS, including negative axes. A collapsed axis is clamped before inversion to keep the matrix finite.
 		var transform = envMap.Transform;
-		var scale = transform.Scale;
-		var scaleSquared = scale.x * scale.x;
-		if ( MathF.Abs( scaleSquared - 1.0f ) >= 1e-3f && scaleSquared != 0.0f ) scale /= scaleSquared;
+		var size = transform.Scale;
+		var scale = new Vector3( InverseAxis( size.x ), InverseAxis( size.y ), InverseAxis( size.z ) );
 		var worldToLocal = Matrix.CreateTranslation( -transform.Position )
 			* Matrix.CreateRotation( transform.Rotation ).Transpose()
 			* Matrix.CreateScale( scale );
@@ -139,6 +136,8 @@ internal sealed partial class LightBinnerFeature
 			Priority = PriorityKey( envMap.Priority ),
 		};
 	}
+
+	static float InverseAxis( float scale ) => 1.0f / MathF.CopySign( MathF.Max( MathF.Abs( scale ), 1e-6f ), scale );
 
 	static uint PriorityKey( int priority ) => (uint)(10000 + (10000 - Math.Clamp( priority, -10000, 10000 )));
 

@@ -11,7 +11,7 @@ struct EnvMap
     // Computes the environment map color contribution
     static float3 From(float3 WorldPosition, float4 PositionSs, float3 WorldNormal, float2 Roughness = 0.0f)
     {
-        float flDistAccumulated = 0.0f;
+        float remaining = 1.0f;
         float3 vColor = float3(0.0f, 0.0f, 0.0f);
 
         ClusterRange range = Cluster::Query( ClusterItemType_EnvMap, PositionSs );
@@ -27,7 +27,6 @@ struct EnvMap
         ClusterForEach( range )
         {
             // Get the environment map index
-            // Wave-uniform by construction (WaveActiveMin in Cluster::Next), but Slang can't prove it, hence asDynamicUniform
             const uint index = range.Item;
 
             // Transform world position to local cubemap space
@@ -35,7 +34,8 @@ struct EnvMap
 
             // Skip if outside of feathering range
             const EnvMapBlend blend = EnvMapBlend::At( index, vCubePos );
-            if ( !blend.Reaches() )
+            const float weight = blend.TakeCoverage( remaining );
+            if ( weight <= 0.0f )
                 continue;
 
             // Calculate parallax reflection in local cubemap space
@@ -44,11 +44,10 @@ struct EnvMap
 
             // Specular environment map sampling
             float3 vNormalWarpWs = normalize(lerp(vParallaxReflectionCubemapLocal, vNormalCubemapLocal, vLevel.x)); // Used to reduce specular aliasing
-            float3 vCubeSample = SampleEnvironmentMapLevel(vNormalWarpWs, vLevel.x, index, EnvMapTexture(asDynamicUniform(UniformIndex(index))));
+            float3 vCubeSample = SampleEnvironmentMapLevel( vNormalWarpWs, vLevel.x, index, ClusterEnvMapTexture( index ) );
 
-            // Over what the earlier probes left uncovered, until the pixel is covered
-            vColor = lerp(vColor, vCubeSample, 1.0f - flDistAccumulated);
-            if ( blend.Cover( flDistAccumulated ) )
+            vColor += weight * vCubeSample;
+            if ( remaining <= 0.0f )
                 break;
         }
 
@@ -124,16 +123,14 @@ float3 CubeMapProjection( float3 vReflectionCubemapLocal, float3 vPositionCubema
 
 //--------------------------------------------------------------------------------------------------
 // Calculates parallax-corrected reflection vector in local cubemap space
-float3 CalcParallaxReflectionCubemapLocal( float3 vPositionWs, float3 vNormalWs, float2 vAnisotropy, float flRetroReflectivity, float3 vTangentUWs, float3 vTangentVWs, uint nEnvMap )
+float3 CalcParallaxReflectionCubemapLocal( float3 vPositionWs, float3 vNormalWs, float2 vAnisotropy, float flRetroReflectivity, float3 vTangentUWs, float3 vTangentVWs,
+    uint nEnvMap, float4x3 worldToLocal, float3 vPositionCubemapLocal )
 {
 	//
 	// Calculate local space cubemap reflections
 	//
 	float3 vPositionToCameraDirWs = CalculatePositionToCameraDirWs( vPositionWs.xyz );
 	float3 vReflectionWs = CalculateCameraReflectionDirWs( vPositionWs.xyz, vNormalWs.xyz );
-	float3 vPositionCubemapLocal;
-	float3 vReflectionCubemapLocal;
-
 	#if ( S_RETRO_REFLECTIVE )
 	{
 		vReflectionWs.xyz = lerp( vReflectionWs.xyz, vPositionToCameraDirWs.xyz, flRetroReflectivity );
@@ -153,10 +150,8 @@ float3 CalcParallaxReflectionCubemapLocal( float3 vPositionWs, float3 vNormalWs,
 	}
 	#endif
 
-	vPositionCubemapLocal = mul( float4( vPositionWs.xyz, 1.0 ), EnvMapWorldToLocal( nEnvMap ) ).xyz;
-	vReflectionCubemapLocal = mul( float4( vReflectionWs.xyz, 0.0 ), EnvMapWorldToLocal( nEnvMap ) ).xyz;
-
-	return CubeMapProjection( vReflectionCubemapLocal.xyz, vPositionCubemapLocal.xyz, nEnvMap );
+	const float3 vReflectionCubemapLocal = mul( float4( vReflectionWs, 0.0f ), worldToLocal );
+	return CubeMapProjection( vReflectionCubemapLocal, vPositionCubemapLocal, nEnvMap );
 }
 
 

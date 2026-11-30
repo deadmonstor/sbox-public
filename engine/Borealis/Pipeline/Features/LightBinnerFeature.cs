@@ -5,7 +5,7 @@ namespace Borealis.Features;
 
 /// <summary>
 /// Packs lights, probes and decals into a 24x16x48 cluster grid (<c>CLightBinnerStandard</c>, <c>ClusteredCullingLayer</c>).
-/// Shadow indices are assigned before upload. Type-specific packing lives in the partial files; cookies are unsupported.
+/// Shadow indices are assigned before upload. Type-specific packing, including spot cookies, lives in the partial files.
 /// </summary>
 internal sealed partial class LightBinnerFeature : RenderFeature
 {
@@ -55,6 +55,19 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 
 	// Each type's slots per cluster this frame: what the view's items need, rounded up so the index list rarely resizes
 	int lightCapacity, envMapCapacity, decalCapacity;
+
+	// CPU broad phase: four depth slices per slab, matching clustered_light_culling_cs's workgroup size.
+	const int CoarseDepth = 4, CoarseSlabs = ClusterCountZ / CoarseDepth;
+	const int CoarseTypes = 3;
+	static readonly StringToken CoarseRangesName = new( "CoarseClusterRanges" );
+	static readonly StringToken CoarseIndicesName = new( "CoarseClusterIndices" );
+	[StructLayout( LayoutKind.Sequential )]
+	readonly record struct CoarseRange( int Start, int Count, int Output, int Capacity );
+	readonly UploadRing<CoarseRange> coarseRangeRing = new( "Borealis coarse cluster ranges" );
+	readonly UploadRing<uint> coarseIndexRing = new( "Borealis coarse cluster indices" );
+	readonly CoarseRange[] coarseRanges = new CoarseRange[CoarseSlabs * CoarseTypes];
+	readonly uint[] coarseMasks = new uint[MaxLights + MaxEnvMaps + MaxDecals];
+	uint[] coarseIndices = [];
 
 	/// <summary>
 	/// Lights - and <see cref="EnvMapObject"/>s too, through <see cref="Accepts"/>.
@@ -117,52 +130,28 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 		PrepareDecals( objects, visible );
 		PrepareEnvMaps( objects, visible );
 
-		var span = CollectionsMarshal.AsSpan( visible );
-		SortByImportance( objects, extents, span, pass.View );
-
 		// Priority-sorted dynamic lights precede indexed baked lights (CLightBinnerStandard::CullAndSortLights).
+		var span = CollectionsMarshal.AsSpan( visible );
+		var ranked = RankLights( objects, extents, span, pass.View );
 		Unpacked.Clear();
-		PackLights( objects, extents, span, pass.View, baked: false );
-		DynamicCount = Count;
-		PackLights( objects, extents, span, pass.View, baked: true );
+		var take = Math.Min( ranked, MaxLights - 2 );
+		EnsureLightCapacity( take );
+		for ( int i = 0; i < take; i++ )
+		{
+			var light = (LightObject)objects[span[i]];
+			packedObjects[i] = light;
+			packedScreenSize[i] = -sortKeys[i].Size;
+			lights[i] = light.NativePacked ?? Pack( light );
+			if ( !light.Baked ) DynamicCount++;
+		}
+		Count = take;
+		for ( int i = take; i < ranked; i++ ) Unpacked.Add( (LightObject)objects[span[i]] );
 
 		// Don't keep removed lights alive
 		packedObjects.AsSpan( Count ).Clear();
 
 		MapBakedLights( world.Lighting );
 	}
-
-	void PackLights( ReadOnlySpan<RenderObject> objects, ReadOnlySpan<Vector3> extents, ReadOnlySpan<int> span, RenderView view, bool baked )
-	{
-		for ( int i = 0; i < span.Length; i++ )
-		{
-			var light = (LightObject)objects[span[i]];
-			if ( light.Baked != baked || light.Radius <= 0 || !light.Visible ) continue;
-
-			// Two slots kept back for the sun's baked entry and the dummy light, as native keeps them. The rest light nothing
-			// (Unpacked, for the inspector's shadow reports)
-			if ( Count == MaxLights - 2 )
-			{
-				Unpacked.Add( light );
-				continue;
-			}
-
-			EnsureLightCapacity( Count + 1 );
-			packedObjects[Count] = light;
-			packedScreenSize[Count] = span.Length < 2
-				? ComputeScreenSize( light.Transform.Position.Distance( view.Position ), extents[span[i]], MathF.Tan( view.FieldOfView.DegreeToRadian() * 0.5f ) )
-				: -sortKeys[i].Size;
-			lights[Count] = light.NativePacked ?? Pack( light );
-			if ( light.Cookie is { } cookie )
-			{
-				lights[Count].LightCookieTextureIndex = Borealis.Gpu.GpuContext.BindlessIndex( cookie );
-				lights[Count].Flags |= LightCookieEnabled;
-			}
-
-			Count++;
-		}
-	}
-
 	void EnsureLightCapacity( int count )
 	{
 		if ( count <= lights.Length ) return;
@@ -267,7 +256,6 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 	internal override void Setup( GpuContext context, RenderWorld world, ViewPass pass )
 	{
 		EnsureResources();
-		SizeClusterIndices();
 
 		var view = pass.View;
 
@@ -278,18 +266,35 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 		attributes.Set( NoClusteredLightShadowsName, ClusteredLightsShadowed() ? 0 : 1 );
 
 		ResolveCubemaps();
+		ResolveCookies();
 
 		PackDecals();
 
+		// The shader tests in these logarithmic depth slices too.
+		var near = MathF.Max( view.ZNear, 0.0001f );
+		var far = MathF.Max( view.ZFar, near + 0.01f );
+		var logScale = ClusterCountZ / MathF.Log( far / near );
+		var indexCount = PrepareCoarseBins( view, near, logScale );
+
+		// Decal extras are the only upload the culling shader also writes. Wait for any compute writes
+		// to this ring slot before the transfer (including when it held animation but no longer does).
+		var decalExtraBuffer = decalExtraRing.Advance( Math.Max( decalExtraWords, 1 ) );
+		if ( decalExtraWords != 0 )
+			context.BufferBarrier( decalExtraBuffer, GpuStage.ComputeShader | GpuStage.Transfer,
+				GpuAccess.ShaderWrite | GpuAccess.TransferWrite, GpuStage.Transfer, GpuAccess.TransferWrite );
+
 		// The uploads write separate buffers and have no intervening readers.
-		GpuBuffer lightBuffer, envMapBuffer, decalBuffer, decalExtraBuffer;
+		GpuBuffer lightBuffer, envMapBuffer, decalBuffer;
 		context.BeginBufferUploadBatch();
 		try
 		{
 			lightBuffer = lightRing.Upload( context, UploadedLights );
 			envMapBuffer = envMapRing.Upload( context, envMaps.AsSpan( 0, EnvMapCount ) );
 			decalBuffer = decalRing.Upload( context, decals.AsSpan( 0, DecalCount ) );
-			decalExtraBuffer = decalExtraRing.Upload( context, decalExtras.AsSpan( 0, decalExtraWords ) );
+			if ( decalExtraWords != 0 )
+				context.UploadBuffer( decalExtraBuffer, decalExtras.AsSpan( 0, decalExtraWords ) );
+			attributes.Set( CoarseRangesName, coarseRangeRing.Upload( context, coarseRanges ) );
+			attributes.Set( CoarseIndicesName, coarseIndexRing.Upload( context, coarseIndices.AsSpan( 0, indexCount ) ) );
 		}
 		finally
 		{
@@ -300,13 +305,10 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 		attributes.Set( EnvMapBufferName, envMapBuffer );
 		attributes.Set( DecalBufferName, decalBuffer );
 		attributes.Set( DecalExtraBufferName, decalExtraBuffer );
+		attributes.Set( "DecalAnimationExtras", decalExtraBuffer );
 		attributes.Set( "ClusterItemCounts", clusterCounts );
 		attributes.Set( "ClusterItemIndices", clusterIndices );
 
-		// Z slices are logarithmic between the view's near and far planes, as ClusteredCullingLayer does
-		var near = MathF.Max( view.ZNear, 0.0001f );
-		var far = MathF.Max( view.ZFar, near + 0.01f );
-		var logScale = ClusterCountZ / MathF.Log( far / near );
 		var width = MathF.Max( view.Viewport.Width, 1 );
 		var height = MathF.Max( view.Viewport.Height, 1 );
 
@@ -323,18 +325,13 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 			Capacities = new( lightCapacity, envMapCapacity, decalCapacity, view.Capture ? 0 : 1 ),
 		} );
 
-		// Write-after-read needs only an execution dependency on previous-frame readers: shading, particle lighting and volumetric fog in compute.
-		foreach ( var buffer in ClusterBuffers() )
-			context.BufferBarrier( buffer, GpuStage.FragmentShader | GpuStage.ComputeShader, 0, GpuStage.ComputeShader, GpuAccess.ShaderWrite );
-
-		context.BufferBarrier( lightBuffer, GpuStage.Transfer, GpuAccess.TransferWrite,
-			GpuStage.ComputeShader | GpuStage.FragmentShader, GpuAccess.ShaderRead );
-		context.BufferBarrier( envMapBuffer, GpuStage.Transfer, GpuAccess.TransferWrite,
-			GpuStage.ComputeShader | GpuStage.FragmentShader, GpuAccess.ShaderRead );
-		context.BufferBarrier( decalBuffer, GpuStage.Transfer, GpuAccess.TransferWrite,
-			GpuStage.ComputeShader | GpuStage.FragmentShader, GpuAccess.ShaderRead );
-		context.BufferBarrier( decalExtraBuffer, GpuStage.Transfer, GpuAccess.TransferWrite,
-			GpuStage.FragmentShader, GpuAccess.ShaderRead );
+		// Wait on readers from the previous use before overwriting the count and index buffers. The upload batch above
+		// already made all inputs visible.
+		const GpuStage clusterReaders = GpuStage.PreRasterizationShaders | GpuStage.FragmentShader | GpuStage.ComputeShader;
+		context.BufferBarriers( ClusterBuffers(), clusterReaders, 0, GpuStage.ComputeShader, GpuAccess.ShaderWrite );
+		if ( hasDecalAnimation )
+			context.BufferBarrier( decalExtraBuffer, GpuStage.Transfer, GpuAccess.TransferWrite,
+				GpuStage.ComputeShader, GpuAccess.ShaderRead | GpuAccess.ShaderWrite );
 
 		// Everything in the view's set is set by now - the environment, the shadows and these - and the culling reads it
 		context.WriteViewSet();
@@ -344,9 +341,20 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 		var scope = context.BeginGpuScope( "Light binning" );
 		context.Dispatch( cullingShader, ClusterCountX, ClusterCountY, ClusterCountZ );
 		context.EndGpuScope( scope );
+		if ( hasDecalAnimation )
+			context.BufferBarrier( decalExtraBuffer, GpuStage.ComputeShader, GpuAccess.ShaderWrite, GpuStage.FragmentShader, GpuAccess.ShaderRead );
 
-		foreach ( var buffer in ClusterBuffers() )
-			context.BufferBarrier( buffer, GpuStage.ComputeShader, GpuAccess.ShaderWrite, GpuStage.FragmentShader | GpuStage.ComputeShader, GpuAccess.ShaderRead );
+		context.BufferBarriers( ClusterBuffers(), GpuStage.ComputeShader, GpuAccess.ShaderWrite, clusterReaders, GpuAccess.ShaderRead );
+	}
+
+	void ResolveCookies()
+	{
+		for ( int i = 0; i < Count; i++ )
+		{
+			if ( packedObjects[i]?.Cookie is not { } cookie ) continue;
+			lights[i].LightCookieTextureIndex = GpuContext.BindlessIndex( cookie );
+			lights[i].Flags |= LightCookieEnabled;
+		}
 	}
 
 	GpuBuffer[] clusterBuffers;
@@ -369,19 +377,104 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 	/// </summary>
 	internal static int ClusterCapacity( int count, int max ) => count <= 0 ? 0 : Math.Min( max, (int)BitOperations.RoundUpToPowerOf2( (uint)count ) );
 
-	/// <summary>
-	/// Size the index list by the view's lights, envmaps and decals rather than every type's maximum (11.5 MiB a view).
-	/// It grows as soon as the items need it and shrinks once they need a quarter of it; a replaced buffer lives until
-	/// the frames recorded with it finish.
-	/// </summary>
-	void SizeClusterIndices()
+	int PrepareCoarseBins( RenderView view, float near, float logScale )
 	{
 		lightCapacity = ClusterCapacity( DynamicCount, MaxLightsPerCluster );
 		envMapCapacity = ClusterCapacity( EnvMapCount, MaxEnvMapsPerCluster );
 		decalCapacity = ClusterCapacity( DecalCount, MaxDecalsPerCluster );
+		ReadOnlySpan<int> itemCounts = [DynamicCount, EnvMapCount, DecalCount];
+		ReadOnlySpan<int> capacities = [lightCapacity, envMapCapacity, decalCapacity];
+		Span<int> counts = stackalloc int[CoarseSlabs * CoarseTypes];
+		counts.Clear();
+		Span<float> edges = stackalloc float[CoarseSlabs + 1];
+		for ( int slab = 0; slab <= CoarseSlabs; slab++ )
+			edges[slab] = near * MathF.Exp( slab * CoarseDepth / logScale );
 
-		// One element at least: a buffer can't be empty, and an empty view still binds one
-		var needed = Math.Max( ClusterCount * (lightCapacity + envMapCapacity + decalCapacity), 1 );
+		var eye = view.Position;
+		var forward = view.Rotation.Forward;
+		int at = 0;
+		for ( int type = 0; type < CoarseTypes; type++ )
+		{
+			for ( int i = 0; i < itemCounts[type]; i++ )
+			{
+				var (centre, extent) = CoarseDepthBounds( type, i, eye, forward, view.Capture );
+				var lo = centre - extent;
+				var hi = centre + extent;
+				var finite = float.IsFinite( lo ) && float.IsFinite( hi );
+				uint mask = 0;
+				for ( int slab = 0; slab < CoarseSlabs; slab++ )
+				{
+					// Slightly wider than the shader's 0.99/1.01 to cover CPU/GPU rounding.
+					if ( finite && (hi < edges[slab] * 0.985f || lo > edges[slab + 1] * 1.015f) ) continue;
+					mask |= 1u << slab;
+					counts[slab * CoarseTypes + type]++;
+				}
+				coarseMasks[at++] = mask;
+			}
+		}
+
+		int entries = 0, output = 0;
+		for ( int slot = 0; slot < coarseRanges.Length; slot++ )
+		{
+			var count = counts[slot];
+			var capacity = Math.Min( capacities[slot % CoarseTypes], count );
+			coarseRanges[slot] = new( entries, count, output, capacity );
+			counts[slot] = entries;
+			entries += count;
+			output += ClusterCountX * ClusterCountY * CoarseDepth * capacity;
+		}
+
+		if ( coarseIndices.Length < entries ) Array.Resize( ref coarseIndices, Math.Max( entries, coarseIndices.Length * 2 ) );
+		at = 0;
+		for ( int type = 0; type < CoarseTypes; type++ )
+		{
+			for ( uint item = 0; item < itemCounts[type]; item++ )
+			{
+				for ( var mask = coarseMasks[at++]; mask != 0; mask &= mask - 1 )
+				{
+					var slot = BitOperations.TrailingZeroCount( mask ) * CoarseTypes + type;
+					coarseIndices[counts[slot]++] = item;
+				}
+			}
+		}
+
+		SizeClusterIndices( Math.Max( output, 1 ) );
+		return entries;
+	}
+
+	(float Centre, float Extent) CoarseDepthBounds( int type, int item, Vector3 eye, Vector3 forward, bool capture )
+	{
+		if ( type == 0 )
+		{
+			ref readonly var light = ref lights[item];
+			var position = new Vector3( light.Row0.w, light.Row1.w, light.Row2.w );
+			// The cluster's spot bounding sphere can reach beyond the light's range sphere.
+			var radius = light.SpotLightInnerOuterConeCosines.x != 0 ? light.Radius * 2 : light.Radius;
+			return (Vector3.Dot( position - eye, forward ), radius);
+		}
+		if ( type == 2 )
+		{
+			ref readonly var decal = ref decals[item];
+			var halfSize = new Vector3( 0.5f / decal.Scale.x, 0.5f / decal.Scale.y, 0.5f / decal.Scale.z );
+			return (Vector3.Dot( -decal.Position - eye, forward ), halfSize.Length);
+		}
+		// Captures only do a sphere/box test on the GPU: don't tighten it to a projected probe box.
+		if ( capture ) return (0, float.PositiveInfinity);
+		var probe = envMapObjects[item];
+		var transform = probe.Transform;
+		if ( MathF.Abs( transform.Scale.x ) < 1e-6f || MathF.Abs( transform.Scale.y ) < 1e-6f || MathF.Abs( transform.Scale.z ) < 1e-6f )
+			return (0, float.PositiveInfinity);
+		var bounds = probe.ProjectionBounds;
+		var localForward = (transform.Rotation.Inverse * forward) * transform.Scale;
+		var halfExtent = bounds.Size * 0.5f + new Vector3( MathF.Max( probe.Feathering, 0 ) + 1.5f );
+		var depth = Vector3.Dot( transform.Position - eye, forward ) + Vector3.Dot( bounds.Center, localForward );
+		var reach = Vector3.Dot( halfExtent, new Vector3( MathF.Abs( localForward.x ), MathF.Abs( localForward.y ), MathF.Abs( localForward.z ) ) );
+		return (depth, reach);
+	}
+
+	/// <summary>Capacity of the live slabs, keeping room until its required size falls below a quarter.</summary>
+	void SizeClusterIndices( int needed )
+	{
 		if ( clusterIndices is not null && clusterIndices.ElementCount >= needed && clusterIndices.ElementCount / 4 < needed ) return;
 
 		clusterIndices?.Dispose();
@@ -397,6 +490,8 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 		envMapRing.Dispose();
 		decalRing.Dispose();
 		decalExtraRing.Dispose();
+		coarseRangeRing.Dispose();
+		coarseIndexRing.Dispose();
 		clusterCounts?.Dispose();
 		clusterIndices?.Dispose();
 		clusterCounts = clusterIndices = null;

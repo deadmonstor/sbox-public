@@ -28,6 +28,12 @@ int3 g_vFirstCluster < Attribute( "ParticleLightingFirstCluster" ); >;
 int3 g_vClusterCount < Attribute( "ParticleLightingClusterCount" ); >;
 int2 g_vJitterOffset < Attribute( "ParticleLightingJitter" ); >;
 float4x4 g_matLastWorldToProjection < Attribute( "ParticleLightingLastWorldToProjection" ); >;
+bool g_bHistoryValid < Attribute( "ParticleLightingHistoryValid" ); >;
+float3 g_vLastFirstCluster < Attribute( "ParticleLightingLastFirstCluster" ); >;
+float3 g_vLastClusterCount < Attribute( "ParticleLightingLastClusterCount" ); >;
+float2 g_vLastDepthRange < Attribute( "ParticleLightingLastDepthRange" ); >;
+float3 g_vLastViewOrigin < Attribute( "ParticleLightingLastViewOrigin" ); >;
+float3 g_vLastViewDirection < Attribute( "ParticleLightingLastViewDirection" ); >;
 
 Texture3D<float4> InLighting < Attribute( "ParticleLightingRaw" ); >;
 Texture3D<float4> InHistory < Attribute( "ParticleLightingHistory" ); >;
@@ -72,6 +78,8 @@ void AddLight( float3 vPositionWs, BinnedLight light, inout float3 vLight )
 
 	float3 vPositionToLightRayWs = light.GetPosition() - vPositionWs;
 	float flDistToLightSq = dot( vPositionToLightRayWs, vPositionToLightRayWs );
+	if ( flDistToLightSq <= 1e-12f )
+		return;
 	float3 vPositionToLightDirWs = vPositionToLightRayWs * rsqrt( flDistToLightSq );
 	float flConeToDirection = dot( vPositionToLightDirWs, -light.GetDirection() ) - light.SpotLightInnerOuterConeCosines.y;
 
@@ -84,7 +92,7 @@ void AddLight( float3 vPositionWs, BinnedLight light, inout float3 vLight )
 	[branch]
 	if ( light.HasLightCookie() )
 	{
-		float4 vCookieSample = light.SampleLightCookie( light.GetCookieUV( vPositionWs ) );
+		float4 vCookieSample = light.SampleLightCookieAt( vPositionWs );
 		vLightColor *= vCookieSample.rgb * vCookieSample.a;
 		flSpotAtten = 1.0f;
 	}
@@ -109,20 +117,20 @@ float3 IndirectLight( float3 vPositionWs, float3 vToCameraWs, uint cluster )
 	float3 vAmbient = lerp( 1.0f, AmbientLightColor.rgb, AmbientLightColor.a );
 
 	float3 vCube = 0.0f;
-	float flDistAccumulated = 0.0f;
+	float remaining = 1.0f;
 	ClusterRange envRange = Cluster::Query( ClusterItemType_EnvMap, cluster );
 	ClusterForEach( envRange )
 	{
 		const uint index = envRange.Item;
 		const float3 vCubePos = mul( float4( vPositionWs, 1.0 ), EnvMapWorldToLocal( index ) ).xyz;
 		const EnvMapBlend blend = EnvMapBlend::At( index, vCubePos );
-		if ( !blend.Reaches() )
+		float weight = blend.TakeCoverage( remaining );
+		if ( weight <= 0.0f )
 			continue;
 
 		const float3 vDirLocal = mul( float4( vToCameraWs, 0.0f ), EnvMapWorldToLocal( index ) ).xyz;
-		vCube = lerp( vCube, SampleEnvironmentMapLevel( vDirLocal, 1.0f, index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ) ), 1.0 - flDistAccumulated );
-
-		if ( blend.Cover( flDistAccumulated ) )
+		vCube += weight * SampleEnvironmentMapLevel( vDirLocal, 1.0f, index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ) );
+		if ( remaining <= 0.0f )
 			break;
 	}
 
@@ -178,12 +186,6 @@ void DenoisePass( uint3 froxel )
 	const float3 vTexel = 1.0f / Froxels();
 	const float3 vCentre = froxel + 0.5f;
 
-	float3 vRelativeWs = FroxelPosition( vCentre );
-	float4 vLastClip = mul( g_matLastWorldToProjection, float4( vRelativeWs + g_vCameraPositionWs, 1.0f ) );
-	float flLastDepth = g_matViewToProjection[3].w != 0 ? dot( vRelativeWs, g_vCameraDirWs ) : vLastClip.w;
-	float3 vLastUvw = float3( vLastClip.xy / vLastClip.w * float2( 0.5f, -0.5f ) + 0.5f, Cluster::DepthToSlice( clamp( flLastDepth, ClusterZParams.z, ClusterZParams.w ) ) * ClusterInvCounts.z );
-	float3 vLast = InHistory.SampleLevel( g_sTrilinearClamp, vLastUvw, 0 ).rgb;
-
 	// Its corners cover its 3x3x3 neighbours, kept in the froxels lit this frame
 	const float3 vLo = ( g_vFirstCluster * FROXELS_PER_CLUSTER + 0.5f ) * vTexel;
 	const float3 vHi = ( ( g_vFirstCluster + g_vClusterCount ) * FROXELS_PER_CLUSTER - 0.5f ) * vTexel;
@@ -199,7 +201,27 @@ void DenoisePass( uint3 froxel )
 		vSum += vColor;
 	}
 
-	float3 vTemporal = lerp( vSum / 8.0f, clamp( vLast, vMin, vMax ), HistoryWeight );
+	float3 vTemporal = vSum / 8.0f;
+	if ( g_bHistoryValid )
+	{
+		float3 world = FroxelPosition( vCentre ) + g_vCameraPositionWs;
+		float4 clip = mul( g_matLastWorldToProjection, float4( world, 1.0f ) );
+		float depth = dot( world - g_vLastViewOrigin, g_vLastViewDirection );
+		if ( clip.w > 0.0f && clip.z >= 0.0f && clip.z <= clip.w
+			&& depth >= g_vLastDepthRange.x && depth <= g_vLastDepthRange.y )
+		{
+			float slice = log( depth / g_vLastDepthRange.x ) / log( g_vLastDepthRange.y / g_vLastDepthRange.x );
+			float3 uvw = float3( clip.xy / clip.w * float2( 0.5f, -0.5f ) + 0.5f, slice );
+			// The complete trilinear footprint must be inside the last dispatch, not just inside the volume.
+			float3 lastMin = ( g_vLastFirstCluster * FROXELS_PER_CLUSTER + 0.5f ) * vTexel;
+			float3 lastMax = ( ( g_vLastFirstCluster + g_vLastClusterCount ) * FROXELS_PER_CLUSTER - 0.5f ) * vTexel;
+			if ( all( uvw >= lastMin ) && all( uvw <= lastMax ) )
+			{
+				float3 previous = InHistory.SampleLevel( g_sTrilinearClamp, uvw, 0 ).rgb;
+				vTemporal = lerp( vTemporal, clamp( previous, vMin, vMax ), HistoryWeight );
+			}
+		}
+	}
 
 	// Round to R11G11B10F's 6 bit mantissas (5 in blue) stochastically, or the blend's small steps round away
 	float3 vStep = exp2( floor( log2( max( vTemporal, 1e-6f ) ) ) - float3( 6, 6, 5 ) );

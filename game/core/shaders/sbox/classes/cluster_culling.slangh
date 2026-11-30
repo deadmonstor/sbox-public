@@ -22,9 +22,11 @@ StructuredBuffer<uint> ClusterItemIndices     EXTERNAL_DESC_SET( t, g_viewSet, 7
 #if PROGRAM == VFX_PROGRAM_VS && defined( BOREALIS_NO_VERTEX_WAVES ) && BOREALIS_NO_VERTEX_WAVES
     #define ClusterWaveBitOr( x ) ( x )
     #define ClusterWaveMin( x ) ( x )
+    #define ClusterWaveAny( x ) ( x )
 #else
     #define ClusterWaveBitOr( x ) WaveActiveBitOr( x )
     #define ClusterWaveMin( x ) WaveActiveMin( x )
+    #define ClusterWaveAny( x ) WaveActiveAnyTrue( x )
 #endif
 enum ClusterItemType
 {
@@ -33,23 +35,21 @@ enum ClusterItemType
     ClusterItemType_Decal
 };
 
-// Features some light in a cluster needs, so shaders can pick a light loop once instead of testing per light.
-// They share the cluster's light count word: the count in the low 16 bits, these above it.
+// Count in bits 0..6, index-run offset in 7..28, and features in 29..31. The whole grid can hold at most
+// 24*16*48*(64+32+64) indices, so the offset fits in 22 bits.
 static const uint ClusterFeature_LightModulators = 1;
-
-// Lights' and probes': one that reached the cluster was left out, the cluster holding as many as it can (64 lights, 32
-// probes). The tools' light views show it. Decals don't track it
-static const uint ClusterFeature_Overflow = 0x8000;
-
-static const uint ClusterFeatureShift = 16;
-static const uint ClusterCountMask = 0xFFFF;
+static const uint ClusterFeature_Overflow = 4;
+static const uint ClusterFeatureShift = 29;
+static const uint ClusterBaseShift = 7;
+static const uint ClusterBaseMask = 0x3FFFFF;
+static const uint ClusterCountMask = 0x7F;
 
 struct ClusterRange
 {
     ClusterItemType Type;
     uint Count;
     uint BaseOffset;
-    uint Features; // ClusterFeature bits, lights only
+    uint Features;
 
     // ClusterForEach state. Where this lane's next item and its cluster's run end are in ClusterItemIndices, rather than
     // a count taken against Count and BaseOffset: one register less through the loops' bodies
@@ -66,6 +66,11 @@ static bool s_bClusterIndexTaken = false;
 
 struct Cluster
 {
+    static uint PackRange( uint count, uint baseOffset, uint features )
+    {
+        return count | ( baseOffset << ClusterBaseShift ) | ( features << ClusterFeatureShift );
+    }
+
     static float SliceToDepth( float slice ) { return exp( ( slice - ClusterZParams.y ) / ClusterZParams.x ); }
     static float DepthToSlice( float depth ) { return ClusterZParams.x * log( depth ) + ClusterZParams.y; }
     // A grid constant (a whole number below 2^24) as an integer, as uint( value ), from its bits with integer
@@ -78,21 +83,9 @@ struct Cluster
         return exponent < 127 ? 0 : ( ( bits & 0x7FFFFF ) | 0x800000 ) >> ( 150 - exponent );
     }
 
-    static uint Capacity( ClusterItemType type ) { return Constant( ClusterCapacitiesVec[uint( type )] ); }
-
     // Where a cluster's count of a type is in ClusterItemCounts: the type's section, then the cluster
     static uint CountSlot( ClusterItemType type, uint flatIndex ) { return uint( type ) * Constant( ClusterCounts.w ) + flatIndex; }
 
-    // Where a cluster's items of a type start in ClusterItemIndices: the sections before the type's, then the
-    // cluster's capacity-sized run
-    static uint IndexBase( ClusterItemType type, uint flatIndex )
-    {
-        uint total = Constant( ClusterCounts.w );
-        uint section = 0;
-        if ( type != ClusterItemType_Light ) section += total * Capacity( ClusterItemType_Light );
-        if ( type == ClusterItemType_Decal ) section += total * Capacity( ClusterItemType_EnvMap );
-        return section + flatIndex * Capacity( type );
-    }
 
     static uint Flatten( uint3 coord )
     {
@@ -119,10 +112,8 @@ struct Cluster
         // Snap positionSs to the top-left pixel of the 2x2 quad to avoid cluster divergence
         // Todo: Z still diverges within the quad and cant derive it without reading from neighbour lanes
         // Using QuadReadLaneAt causes issues on AMD GCN ( RX580 )
-        positionSs.xy = floor( positionSs.xy / 2.0 ) * 2.0 + 0.5;
-
-        // Screen position -> cluster coordinate
-        float2 uv = CalculateViewportUv( positionSs.xy );
+        const float2 quadPixel = floor( positionSs.xy / 2.0 ) * 2.0 + 0.5;
+        float2 uv = CalculateViewportUv( quadPixel );
         
         // Perspective: SV_Position.w = 1/viewDepth, so depth = 1/w.
         // Ortho: SV_Position.w is always 1.0, so un-project clip-space Z instead.
@@ -130,7 +121,10 @@ struct Cluster
         float depth;
         if ( g_matViewToProjection[3].w != 0 )
         {
-            float4 vViewPos = mul( g_matProjectionToView, float4( 0.0, 0.0, positionSs.z, 1.0 ) );
+            float2 pixel = CalculateViewportUv( positionSs.xy );
+            float2 ndc = float2( pixel.x, 1.0 - pixel.y ) * 2.0 - 1.0;
+            float z = saturate( ( positionSs.z - g_flViewportMinZ ) / ( g_flViewportMaxZ - g_flViewportMinZ ) );
+            float4 vViewPos = mul( g_matProjectionToView, float4( ndc, z, 1.0 ) );
             depth = -( vViewPos.z / vViewPos.w );
         }
         else
@@ -169,8 +163,8 @@ struct Cluster
 
         ClusterRange range;
         range.Type = type;
-        range.Count = min( packed & ClusterCountMask, Capacity( type ) );
-        range.BaseOffset = IndexBase( type, flatIndex );
+        range.Count = packed & ClusterCountMask;
+        range.BaseOffset = ( packed >> ClusterBaseShift ) & ClusterBaseMask;
         range.Features = packed >> ClusterFeatureShift;
         range.Next = range.BaseOffset;
         range.End = range.BaseOffset + range.Count;
@@ -201,9 +195,9 @@ struct Cluster
     }
 
     // Wave steps to the lowest item any lane still has pending, false once none do
-    static bool Next( inout ClusterRange range )
+    static bool Next( inout ClusterRange range, bool laneLocal = false )
     {
-        range.Item = ClusterWaveMin( range.Pending );
+        range.Item = laneLocal ? range.Pending : ClusterWaveMin( range.Pending );
         return range.Item != 0xFFFFFFFF;
     }
 

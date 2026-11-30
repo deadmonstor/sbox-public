@@ -72,7 +72,11 @@ DynamicCombo( D_MSAA_NORMALS, 0..1, Sys( PC ) );
         {
             // Same representative full-res pixel as the intersect pass; the sky needs no roughness
             int2 vPixel = min( vDispatch * (int)ScaleInv + (int)ScaleInv / 2, int2( g_vViewportSize ) - 1 );
-            reflects = Depth::GetNormalized( vPixel ) > 0.0001f && Roughness::Sample( vPixel ) < RoughnessCutoff;
+            if ( Depth::GetNormalized( vPixel ) > 0.0001f )
+            {
+                float4 previous = SSRHistory::LoadSurface( vPixel );
+                reflects = previous.a >= 0.5f && previous.z < RoughnessCutoff;
+            }
         }
         if ( WaveActiveAnyTrue( reflects ) && WaveIsFirstLane() )
             groupHasReflection = 1u;

@@ -71,35 +71,69 @@ internal sealed partial class LightBinnerFeature
 	/// <summary>
 	/// Screen size from world-AABB radius (<c>CFrustum::ComputeScreenSize</c>): sqrt(3) times reach for point lights.
 	/// </summary>
-	static float ComputeScreenSize( float distance, in Vector3 worldExtents, float tanHalfFov )
+	static float ComputeScreenSize( float distance, in Vector3 worldExtents, float tanHalfFov, float orthoScale )
 	{
 		var radius = worldExtents.Length;
+		if ( orthoScale > 0 ) return Math.Clamp( radius * orthoScale, 0, 1 );
 		return distance < radius ? 1.0f : Math.Clamp( radius / (distance * tanHalfFov), 0, 1 );
 	}
 
-	(float Size, float Distance)[] sortKeys = new (float, float)[64];
+	(bool Baked, float Size, float Distance, int Index)[] sortKeys = new (bool, float, float, int)[64];
 
 	/// <summary>
-	/// Largest screen size first, then nearest; cluster overflow drops the least important lights.
+	/// Dynamic lights first, then largest screen size and nearest center.
 	/// </summary>
-	void SortByImportance( ReadOnlySpan<RenderObject> objects, ReadOnlySpan<Vector3> extents, Span<int> visible, RenderView view )
+	int RankLights( ReadOnlySpan<RenderObject> objects, ReadOnlySpan<Vector3> extents, Span<int> visible, RenderView view )
 	{
-		if ( visible.Length < 2 ) return;
-		if ( sortKeys.Length < visible.Length ) sortKeys = new (float, float)[Math.Max( visible.Length, sortKeys.Length * 2 )];
+		if ( sortKeys.Length < visible.Length ) Array.Resize( ref sortKeys, Math.Max( visible.Length, sortKeys.Length * 2 ) );
 
 		var camera = view.Position;
 		var tanHalfFov = MathF.Tan( view.FieldOfView.DegreeToRadian() * 0.5f );
-
-		for ( int i = 0; i < visible.Length; i++ )
+		var orthoScale = MeshRenderFeature.OrthographicScale( view );
+		var count = 0;
+		foreach ( var index in visible )
 		{
-			var light = (LightObject)objects[visible[i]];
+			var light = (LightObject)objects[index];
+			if ( light.Radius <= 0 || !light.Visible ) continue;
 
-			// CFrustum::ComputeScreenSize - negated so an ascending sort puts the biggest first
 			var distance = light.Transform.Position.Distance( camera );
-			sortKeys[i] = (-ComputeScreenSize( distance, extents[visible[i]], tanHalfFov ), distance);
+			sortKeys[count] = (light.Baked, -ComputeScreenSize( distance, extents[index], tanHalfFov, orthoScale ), distance, index);
+			visible[count++] = index;
 		}
 
-		sortKeys.AsSpan( 0, visible.Length ).Sort( visible );
+		// Two slots are reserved for the sun's baked entry and the dummy light.
+		SortBest( sortKeys.AsSpan( 0, count ), visible[..count], Math.Min( count, MaxLights - 2 ) );
+		return count;
+	}
+
+	// Bounded max heap: only the most important entries are sorted, without allocating heap storage.
+	static void SortBest<TKey, TValue>( Span<TKey> keys, Span<TValue> values, int kept ) where TKey : IComparable<TKey>
+	{
+		if ( kept == 0 || keys.Length == 1 ) return;
+		if ( kept < keys.Length )
+		{
+			for ( int i = kept / 2 - 1; i >= 0; i-- ) Sift( keys, values, i, kept );
+			for ( int i = kept; i < keys.Length; i++ )
+			{
+				if ( keys[i].CompareTo( keys[0] ) >= 0 ) continue;
+				(keys[0], keys[i]) = (keys[i], keys[0]);
+				(values[0], values[i]) = (values[i], values[0]);
+				Sift( keys, values, 0, kept );
+			}
+		}
+		keys[..kept].Sort( values[..kept] );
+	}
+
+	static void Sift<TKey, TValue>( Span<TKey> keys, Span<TValue> values, int at, int count ) where TKey : IComparable<TKey>
+	{
+		for ( int child = at * 2 + 1; child < count; child = at * 2 + 1 )
+		{
+			if ( child + 1 < count && keys[child].CompareTo( keys[child + 1] ) < 0 ) child++;
+			if ( keys[at].CompareTo( keys[child] ) >= 0 ) return;
+			(keys[at], keys[child]) = (keys[child], keys[at]);
+			(values[at], values[child]) = (values[child], values[at]);
+			at = child;
+		}
 	}
 
 	/// <summary>

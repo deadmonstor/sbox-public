@@ -356,9 +356,10 @@ void ComputeDirectLightingForLight( const FinalCombinerInput_t f, float3 vReceiv
 		return;
 
 	// A sun's packed direction, not towards its far-off stand-in position, which leans as the receiver moves from the origin
-	float3 vToLightDirWs = vToLightWs * rsqrt( flDistSq );
-	if ( lightData.Type == LightType::LightTypeDirectional )
-		vToLightDirWs = lightData.GetDirection();
+	const bool directional = lightData.Type == LightType::LightTypeDirectional;
+	if ( !directional && flDistSq <= 1e-12f )
+		return;
+	float3 vToLightDirWs = directional ? lightData.GetDirection() : vToLightWs * rsqrt( flDistSq );
 	float flNDotL = ClampToPositive( dot( f.vNormalWs, vToLightDirWs ) );
 	float flOuterConeCos = lightData.SpotLightInnerOuterConeCosines.y;
 	float flConeToDirection = dot( vToLightDirWs, -lightData.GetDirection() ) - flOuterConeCos;
@@ -400,7 +401,7 @@ void ComputeDirectLightingForLight( const FinalCombinerInput_t f, float3 vReceiv
 	[branch]
 	if ( lightData.HasLightCookie() )
 	{
-		float4 vCookie = lightData.SampleLightCookie( lightData.GetCookieUV( f.vPositionWs ) );
+		float4 vCookie = lightData.SampleLightCookieAt( f.vPositionWs );
 		float3 vCookieColor = vCookie.rgb * vCookie.a;
 
 		// The baked strength has the cookie's brightness already: only its hue here
@@ -566,7 +567,7 @@ void ComputeDirectLighting( inout LightingTerms_t o, const FinalCombinerInput_t 
 
 	// A wave with no lights skips the loop by ballot. This cut the forward pass by a third on an RX 580 even with no local
 	// lights in the scene, much more than the instructions skipped (it changes register allocation): measure before moving it
-	if ( !WaveActiveAnyTrue( lights.Count > 0 ) )
+	if ( !ClusterWaveAny( lights.Count > 0 ) )
 		return;
 
 	// Whether any lane's cluster has a modulated light, uniform across the wave: one loop with a uniform branch inside. A
@@ -574,8 +575,15 @@ void ComputeDirectLighting( inout LightingTerms_t o, const FinalCombinerInput_t 
 	// the heaviest) for a few percent in light-heavy scenes
 	uint nFeatures = Cluster::WaveFeatures( lights ) & ( LightModulators::Active() ? ClusterFeature_LightModulators : 0 );
 
-	ClusterForEach( lights )
-		ComputeDirectLightingForLight( f, vReceiverNormalWs, DynamicLightConstantByIndex( lights.Item ), o.vDiffuse, o.vSpecular, o.vTransmissive, false, nFeatures != 0 );
+	bool laneLocal = false;
+#if PROGRAM != VFX_PROGRAM_VS && !defined( SURFACE_LIGHT_HOOK )
+	// Short divergent runs need not serialize all their items when no light uses a uniform descriptor path.
+	if ( NoClusteredLightShadows != 0 && nFeatures == 0 )
+		laneLocal = !WaveActiveAllEqual( lights.Pending ) && WaveActiveMax( lights.Count ) <= 8;
+#endif
+	while ( Cluster::Next( lights, laneLocal ) )
+		if ( Cluster::Take( lights ) )
+			ComputeDirectLightingForLight( f, vReceiverNormalWs, DynamicLightConstantByIndex( lights.Item ), o.vDiffuse, o.vSpecular, o.vTransmissive, false, nFeatures != 0 );
 }
 
 void ComputeDirectLighting( inout LightingTerms_t o, const FinalCombinerInput_t f )
@@ -658,7 +666,7 @@ void ComputeBakedLighting( inout LightingTerms_t o, const FinalCombinerInput_t f
 				nLaneLowest = min( nLaneLowest, ( nIndices >> ( 8 * j ) ) & 0xFF );
 		}
 
-		const uint nLight = WaveActiveMin( nLaneLowest );
+		const uint nLight = ClusterWaveMin( nLaneLowest );
 		if ( nLight == 0xFFFFFFFF )
 			break;
 
@@ -681,14 +689,13 @@ void ComputeBakedLighting( inout LightingTerms_t o, const FinalCombinerInput_t f
 /// How much to scale a cube map's reflection so its brightness matches the surface's baked diffuse (flTargetLuminance): the
 /// cube's own brightness from a blurred mip, the scale capped by roughness (up to 32 at full roughness, 1 at 0.1 and below).
 /// After "Indirect lighting" (GDC 2019).
-float NormalizeCubeBrightness( uint iCubeID, TextureCube tCube, float3 vNormalCubemapLocal, float flIsotropicRoughness, float flTargetLuminanceOfCubemap )
+float NormalizeCubeBrightness( float flMeasured, float flIsotropicRoughness, float flTargetLuminanceOfCubemap )
 {
 	const float flRoughnessBegin = 0.1f;
 	const float flCeiling = 32.0f;
 	const float2 vCap = float2( ( flCeiling - 1.0f ) / ( 1.0f - flRoughnessBegin ), flCeiling - ( flCeiling - 1.0f ) / ( 1.0f - flRoughnessBegin ) );
 
-	float flMeasured = max( RelativeLuminance( SampleEnvironmentMapLevel( vNormalCubemapLocal, 1.0f, iCubeID, tCube ) ), 0.001 );
-
+	flMeasured = max( flMeasured, 0.001f );
 	float flMax = flIsotropicRoughness * vCap.x + vCap.y;
 	flMax = max( flMax, 1.0f );
 	return min( flTargetLuminanceOfCubemap / flMeasured, flMax );
@@ -823,8 +830,8 @@ void CalculateIndirectLighting( inout LightingTerms_t lightingTerms, const Final
 	if ( S_CLOTH_SHADING != 0 )
 		vLevel = pow( flIsotropicRoughness, 0.125 );
 
-	// How much of the pixel the cubes so far cover; each later one fills what's left
-	float flCovered = 0;
+	// Each cube can claim only what earlier probes left uncovered.
+	float flRemaining = 1.0f;
 
 	ClusterRange cubes = Cluster::Query( ClusterItemType_EnvMap, nClusterIndex );
 
@@ -841,27 +848,29 @@ void CalculateIndirectLighting( inout LightingTerms_t lightingTerms, const Final
 	}
 	ClusterForEach( cubes )
 	{
-		// Wave-uniform by construction (WaveActiveMin in Cluster::Next), which Slang can't prove: hence asDynamicUniform
 		const uint index = cubes.Item;
 
-		// Where the pixel is against the cube's box (EnvMapBlend). .xyz as the box projection takes it, so the two transforms
-		// are one
-		const float3 vCubePos = mul( float4( vPositionWs.xyz, 1.0 ), EnvMapWorldToLocal( index ) ).xyz;
+		const float4x3 worldToLocal = EnvMapWorldToLocal( index );
+		const float3 vCubePos = mul( float4( vPositionWs, 1.0f ), worldToLocal );
 		const EnvMapBlend blend = EnvMapBlend::At( index, vCubePos );
 
-		// Outside its box and its feathering: skipped rather than sampled
-		if ( !blend.Reaches() )
+		const float flWeight = blend.TakeCoverage( flRemaining );
+		if ( flWeight <= 0.0f )
 			continue;
 
 		// The box projection before the probe-space normal, so the normal isn't held through it
-		float3 vReflectionLocal = CalcParallaxReflectionCubemapLocal( vPositionWs, vNormalWs, f.vAnisotropy, f.flRetroReflectivity, f.vTangentUWs, f.vTangentVWs, index );
+		float3 vReflectionLocal = CalcParallaxReflectionCubemapLocal( vPositionWs, vNormalWs, f.vAnisotropy, f.flRetroReflectivity,
+			f.vTangentUWs, f.vTangentVWs, index, worldToLocal, vCubePos );
 
 		// Lookups are in the probe's space (realtime probes are mirrored, so not by the world normal)
-		const float3 vNormalLocal = normalize( mul( float4( vNormalWs, 0.0f ), EnvMapWorldToLocal( index ) ).xyz );
+		const float3 vNormalLocal = normalize( mul( float4( vNormalWs, 0.0f ), worldToLocal ) );
+		TextureCube cube = ClusterEnvMapTexture( index );
+		const float mipCount = EnvMapNumLevels( cube );
+		const float3 tint = EnvMapColor( index );
 
 		// Specular, toward the normal by roughness against specular aliasing
 		float3 vWarpLocal = normalize( lerp( vReflectionLocal, vNormalLocal, vLevel.x ) );
-		float3 vTexel = SampleEnvironmentMapLevel( vWarpLocal, vLevel.x, index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ) );
+		float3 vTexel = cube.SampleLevel( g_sTrilinearWrap, vWarpLocal, vLevel.x * mipCount ).rgb * tint;
 
 		if ( S_CLOTH_SHADING != 0 )
 		{
@@ -881,43 +890,33 @@ void CalculateIndirectLighting( inout LightingTerms_t lightingTerms, const Final
 	#if ( S_TWO_LOBE_SPECULAR )
 		// The glossy lobe, blended by the material's ratio
 		vWarpLocal = normalize( lerp( vReflectionLocal, vNormalLocal, vLevel.y ) );
-		float3 vGlossy = SampleEnvironmentMapLevel( vWarpLocal, vLevel.y, index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ) );
+		float3 vGlossy = cube.SampleLevel( g_sTrilinearWrap, vWarpLocal, vLevel.y * mipCount ).rgb * tint;
 		vGlossy *= CalcBRDFReflectionFactor( flNDotV, vRoughness.y, f.vSpecularColor );
 		vTexel = lerp( vTexel, vGlossy, f.flTwoLobeSpecularRatio );
 	#endif
 
-		float flNormalization = bNormalizeCubes ? NormalizeCubeBrightness( index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ), vNormalLocal, vRoughness.x, flTargetLuminance ) : 1.0f;
-		if ( vDdgi.a > 0.0f )
-		{
-			// Toward DDGI's brightness by its weight
-			float flDdgiLuminance = RelativeLuminance( vDdgi.rgb / vDdgi.a );
-			flNormalization = lerp( flNormalization, NormalizeCubeBrightness( index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ), vNormalLocal, vRoughness.x, flDdgiLuminance ), vDdgi.a );
-		}
-		vTexel *= flNormalization;
-
-		vCubeSpecular = lerp( vCubeSpecular, vTexel, 1.0 - flCovered );
-
-		// Diffuse from the cube, for a surface without baked lighting only: looked up inside the branch, not ahead of it.
-		// By the probe-space normal, without the box projection (it broke non-uniformly scaled cubes for little gain)
+		float3 diffuseTexel = 0.0f;
 		[branch]
-		if ( !bHasBakedLighting )
+		if ( !bHasBakedLighting || bNormalizeCubes || vDdgi.a > 0.0f )
+			diffuseTexel = cube.SampleLevel( g_sTrilinearWrap, vNormalLocal, mipCount ).rgb * tint;
+
+		float normalization = 1.0f;
+		if ( bNormalizeCubes || vDdgi.a > 0.0f )
 		{
-			float3 vDiffuseTexel = SampleEnvironmentMapLevel( vNormalLocal, 1.0f, index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ) );
-
-		#if ( S_SUBSURFACE_SCATTERING == SUBSURFACE_SCATTERING_PREINTEGRATED )
-			float3 vNormalR = normalize( lerp( vNormalLocal, vNormalLocal, g_vAmbientNormalSoftness.r * f.flSSSMask ) );
-			float3 vNormalG = normalize( lerp( vNormalLocal, vNormalLocal, g_vAmbientNormalSoftness.g * f.flSSSMask ) );
-			float3 vNormalB = normalize( lerp( vNormalLocal, vNormalLocal, g_vAmbientNormalSoftness.b * f.flSSSMask ) );
-			vDiffuseTexel.r = SampleEnvironmentMapLevel( vNormalR, 1.0f, index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ) ).r;
-			vDiffuseTexel.g = SampleEnvironmentMapLevel( vNormalG, 1.0f, index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ) ).g;
-			vDiffuseTexel.b = SampleEnvironmentMapLevel( vNormalB, 1.0f, index, EnvMapTexture( asDynamicUniform( UniformIndex( index ) ) ) ).b;
-		#endif
-
-			vCubeDiffuse = lerp( vCubeDiffuse, vDiffuseTexel, 1.0 - flCovered );
+			const float measured = RelativeLuminance( diffuseTexel );
+			if ( bNormalizeCubes )
+				normalization = NormalizeCubeBrightness( measured, vRoughness.x, flTargetLuminance );
+			if ( vDdgi.a > 0.0f )
+				normalization = lerp( normalization, NormalizeCubeBrightness( measured, vRoughness.x, RelativeLuminance( vDdgi.rgb / vDdgi.a ) ), vDdgi.a );
 		}
+		vTexel *= normalization;
 
-		// Covered: no more cubes
-		if ( blend.Cover( flCovered ) )
+		vCubeSpecular += flWeight * vTexel;
+
+		if ( !bHasBakedLighting )
+			vCubeDiffuse += flWeight * diffuseTexel;
+
+		if ( flRemaining <= 0.0f )
 			break;
 	}
 

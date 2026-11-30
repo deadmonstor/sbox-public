@@ -41,7 +41,7 @@ struct AmbientLight
 
     static float3 FromEnvMapProbe(float3 WorldPosition, float4 PositionSs, float3 WorldNormal)
     {
-        float accumulatedDistance = 0.0f;
+        float remaining = 1.0f;
         float3 ambientLightColor = float3(0.0, 0.0, 0.0);
 
         // Todo: all this shit could just use EnvMap::From( Roughness 1.0f ) just overgoing the parallax stuff
@@ -55,7 +55,6 @@ struct AmbientLight
         // Iterate over environment maps in the tile
         ClusterForEach( range )
         {
-            // Wave-uniform by construction (WaveActiveMin in Cluster::Next), but Slang can't prove it, hence asDynamicUniform
             const uint index = range.Item;
 
             // Transform world position to environment map local space
@@ -63,17 +62,17 @@ struct AmbientLight
 
             // Skip if outside of influence range
             const EnvMapBlend blend = EnvMapBlend::At( index, localPos );
-            if ( !blend.Reaches() )
+            const float weight = blend.TakeCoverage( remaining );
+            if ( weight <= 0.0f )
                 continue;
 
             // Compute diffuse lighting from environment map
             const float3 localNormal = mul(float4(WorldNormal, 0.0f), EnvMapWorldToLocal(index)).xyz;
 
-            float3 envMapColor = SampleEnvironmentMapLevel(localNormal, 1.0f, index, EnvMapTexture(asDynamicUniform(UniformIndex(index))));
+            float3 envMapColor = SampleEnvironmentMapLevel( localNormal, 1.0f, index, ClusterEnvMapTexture( index ) );
 
-            // Over what the earlier probes left uncovered, until the pixel is covered
-            ambientLightColor = lerp(ambientLightColor, envMapColor, 1.0 - accumulatedDistance);
-            if ( blend.Cover( accumulatedDistance ) )
+            ambientLightColor += weight * envMapColor;
+            if ( remaining <= 0.0f )
                 break;
         }
 
