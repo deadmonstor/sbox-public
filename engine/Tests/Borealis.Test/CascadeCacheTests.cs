@@ -342,7 +342,6 @@ public class CascadeCacheTests
 		CollectAndPrepare( system, world, view );
 
 		var pass = FarView( system );
-		Assert.IsNotNull( pass.TreeKept, "marked" );
 		var candidates = new List<int>();
 		RenderSystem.FindCandidates( world, pass, candidates, out var inTree, out _ );
 		CollectionAssert.AreEqual( new[] { moving.Index }, candidates.Take( inTree ).Select( c => c >> 1 ).ToArray(), "only the one that moved" );
@@ -353,7 +352,8 @@ public class CascadeCacheTests
 		try
 		{
 			CollectAndPrepare( system, world, view );
-			Assert.IsNull( FarView( system ).TreeKept );
+			RenderSystem.FindCandidates( world, FarView( system ), candidates, out var unfiltered, out _ );
+			Assert.IsTrue( unfiltered > inTree, "the comparison visits settled leaves too" );
 			CollectionAssert.AreEquivalent( marked, FarView( system ).Visible( mesh ).ToArray(), "the same casters culled one by one" );
 		}
 		finally

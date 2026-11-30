@@ -205,11 +205,11 @@ public class DebugViewTests
 		Assert.AreEqual( 1, HeadlessRenderHost.LastReport.Visible );
 	}
 	/// <summary>
-	/// A published report is the host's to read while the next frame renders (the overlay walks its shadow maps on the main
-	/// thread): the next frame publishes a new one and leaves it as it was.
+	/// A published report is the host's to read while the renderer updates its working report. Intermediate frames
+	/// leave it alone, and the next scheduled publication replaces it without changing the old snapshot.
 	/// </summary>
 	[TestMethod]
-	public void APublishedReportStaysAsItWasWhenTheNextFramePublishes()
+	public void PublishedReportsAreSampledAndStayImmutable()
 	{
 		var world = new RenderWorld();
 		world.Add( new MeshObject( Box( 1 ), new Transform( new Vector3( 40, 0, -10 ) ) ) );
@@ -223,11 +223,14 @@ public class DebugViewTests
 		Borealis.Shadows.ShadowMapper.ResetCache();
 		HeadlessRenderHost.Views = DebugViews.ShadowMaps;
 
-		using ( HeadlessRenderHost.Headless.Capture() )
+		void RenderWindow()
 		{
+			using var capture = HeadlessRenderHost.Headless.Capture();
 			RenderHost.Current.NextFrame();
 			system.Render( world, view, target, null, window: true );
 		}
+
+		RenderWindow();
 
 		var first = HeadlessRenderHost.LastReport;
 		Assert.IsNotNull( first );
@@ -235,14 +238,18 @@ public class DebugViewTests
 		Assert.AreEqual( 1, maps.Count( m => m.Kind == ShadowMapKind.Spot ) );
 
 		world.Remove( spot );
-		using ( HeadlessRenderHost.Headless.Capture() )
+		for ( int frame = 1; frame < 6; frame++ )
 		{
-			RenderHost.Current.NextFrame();
-			system.Render( world, view, target, null, window: true );
+			RenderWindow();
+			Assert.AreSame( first, HeadlessRenderHost.LastReport, $"frame {frame} since publication keeps the same snapshot" );
+			Assert.AreEqual( 0, system.DebugReport.ShadowMaps.Count( m => m.Kind == ShadowMapKind.Spot ), "the working report already reflects the removal" );
+			CollectionAssert.AreEqual( maps, first.ShadowMaps.ToArray(), "updating the working report must not mutate the published snapshot" );
 		}
 
-		Assert.AreNotSame( first, HeadlessRenderHost.LastReport, "each frame publishes its own report" );
-		Assert.AreEqual( 0, HeadlessRenderHost.LastReport.ShadowMaps.Count( m => m.Kind == ShadowMapKind.Spot ), "the second frame has no spot" );
+		RenderWindow();
+		var next = HeadlessRenderHost.LastReport;
+		Assert.AreNotSame( first, next, "the sixth frame publishes a new snapshot" );
+		Assert.AreEqual( 0, next.ShadowMaps.Count( m => m.Kind == ShadowMapKind.Spot ), "the next snapshot reflects the removal" );
 		CollectionAssert.AreEqual( maps, first.ShadowMaps.ToArray(), "the first report is as it was published" );
 	}
 }

@@ -232,6 +232,69 @@ public class InstancedMeshTests
 		}
 	}
 
+	[TestMethod]
+	public void InstanceUpdatesRetainUnchangedBoundsSnapshots()
+	{
+		var placements = new Transform[InstancedMeshObject.ClusterSize * 2];
+		for ( int i = 0; i < placements.Length; i++ )
+			placements[i] = new Transform( new Vector3( i + 10, 0, 0 ) );
+		var obj = Instances( placements );
+		var before = obj.Placed.ResidentBounds( includeClusters: true );
+		obj.SetInstances( placements, default );
+		var allocated = GC.GetAllocatedBytesForCurrentThread();
+		obj.SetInstances( placements, default );
+		Assert.AreEqual( allocated, GC.GetAllocatedBytesForCurrentThread(), "an equivalent update copies neither input span" );
+
+		placements[^1] = new Transform( new Vector3( 200, 0, 0 ) );
+		obj.SetInstances( placements, default );
+		var after = obj.Placed.ResidentBounds( includeClusters: true );
+		Assert.AreSame( before.Extents, after.Extents );
+		Assert.AreSame( before.Scales, after.Scales );
+		Assert.AreNotSame( before.Centers, after.Centers );
+		Assert.AreEqual( new Vector3( 200, 0, 0 ), after.Centers[^1] );
+		Assert.AreEqual( before.ClusterCenters[0], after.ClusterCenters[0] );
+		Assert.IsTrue( obj.LocalBounds.Maxs.x > 200, "local bounds include the dirty cluster" );
+	}
+
+	[TestMethod]
+	[DataRow( false )]
+	[DataRow( true )]
+	public void RemovingLargeRunShrinksKeptPoolAroundASurvivor( bool resident )
+	{
+		using var _ = ResidentMeshes( resident );
+		var world = new RenderWorld();
+		var placements = new Transform[2048];
+		Array.Fill( placements, new Transform( new Vector3( 7, 0, 0 ) ) );
+		var large = Instances( placements );
+		world.Add( large );
+		using var system = new RenderSystem { DepthPrepass = false, Shadows = false };
+		var view = LookingDownX();
+		CollectAndPrepare( system, world, view );
+		CollectAndPrepare( system, world, view );
+		var survivor = Instances( [new Transform( new Vector3( 5, 0, 0 ) )] );
+		world.Add( survivor );
+		CollectAndPrepare( system, world, view );
+		CollectAndPrepare( system, world, view );
+		var capacity = system.Transforms.KeptCapacity;
+		Assert.IsTrue( capacity >= placements.Length );
+
+		world.Remove( large );
+		for ( int frame = 0; frame < Borealis.Gpu.TransformBuffer.SlotLifetime + 64; frame++ )
+			CollectAndPrepare( system, world, view );
+
+		Assert.IsTrue( system.Transforms.KeptCapacity < capacity / 4 );
+		if ( resident )
+		{
+			var owner = system.GetFeature<AggregateRenderFeature>().ResidentFor( system.MainPass ).MeshGroups.Single().Owner;
+			Assert.AreEqual( 1, owner.Count );
+			Assert.AreEqual( 5f, system.Transforms[owner.Slots[0]].Row0.w );
+		}
+		else
+		{
+			CollectionAssert.AreEqual( new[] { 5f }, DrawnX( system, system.MainPass, 2 )[0] );
+		}
+	}
+
 	/// <summary>
 	/// What the mesh feature drew a view's instances from: each placement's x and packed tint, as its transform entry says.
 	/// </summary>

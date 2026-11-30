@@ -52,7 +52,7 @@ internal static class SurfaceInstanceBench
 		RenderHost.Current = new BackendRenderHost( backend );
 		var system = new RenderSystem { ParallelRecording = true };
 		ViewTarget target = null;
-		using var timer = new PassTimer( gpu );
+		using var timer = gpu.TimestampValidBits( QueueType.Graphics ) > 0 ? new PassTimer( gpu ) : null;
 		backend.PassTimer = timer;
 
 		try
@@ -101,11 +101,26 @@ internal static class SurfaceInstanceBench
 			var next = instances;
 			long frameNumber = 0;
 
-			(double Cpu, double Gpu) Frames( Workload workload, int count )
+			(double Cpu, double Gpu, int GpuSamples) Frames( Workload workload, int count )
 			{
 				long ticks = 0;
 				double gpuMs = 0;
 				var gpuFrames = 0;
+				var nextRead = frameNumber;
+				void Read( long through, bool release )
+				{
+					if ( timer is null ) return;
+					while ( nextRead <= through )
+					{
+						if ( !timer.TryRead( nextRead, timings ) && !release ) return;
+						if ( timings.Count > 0 )
+						{
+							gpuMs += timings.Max( t => t.End ) - timings.Min( t => t.Start );
+							gpuFrames++;
+						}
+						nextRead++;
+					}
+				}
 				Span<float> value = stackalloc float[4];
 				for ( int f = 0; f < count; f++ )
 				{
@@ -130,21 +145,18 @@ internal static class SurfaceInstanceBench
 					}
 
 					backend.BeginFrame();
-					timer.BeginFrame( frameNumber );
+					Read( frameNumber - PassTimer.Slots, release: true );
+					timer?.BeginFrame( frameNumber );
 					RenderHost.Current.NextFrame();
 					system.Render( world, view, target );
 					ticks += Stopwatch.GetTimestamp() - start;
-					if ( frameNumber >= 3 && timer.TryRead( frameNumber - 3, timings ) && timings.Count > 0 )
-					{
-						gpuMs += timings.Max( t => t.End ) - timings.Min( t => t.Start );
-						gpuFrames++;
-					}
-
+					Read( frameNumber - 3, release: false );
 					frameNumber++;
 				}
 
 				gpu.WaitIdle();
-				return (ticks * 1000.0 / Stopwatch.Frequency / count, gpuFrames > 0 ? gpuMs / gpuFrames : double.NaN);
+				Read( frameNumber - 1, release: true );
+				return (ticks * 1000.0 / Stopwatch.Frequency / count, gpuFrames > 0 ? gpuMs / gpuFrames : double.NaN, gpuFrames);
 			}
 
 			// Warm every path: pipelines, specialisations, records
@@ -157,7 +169,7 @@ internal static class SurfaceInstanceBench
 			// Timing the lock costs the locked lookups alone (two timestamps under the lock): only in a pass of its own, -lock-wait
 			SurfaceRecords.TimeLock = Args.Has( "-lock-wait" );
 			var lockFree = Args.Has( "-compare-lock" ) ? new[] { true, false } : new[] { SurfaceRecords.LockFreeReads };
-			Console.WriteLine( "path | reads | workload | CPU ms/frame | GPU ms/frame | record KB written/frame | KB copied by growth/frame | growths | restarts | lock wait ms/frame | records MB" );
+			Console.WriteLine( "path | reads | workload | CPU ms/frame | GPU ms/frame | GPU samples | record KB written/frame | KB copied by growth/frame | growths | restarts | lock wait ms/frame | records MB" );
 			for ( int run = 0; run < runs; run++ )
 			{
 				foreach ( var driven in run % 2 == 0 ? (ReadOnlySpan<bool>)[false, true] : [true, false] )
@@ -168,8 +180,8 @@ internal static class SurfaceInstanceBench
 						foreach ( var workload in Enum.GetValues<Workload>() )
 						{
 							var (written, copied, grows, restarts, wait) = (records.BytesWritten, records.BytesCopied, records.Grows, records.Restarts, records.LockWaitTicks);
-							var (cpu, gpuMs) = Frames( workload, frames );
-							Console.WriteLine( $"{(driven ? "GPU-driven" : "classic")} | {(free ? "lock-free" : "locked")} | {workload} | {cpu:F3} | {gpuMs:F3} | {(records.BytesWritten - written) / 1024.0 / frames:F1} | {(records.BytesCopied - copied) / 1024.0 / frames:F1} | {records.Grows - grows} | {records.Restarts - restarts} | {(records.LockWaitTicks - wait) * 1000.0 / Stopwatch.Frequency / frames:F4} | {records.Use.Size / 1048576.0:F1}" );
+							var (cpu, gpuMs, gpuSamples) = Frames( workload, frames );
+							Console.WriteLine( $"{(driven ? "GPU-driven" : "classic")} | {(free ? "lock-free" : "locked")} | {workload} | {cpu:F3} | {gpuMs:F3} | {gpuSamples}/{frames} | {(records.BytesWritten - written) / 1024.0 / frames:F1} | {(records.BytesCopied - copied) / 1024.0 / frames:F1} | {records.Grows - grows} | {records.Restarts - restarts} | {(records.LockWaitTicks - wait) * 1000.0 / Stopwatch.Frequency / frames:F4} | {records.Use.Size / 1048576.0:F1}" );
 						}
 					}
 			}

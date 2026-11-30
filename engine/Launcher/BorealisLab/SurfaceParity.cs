@@ -151,7 +151,8 @@ internal static class SurfaceParity
 					var (wmean, wmax, wover, wdiff) = Compare( before, after );
 					Save( wdiff, Path.Combine( folder, $"{name}-diff.png" ) );
 					var changed = Changed( before, after );
-					lines.Add( $"lit surface, wrap term, {(sun ? "sun and point light" : "point light alone")}, against the surface: mean difference {wmean:F3}, max {wmax}, {changed} pixels changed (reported: the term it adds)" );
+					lines.Add( $"lit surface, wrap term, {(sun ? "sun and point light" : "point light alone")}, against the surface: mean difference {wmean:F3}, max {wmax}, {changed} pixels changed{(changed == 0 ? " (FAILED: no contribution)" : "")}" );
+					if ( changed == 0 ) failed++;
 				}
 			}
 
@@ -269,7 +270,11 @@ internal static class SurfaceParity
 				}
 			}
 
-			if ( Args.Has( "-convert-shaders" ) ) ConvertShaders( device, folder, lines );
+			if ( Args.Has( "-convert-shaders" ) || Args.Has( "-convert-shaders-strict" ) )
+			{
+				var conversionFailures = ConvertShaders( device, folder, lines );
+				if ( Args.Has( "-convert-shaders-strict" ) ) failed += conversionFailures;
+			}
 			if ( Args.String( "-convert-materials" ) is { } materials ) ConvertMaterials( gpu, materials, folder, lines );
 		}
 		finally
@@ -300,7 +305,7 @@ internal static class SurfaceParity
 	/// with the rope's textures in every texture and both sides' defaults. A converted surface that compiles is also
 	/// written beside its <c>.shader</c> with <c>-convert-shaders-write</c>.
 	/// </summary>
-	static void ConvertShaders( BackendDevice device, string folder, List<string> lines )
+	static int ConvertShaders( BackendDevice device, string folder, List<string> lines )
 	{
 		var game = Path.GetDirectoryName( device.Content.Roots[0] );
 		var output = Path.Combine( folder, "converted" );
@@ -317,17 +322,20 @@ internal static class SurfaceParity
 			}
 		}
 
+		var failures = 0;
 		foreach ( var relative in candidates )
 		{
 			try
 			{
-				ConvertShader( device, game, output, relative, lines );
+				if ( !ConvertShader( device, game, output, relative, lines ) ) failures++;
 			}
 			catch ( Exception e )
 			{
+				failures++;
 				lines.Add( $"convert {Path.GetFileNameWithoutExtension( relative )}: failed: {e.GetType().Name}: {e.Message.Split( '\n' )[0]}" );
 			}
 		}
+		return failures;
 	}
 
 	/// <summary>
@@ -427,7 +435,7 @@ internal static class SurfaceParity
 		return ModelParity.ReadBack( device, target, Width, Height );
 	}
 
-	static void ConvertShader( BackendDevice device, string game, string output, string relative, List<string> lines )
+	static bool ConvertShader( BackendDevice device, string game, string output, string relative, List<string> lines )
 	{
 		var (color, normal, rma) = Rope( device );
 		var source = Path.Combine( game, relative );
@@ -435,7 +443,7 @@ internal static class SurfaceParity
 		if ( !File.Exists( source ) )
 		{
 			lines.Add( $"convert {name}: no {relative}" );
-			return;
+			return false;
 		}
 
 		var includes = Path.Combine( device.Content.Roots[0], "shaders" );
@@ -443,7 +451,7 @@ internal static class SurfaceParity
 		if ( result.Source is null )
 		{
 			lines.Add( $"convert {name}: not converted ({string.Join( "; ", result.Notes )})" );
-			return;
+			return !Convertible.Contains( relative, StringComparer.OrdinalIgnoreCase );
 		}
 
 		var converted = Path.Combine( output, name + ".shader" );
@@ -452,7 +460,7 @@ internal static class SurfaceParity
 		if ( compiled is null )
 		{
 			lines.Add( $"convert {name}: doesn't compile (see the log); notes: {string.Join( "; ", result.Notes )}" );
-			return;
+			return false;
 		}
 
 		// In the .shader's place, the VFX source kept as name.shader.legacy
@@ -482,7 +490,7 @@ internal static class SurfaceParity
 		if ( classic.Shader is null )
 		{
 			lines.Add( $"convert {name}: compiles ({compiled.Passes.Count} passes); its .shader isn't loadable here, not compared; notes: {string.Join( "; ", result.Notes )}" );
-			return;
+			return !Convertible.Contains( relative, StringComparer.OrdinalIgnoreCase );
 		}
 
 		foreach ( var (variable, path) in textures ) classic.SetTexture( variable, (BackendTexture)device.LoadTexture( path ) );
@@ -497,7 +505,11 @@ internal static class SurfaceParity
 		}
 
 		using var surface = device.Surfaces.CreateMaterial( converted, textures, features, $"{name} (surface)" ) as SurfaceMaterial;
-		if ( surface is null ) return;
+		if ( surface is null )
+		{
+			lines.Add( $"convert {name}: surface material creation failed" );
+			return false;
+		}
 
 		var a = Render( device, classic );
 		var b = Render( device, surface );
@@ -509,6 +521,7 @@ internal static class SurfaceParity
 		if ( classic.Variant( device.Shaders, forwardMode, "Forward;convert", _ => null, _ => null )?.Pixel?.Bytecode is { } bytecode && (bytecode.Spirv ?? bytecode.Shared?.Spirv) is { } spirv )
 			File.WriteAllBytes( Path.Combine( output, name + "_shader_ps.spv" ), spirv );
 		lines.Add( $"convert {name}: surface against .shader: mean difference {mean:F3}, max {max}, {over} pixels over 8 (reported, not gated){(result.Notes.Count > 0 ? "; notes: " + string.Join( "; ", result.Notes ) : "")}" );
+		return true;
 	}
 
 	static int Fail( string message )

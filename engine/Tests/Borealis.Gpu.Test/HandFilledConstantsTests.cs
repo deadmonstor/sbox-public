@@ -85,7 +85,7 @@ public class HandFilledConstantsTests : GpuTest
 		var layout = new ConstantBufferLayout
 		{
 			Name = entry.Name,
-			Size = 32,
+			Size = 48,
 			Members = [("g_nMarkWidth", 0, 1, 1, 0), ("g_nMarkHeight", 8, 1, 1, 0), ("g_nMarkSamples", 8, 1, 1, 0), ("g_nMarkDepth", 12, 1, 1, 0)],
 		};
 
@@ -94,7 +94,7 @@ public class HandFilledConstantsTests : GpuTest
 		Assert.IsTrue( problems.Any( p => p.Contains( "g_nMarkDepth has no field", StringComparison.Ordinal ) ), string.Join( "; ", problems ) );
 		Assert.IsTrue( problems.Any( p => p.Contains( "Bits isn't in", StringComparison.Ordinal ) ), string.Join( "; ", problems ) );
 
-		var spirv = HandFilledConstants.CompareSpirv( entry, new SpirvBlock( 0, 0, null, [new SpirvMember( null, 0, 4 ), new SpirvMember( null, 6, 4 ), new SpirvMember( null, 40, 4 )] ), "test" );
+		var spirv = HandFilledConstants.CompareSpirv( entry, new SpirvBlock( 0, 0, null, [new SpirvMember( null, 0, 4 ), new SpirvMember( null, 6, 4 ), new SpirvMember( null, 56, 4 )] ), "test" );
 		Assert.IsTrue( spirv.Any( p => p.Contains( "at 6 starts inside", StringComparison.Ordinal ) ), string.Join( "; ", spirv ) );
 		Assert.IsTrue( spirv.Any( p => p.Contains( "past the end", StringComparison.Ordinal ) ), string.Join( "; ", spirv ) );
 	}

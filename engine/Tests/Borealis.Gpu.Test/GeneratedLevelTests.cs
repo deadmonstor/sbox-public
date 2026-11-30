@@ -33,7 +33,7 @@ public class GeneratedLevelTests : RenderGpuTest
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = gpuDriven, GpuDrivenResidentMeshes = false };
 		var can = backend.LoadModel( Model );
 		if ( can is null ) Missing.Content( $"{Model} isn't built" );
-		if ( can.LodCount != 1 ) Assert.Inconclusive( $"{Model} has LODs of its own" );
+		Assert.AreEqual( 1, can.LodCount, $"Replace the generated-LOD fixture if {Model} gains authored levels." );
 
 		var previousHost = RenderHost.Current;
 		RenderHost.Current = new BackendRenderHost( backend );
@@ -134,7 +134,7 @@ public class GeneratedLevelTests : RenderGpuTest
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = false, GpuDrivenResidentMeshes = false };
 		var can = backend.LoadModel( Model );
 		if ( can is null ) Missing.Content( $"{Model} isn't built" );
-		if ( can.LodCount != 1 ) Assert.Inconclusive( $"{Model} has LODs of its own" );
+		Assert.AreEqual( 1, can.LodCount, $"Replace the generated-LOD fixture if {Model} gains authored levels." );
 
 		// The same model made as a run-time model is (MirrorContent.RuntimeMesh)
 		var runTime = BackendModel.Create( backend, Borealis.Source2.Models.ModelFile.Read( backend.Content.TryRead( Model ), backend.Content.TryRead ), meshGroups: ulong.MaxValue, drawFastPath: true, generateLevels: false );

@@ -99,6 +99,8 @@ public class SkyboxTests
 
 		var world = new RenderWorld { Skybox3D = new Skybox3D( sky ) { Origin = new Vector3( 5000, 0, 0 ), Scale = 16 } };
 		var view = LookingDownX();
+		// Leave room for the conservative projection bound: the unit box at depth 900 must be below this threshold.
+		view.SizeCullThreshold = 0.005f;
 
 		using var system = new RenderSystem();
 		CollectAndPrepare( system, world, view );
@@ -114,6 +116,10 @@ public class SkyboxTests
 		using var main = new RenderSystem();
 		CollectAndPrepare( main, near, view );
 		Assert.AreEqual( 0, main.MainPass.Visible( main.GetFeature<MeshRenderFeature>() ).Count, "the main view size culls it" );
+
+		view.SizeCullThreshold = 0;
+		CollectAndPrepare( main, near, view );
+		Assert.AreEqual( 1, main.MainPass.Visible( main.GetFeature<MeshRenderFeature>() ).Count, "without size culling it is inside the main frustum" );
 	}
 
 	/// <summary>
@@ -246,8 +252,13 @@ public class SkyboxTests
 			Color = Color.White,
 		}, scale: 16, offsetZ: 100 );
 
-		// Start 10, end 110, heights 100 to 120
-		Assert.AreEqual( new Vector4( -0.1f, 6, 0.01f, -0.05f ), vr.GradientFogBiasAndScale );
+		// Check the affine ramps at their skybox-space endpoints, independent of coefficient rounding.
+		var ramp = vr.GradientFogBiasAndScale;
+		const float tolerance = 0.000001f;
+		Assert.AreEqual( 0, ramp.x + 10 * ramp.z, tolerance );
+		Assert.AreEqual( 1, ramp.x + 110 * ramp.z, tolerance );
+		Assert.AreEqual( 0, ramp.y + 120 * ramp.w, tolerance );
+		Assert.AreEqual( 1, ramp.y + 100 * ramp.w, tolerance );
 		Assert.AreEqual( new Vector4( 100, 120, 0, 0 ), vr.GradientFogCullingParams );
 	}
 }

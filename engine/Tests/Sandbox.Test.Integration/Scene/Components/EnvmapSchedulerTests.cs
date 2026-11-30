@@ -195,8 +195,7 @@ public class EnvmapSchedulerTests
 		public int CubesAsked;
 		public Borealis.RenderWorld World { get; } = new();
 		public bool OnDevice => false;
-		public Borealis.GpuTexture Texture( Texture texture ) => null;
-		public Borealis.GpuTexture TextureWhenRead( Texture texture, SceneObject waiting, Sandbox.Rendering.SceneObjectChange change ) => null;
+		public Borealis.GpuTexture Texture( Texture texture, SceneObject owner, int slot = 0 ) => null;
 		public Borealis.GpuTexture ProbeCube( SceneCubemap cubemap )
 		{
 			CubesAsked++;

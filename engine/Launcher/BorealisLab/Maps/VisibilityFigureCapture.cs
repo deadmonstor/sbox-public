@@ -16,10 +16,14 @@ namespace Sandbox.BorealisLab.Maps;
 /// </summary>
 internal static class VisibilityFigureCapture
 {
-	public static void Save( GpuDevice gpu, MapWorld map, VisibilityFigure figure, MapView view, Action<MapView> render, string folder )
+	public static bool Save( GpuDevice gpu, MapWorld map, VisibilityFigure figure, MapView view, Action<MapView> render, string folder )
 	{
 		folder = Path.GetFullPath( folder );
 		Directory.CreateDirectory( folder );
+		// counts.txt is written last. A failed run must not leave an earlier figure looking complete.
+		foreach ( var file in new[] { "counts.txt", "final.png", "overdraw-before.png", "overdraw-after.png", "all-triangles.png", "visible-triangles.png", "ids.png", "ids.raw" } )
+			File.Delete( Path.Combine( folder, file ) );
+
 		map.System.ParallelRecording = false;
 		map.Backend.MaterialObjects = true;
 		map.Backend.GpuDriven = true;
@@ -57,7 +61,7 @@ internal static class VisibilityFigureCapture
 		if ( !ids.IsValid )
 		{
 			Console.Error.WriteLine( "No GPU-driven draws in this view, so no figure: a map whose world is all meshes needs -gpudriven-meshes" );
-			return;
+			return false;
 		}
 
 		var idPixels = Capture.Read( gpu, ids, ImageLayout.ShaderRead );
@@ -101,6 +105,7 @@ internal static class VisibilityFigureCapture
 		File.WriteAllText( Path.Combine( folder, "counts.txt" ), text.ToString() );
 		Console.Write( text );
 		Console.WriteLine( $"Visibility figure in {folder}" );
+		return true;
 	}
 
 	static void Write( string folder, string name, byte[] rgba, int width, int height ) => File.WriteAllBytes( Path.Combine( folder, name ), Capture.Png( rgba, width, height ) );

@@ -25,8 +25,14 @@ internal static class GoldenTruthRun
 
 	public static bool Enabled => Folder is not null;
 
+	public static bool ValidationRequested => Args.Has( "-vulkan_enable_validation" ) || Args.Has( "-validation" ) || Args.Has( "-sync-validation" );
+
 	static readonly List<string> validationMessages = new();
 	static bool watching;
+
+	static bool Updating => Args.Has( "-golden-truth-update" );
+	static string staging;
+	static readonly List<(string Path, Sidecar Result)> sidecars = new();
 
 	/// <summary>
 	/// Start collecting validation messages. Called before the engine starts, so the device's creation is covered too.
@@ -41,14 +47,11 @@ internal static class GoldenTruthRun
 	// The render system logs each validation message as "VK ERROR : VALIDATION - Message Id Number: ...", or WARNING
 	static readonly Regex ValidationMessage = new( @"^VK (ERROR|WARNING) : VALIDATION", RegexOptions.CultureInvariant );
 
-	// Set when the render system loads the validation layer: -vulkan_enable_validation without the Vulkan SDK carries on
-	// without it, and a run that validated nothing mustn't pass as one that found nothing
 	static bool validationLayer;
 
 	static void OnLog( LogEvent e )
 	{
 		if ( e.Message is not { } text ) return;
-		if ( text.StartsWith( "Enabling validation layer:", StringComparison.Ordinal ) ) validationLayer = true;
 		if ( !ValidationMessage.IsMatch( text ) ) return;
 		lock ( validationMessages ) validationMessages.Add( text.Trim() );
 	}
@@ -128,16 +131,13 @@ internal static class GoldenTruthRun
 	/// </summary>
 	public static Result Check( string preset, string capturePath, string image = null )
 	{
+		var sidecarPath = System.IO.Path.ChangeExtension( capturePath, ".results.json" );
+		System.IO.File.Delete( sidecarPath ); // An interrupted run cannot leave an earlier pass beside its new capture.
 		var bucket = Bucket;
 		var name = image ?? ImageName( preset );
 		var pixels = Pixels( capturePath, out var width, out var height );
 
-		if ( Args.Has( "-golden-truth-update" ) )
-		{
-			System.IO.Directory.CreateDirectory( bucket );
-			System.IO.File.Copy( capturePath, System.IO.Path.Combine( bucket, name ), overwrite: true );
-			Log.Info( $"Golden truth: wrote {System.IO.Path.Combine( bucket, name )}" );
-		}
+		var updating = Updating;
 
 		var rules = LoadRules( System.IO.Path.Combine( Folder, "thresholds.jsonc" ) ).Concat( LoadRules( System.IO.Path.Combine( bucket, "thresholds.jsonc" ) ) ).ToArray();
 		var buckets = Thresholds.Resolve( rules, name, Platform, Api, Device );
@@ -161,11 +161,23 @@ internal static class GoldenTruthRun
 
 		var matched = attempts.FirstOrDefault( x => x.Passed );
 		var unexpected = UnexpectedValidation( out var allowed );
-		var requested = Environment.GetCommandLineArgs().Any( x => x.Equals( "-vulkan_enable_validation", StringComparison.OrdinalIgnoreCase ) );
-		var validated = requested && validationLayer;
+		var requested = ValidationRequested;
+		var validated = validationLayer;
 
-		var outcome = attempts.Count == 0 ? "missing" : matched is null ? "fail" : unexpected.Length > 0 || requested != validated ? "validation" : "pass";
-		var passed = outcome == "pass";
+		var outcome = unexpected.Length > 0 || (requested && !validated) ? "validation" : updating ? "candidate" : attempts.Count == 0 ? "missing" : matched is null ? "fail" : "pass";
+		var passed = outcome is "pass" or "candidate";
+		string candidateHash = null;
+		if ( outcome == "candidate" )
+		{
+			staging ??= Args.String( "-golden-truth-stage" ) is { } stage
+				? System.IO.Path.GetFullPath( stage )
+				: System.IO.Directory.CreateTempSubdirectory( "borealis-golden-" ).FullName;
+			var target = System.IO.Path.Combine( staging, System.IO.Path.GetRelativePath( Folder, bucket ), name );
+			System.IO.Directory.CreateDirectory( System.IO.Path.GetDirectoryName( target ) );
+			System.IO.File.Copy( capturePath, target, overwrite: true );
+			using var candidate = System.IO.File.OpenRead( target );
+			candidateHash = Convert.ToHexString( System.Security.Cryptography.SHA256.HashData( candidate ) );
+		}
 
 		if ( closestPixels is not null )
 			Save( Difference( pixels, closestPixels ), width, height, System.IO.Path.ChangeExtension( capturePath, ".diff.png" ) );
@@ -180,18 +192,20 @@ internal static class GoldenTruthRun
 			CpuFeatures = CpuFeatures,
 			Validation = validated,
 			Matched = matched?.GoldenTruth,
+			CandidateSha256 = candidateHash,
 			Attempts = attempts,
 			ValidationMessages = unexpected,
 			AllowedValidationMessages = allowed,
 		};
-		System.IO.File.WriteAllText( System.IO.Path.ChangeExtension( capturePath, ".results.json" ), JsonSerializer.Serialize( sidecar, JsonOptions ) );
+		sidecars.Add( (sidecarPath, sidecar) );
 
 		var text = outcome switch
 		{
 			"missing" => $"golden truth MISSING: nothing in {bucket} for {name} (run with -golden-truth-update to write it)",
 			"fail" => $"golden truth FAILED: {closest}",
 			"validation" when unexpected.Length > 0 => $"golden truth FAILED: {unexpected.Length} validation message(s), first: {unexpected[0]}",
-			"validation" => "golden truth FAILED: -vulkan_enable_validation didn't load VK_LAYER_KHRONOS_validation - install the Vulkan SDK",
+			"candidate" => $"golden truth candidate {name} ({candidateHash})",
+			"validation" => "golden truth FAILED: requested validation but VK_LAYER_KHRONOS_validation wasn't enabled",
 			_ => $"golden truth OK: {matched.GoldenTruth}, {matched}",
 		};
 		if ( !requested ) text += " (validation off: pass -vulkan_enable_validation)";
@@ -199,6 +213,30 @@ internal static class GoldenTruthRun
 		Log.Info( $"Golden truth: {preset}{(image is null ? "" : $" ({name})")}: {text}" );
 		foreach ( var message in unexpected.Take( 20 ) ) Log.Warning( $"Golden truth: validation: {message}" );
 		return new Result( passed, text );
+	}
+
+	/// <summary>
+	/// Finish a standalone update. Shards with a parent staging directory leave publication to their parent.
+	/// </summary>
+	public static void CompleteUpdates( bool passed )
+	{
+		if ( staging is null || Args.Has( "-golden-truth-stage" ) ) return;
+		try
+		{
+			if ( !passed ) return;
+			foreach ( var file in System.IO.Directory.EnumerateFiles( staging, "*.png", System.IO.SearchOption.AllDirectories ) )
+			{
+				var target = System.IO.Path.Combine( Folder, System.IO.Path.GetRelativePath( staging, file ) );
+				System.IO.Directory.CreateDirectory( System.IO.Path.GetDirectoryName( target ) );
+				System.IO.File.Copy( file, target, overwrite: true );
+				Log.Info( $"Golden truth: wrote {target}" );
+			}
+		}
+		finally
+		{
+			System.IO.Directory.Delete( staging, recursive: true );
+			staging = null;
+		}
 	}
 
 	/// <summary>
@@ -223,8 +261,24 @@ internal static class GoldenTruthRun
 	/// </summary>
 	public static bool Finish()
 	{
-		var unexpected = UnexpectedValidation( out _ );
-		if ( unexpected.Length == 0 ) return true;
+		var unexpected = UnexpectedValidation( out var allowed );
+		var missingLayer = ValidationRequested && !validationLayer;
+		var passed = !missingLayer && unexpected.Length == 0;
+		foreach ( var (path, result) in sidecars )
+		{
+			if ( !passed ) result.Outcome = "validation";
+			result.ValidationMessages = [.. result.ValidationMessages, .. unexpected];
+			result.AllowedValidationMessages = [.. result.AllowedValidationMessages, .. allowed];
+			System.IO.File.WriteAllText( path, JsonSerializer.Serialize( result, JsonOptions ) );
+		}
+		sidecars.Clear();
+
+		if ( missingLayer )
+		{
+			Log.Warning( "Golden truth: FAILED: requested validation but VK_LAYER_KHRONOS_validation wasn't enabled" );
+			return false;
+		}
+		if ( passed ) return true;
 
 		Log.Warning( $"Golden truth: FAILED: {unexpected.Length} validation message(s) after the last check" );
 		foreach ( var message in unexpected.Take( 20 ) ) Log.Warning( $"Golden truth: validation: {message}" );
@@ -245,6 +299,12 @@ internal static class GoldenTruthRun
 		{
 			messages = validationMessages.Distinct().ToArray();
 			validationMessages.Clear();
+		}
+
+		if ( !Enabled )
+		{
+			allowed = [];
+			return messages;
 		}
 
 		var path = System.IO.Path.Combine( Folder, "validation.jsonc" );
@@ -365,6 +425,7 @@ internal static class GoldenTruthRun
 		public string CpuFeatures { get; set; }
 		public bool Validation { get; set; }
 		public string Matched { get; set; }
+		public string CandidateSha256 { get; set; }
 		public List<Attempt> Attempts { get; set; }
 		public string[] ValidationMessages { get; set; }
 		public string[] AllowedValidationMessages { get; set; }

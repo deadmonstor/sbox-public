@@ -13,6 +13,7 @@ internal enum GpuOp
 	SetViewport,
 	Clear,
 	ClearDepthRegion,
+	ClearTexture,
 	SetConstants,
 	Upload,
 	BindInstances,
@@ -75,6 +76,9 @@ internal sealed record GpuCommand( GpuOp Op, string Scope )
 
 	/// <summary>Colour bound or cleared, a barrier's texture, or a copy's or resolve's destination.</summary>
 	public GpuTexture Texture { get; init; }
+
+	/// <summary>The color written by a texture clear.</summary>
+	public Color ClearColor { get; init; }
 
 	/// <summary>Depth bound or cleared.</summary>
 	public GpuTexture Depth { get; init; }

@@ -38,10 +38,20 @@ public class FrameLogTests
 	}
 
 	/// <summary>A camera with an effect that runs early on the async compute queue, as ambient occlusion does.</summary>
-	sealed class EarlyComputeStages : IRenderStages
+	sealed class EarlyComputeStages( GpuMaterial effect ) : IRenderStages
 	{
 		public void Render( RenderStage stage, in StageTarget target ) { }
 		public bool HasEarlyPostProcess( RenderStage stage, StageQueue queue ) => stage == RenderStage.AfterDepthPrepass && queue == StageQueue.AsyncCompute;
+
+		public GpuTexture EarlyDepth { get; private set; }
+		public GpuTexture EarlyDepthChain { get; private set; }
+
+		public void RenderEarlyPostProcess( RenderStage stage, StageQueue queue, in StageTarget target )
+		{
+			EarlyDepth = target.Depth;
+			EarlyDepthChain = (GpuTexture)((HeadlessParameters)target.Attributes).Get( "DepthChainDownsample" );
+			target.Context.Dispatch( effect, 1, 1, 1 );
+		}
 	}
 
 	/// <summary>
@@ -158,13 +168,13 @@ public class FrameLogTests
 	}
 
 	/// <summary>
-	/// The cluster index list holds as many slots per cluster as the view's lights, envmaps and decals need, rounded up to a
-	/// power of two, rather than every type's maximum: an empty view binds next to nothing, and it grows with the lights.
+	/// Cluster indices reserve slots for the candidates in each four-slice depth slab, not for the view's full item set
+	/// in every cluster. Empty slabs take no slots, and a view with no candidates binds a one-element buffer.
 	/// </summary>
 	[TestMethod]
 	public void ClusterIndicesAreSizedByTheViewsItems()
 	{
-		const int clusters = 24 * 16 * 48;
+		const int clustersPerSlab = 24 * 16 * 4;
 		using var material = new HeadlessMaterial( "box", "complex" );
 		var world = Boxes( material, 3 );
 		using var target = ViewTarget.Create( new Vector2Int( 640, 480 ) );
@@ -177,10 +187,16 @@ public class FrameLogTests
 			world.Add( new LightObject( LightObject.LightKind.Point, new Transform( new Vector3( 40, i * 10, 0 ) ) ) { Radius = 50, CastShadows = false } );
 
 		var grown = ClusterIndices( Render( system, world, target ) );
-		Assert.AreEqual( clusters * 4, grown.ElementCount, "three lights take four slots a cluster, not every type's maximum" );
+		// LookingDownX spans 1–1000. The three lights reach depth 90, in the eighth logarithmic slab (56–100).
+		Assert.AreEqual( 8 * clustersPerSlab * 3, grown.ElementCount, "only the eight overlapping slabs need three slots per cluster" );
 
 		// Steady while the items fit
 		Assert.AreSame( grown, ClusterIndices( Render( system, world, target ) ) );
+
+		// A fourth light reaches only the last slab (562–1000); it must not grow the nearer slabs' runs.
+		world.Add( new LightObject( LightObject.LightKind.Point, new Transform( new Vector3( 800, 0, 0 ) ) ) { Radius = 50, CastShadows = false } );
+		var farther = ClusterIndices( Render( system, world, target ) );
+		Assert.AreEqual( grown.ElementCount + clustersPerSlab, farther.ElementCount, "the distant light adds one slot in its slab only" );
 	}
 
 	static GpuBuffer ClusterIndices( FrameCapture frame )
@@ -190,57 +206,59 @@ public class FrameLogTests
 	}
 
 	/// <summary>
-	/// With an async compute queue, a camera's early compute effect runs on it: graphics makes depth readable by compute and
-	/// signals, the compute queue waits for that, and a later graphics submission waits for the compute queue before the
-	/// frame ends. The depth chain stays on graphics either way. Without one, the same work stays on graphics and nothing
-	/// waits on anything.
+	/// Graphics produces the depth chain before handing it to an early compute effect. The raw depth attachment
+	/// stays on graphics. Graphics waits for the effect before the frame ends; without async compute, no queue
+	/// handoff is needed.
 	/// </summary>
 	[TestMethod]
 	[DataRow( true )]
 	[DataRow( false )]
-	public void AsyncComputeIsHandedDepthAndJoinedBack( bool asyncCompute )
+	public void AsyncComputeReceivesDepthChainWithoutTakingDepthAttachment( bool asyncCompute )
 	{
 		using var material = new HeadlessMaterial( "box", "complex" );
+		using var effect = new HeadlessMaterial( "Early compute effect", "early_compute_effect" );
 		var world = Boxes( material, 3 );
 		using var target = ViewTarget.Create( new Vector2Int( 640, 480 ) );
 		using var system = new RenderSystem();
 		using var _ = Device.WithAsyncCompute( asyncCompute );
 
-		var submissions = Render( system, world, target, new EarlyComputeStages() ).Submissions;
+		var stages = new EarlyComputeStages( effect );
+		var submissions = Render( system, world, target, stages ).Submissions;
 		var hiZ = submissions.Single( s => s.Commands.Any( c => c.Op == GpuOp.Dispatch && c.In( "Hi-Z Depth Downsample" ) ) );
-		var compute = submissions.Where( s => s.AsyncCompute ).ToList();
 		Assert.IsFalse( hiZ.AsyncCompute, "the depth chain runs on graphics" );
+		var chain = system.DepthChain;
+		Assert.IsNotNull( chain );
+		var readable = hiZ.Commands.Last( c => c.Op == GpuOp.TextureBarrier && c.Texture == chain );
+		Assert.AreEqual( GpuStage.ComputeShader, readable.SrcStage );
+		Assert.AreEqual( GpuAccess.ShaderWrite, readable.SrcAccess );
+		Assert.AreEqual( TextureLayout.ShaderRead, readable.Layout );
 
 		if ( !asyncCompute )
 		{
-			Assert.AreEqual( 0, compute.Count );
-			Assert.IsFalse( hiZ.AsyncCompute );
+			Assert.IsFalse( submissions.Any( s => s.AsyncCompute ) );
+			Assert.IsFalse( submissions.Any( s => s.Commands.Any( c => c.Material == effect ) ), "the early hook isn't called on the serial path" );
 			Assert.IsTrue( submissions.All( s => s.Wait == default && s.Signal == default ), "one queue needs no semaphores" );
 			return;
 		}
 
-		Assert.AreNotEqual( 0, compute.Count, "the early effect runs on the compute queue" );
-		foreach ( var batch in compute )
-		{
-			var index = IndexOf( submissions, batch );
-			Assert.IsFalse( batch.Commands.Any( c => c.IsDraw || c.Op is GpuOp.Bind or GpuOp.Clear ), "compute queues dispatch and barrier, nothing else" );
+		var batch = submissions.Single( s => s.Commands.Any( c => c.Op == GpuOp.Dispatch && c.Material == effect ) );
+		Assert.IsTrue( batch.AsyncCompute, "the early effect runs on the compute queue" );
+		Assert.AreSame( chain, stages.EarlyDepthChain, "the effect sees the chain built on graphics" );
+		Assert.IsNull( stages.EarlyDepth, "the effect must not receive the raw depth attachment" );
+		Assert.IsFalse( batch.Commands.Any( c => c.IsDraw || c.Op is GpuOp.Bind or GpuOp.Clear ), "compute queues dispatch and barrier, nothing else" );
+		Assert.IsFalse( batch.Commands.Any( c => c.Op == GpuOp.TextureBarrier && c.Texture == target.Depth ), "the compute queue must not transition raw depth" );
 
-			// Handed over: the graphics submission it waits for leaves depth readable by compute
-			var handOff = submissions.Single( s => s.Signal == batch.Wait );
-			Assert.IsTrue( IndexOf( submissions, handOff ) < index );
-			Assert.IsFalse( handOff.AsyncCompute );
-			var barrier = handOff.Commands.Last( c => c.Op == GpuOp.TextureBarrier && c.Texture == target.Depth );
-			Assert.AreEqual( GpuStage.LateFragmentTests, barrier.SrcStage );
-			Assert.AreEqual( GpuAccess.DepthStencilAttachmentWrite, barrier.SrcAccess );
-			Assert.AreEqual( GpuStage.ComputeShader, barrier.DstStage );
-			Assert.AreEqual( GpuAccess.ShaderRead, barrier.DstAccess );
-			Assert.AreEqual( TextureLayout.ShaderRead, barrier.Layout );
+		Assert.AreNotEqual( default, batch.Wait, "compute waits for the graphics handoff" );
+		var handOff = submissions.Single( s => s.Signal == batch.Wait );
+		var index = IndexOf( submissions, batch );
+		Assert.IsFalse( handOff.AsyncCompute );
+		Assert.IsTrue( IndexOf( submissions, hiZ ) <= IndexOf( submissions, handOff ), "the graphics signal follows chain production" );
+		Assert.IsTrue( IndexOf( submissions, handOff ) < index );
 
-			// Taken back: graphics waits for it later in the frame
-			var joined = submissions.Single( s => s.Wait == batch.Signal );
-			Assert.IsTrue( IndexOf( submissions, joined ) > index );
-			Assert.IsFalse( joined.AsyncCompute );
-		}
+		Assert.AreNotEqual( default, batch.Signal, "compute signals its output" );
+		var joined = submissions.Single( s => s.Wait == batch.Signal );
+		Assert.IsTrue( IndexOf( submissions, joined ) > index );
+		Assert.IsFalse( joined.AsyncCompute );
 	}
 
 	static int IndexOf( IReadOnlyList<GpuSubmission> submissions, GpuSubmission submission )

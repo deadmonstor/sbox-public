@@ -106,7 +106,12 @@ internal static class CrowdRun
 		var output = Path.GetFullPath( Args.String( "-out" ) ?? Path.Combine( "screenshots", "borealislab", "crowd" ) );
 		Variant[] all = [new( "serial", false ), new( "parallel", true )];
 		var only = Args.String( "-variants" )?.Split( ',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries );
-		var variants = only is null ? all : all.Where( v => only.Contains( v.Name, StringComparer.OrdinalIgnoreCase ) ).ToArray();
+		var variants = only is null ? all : only.Select( name => all.FirstOrDefault( v => v.Name.Equals( name, StringComparison.OrdinalIgnoreCase ) ) ).ToArray();
+		if ( variants.Length == 0 || variants.Any( v => v is null ) )
+		{
+			Console.Error.WriteLine( $"Every -variants name must be one of {string.Join( ", ", all.Select( v => v.Name ) )}" );
+			return 2;
+		}
 
 		var errors = 0;
 		using var window = new SdlWindow( new SdlWindowOptions { Title = "Borealis Lab: Crowd Near on Borealis.Gpu", Width = width, Height = height } );
@@ -150,9 +155,8 @@ internal static class CrowdRun
 			var focus = new Vector3( 0, 0, 55 );
 			var view = new RenderView { Name = "Crowd", FieldOfView = 70, ZNear = 5, ZFar = 12000, ClearColor = new Color( 0.08f, 0.09f, 0.11f ), Viewport = new Rect( 0, 0, width, height ) };
 
-			using var timestamps = gpu.CreateTimestamps( 2 * 4 );
-			var period = gpu.Capabilities.TimestampPeriod / 1e6;
-			var ticks = new ulong[2];
+			using var timestamps = new FrameGpuTimings( gpu );
+			if ( !timestamps.Supported ) Console.WriteLine( "Graphics timestamps unavailable on this device." );
 			long frameNumber = 0;
 			var step = 0;
 
@@ -169,8 +173,7 @@ internal static class CrowdRun
 
 				device.BeginFrame();
 				if ( !swapChain.Acquire( out var image ) ) image = default;
-				var slot = (int)(frameNumber % 4);
-				device.FrameStartTimestamp = (timestamps, slot * 2);
+				device.FrameStartTimestamp = timestamps.Begin( frameNumber );
 				var t2 = Stopwatch.GetTimestamp();
 
 				RenderHost.Current.NextFrame();
@@ -179,14 +182,12 @@ internal static class CrowdRun
 
 				var copy = gpu.BeginCommandList( QueueType.Graphics, "Crowd to window" );
 				if ( image.IsValid ) CopyTo( gpu, copy, target, image );
-				copy.WriteTimestamp( timestamps, slot * 2 + 1 );
+				timestamps.End( copy, frameNumber );
 				gpu.Submit( copy, swapChain: image.IsValid ? swapChain : null );
 				if ( image.IsValid ) swapChain.Present();
 				var t4 = Stopwatch.GetTimestamp();
 
-				f.Gpu = double.NaN;
-				var old = (int)((frameNumber + 1) % 4);
-				if ( frameNumber >= 4 && timestamps.TryRead( old * 2, ticks ) ) f.Gpu = (ticks[1] - ticks[0]) * period;
+				f.Gpu = timestamps.Read( frameNumber - 3 );
 				frameNumber++;
 				f.Animate = Ms( t0, t1 );
 				f.Render = Ms( t2, t3 );
@@ -213,13 +214,21 @@ internal static class CrowdRun
 				step = 0;
 				var measured = new List<Frame>( frames );
 				var frameTimes = new List<double>( frames );
+				timestamps.Start( frameNumber );
 				var last = Stopwatch.GetTimestamp();
+				long draws = 0, depthDraws = 0, shadowDraws = 0, objectsVisible = 0, triangles = 0;
 				for ( int i = 0; i < frames && !window.CloseRequested; i++ )
 				{
 					Maps.MapRun.Pump( window );
 					measured.Add( RenderFrame() );
 					var now = Stopwatch.GetTimestamp();
 					frameTimes.Add( Stopwatch.GetElapsedTime( last, now ).TotalMilliseconds );
+					var stats = system.Stats;
+					draws += stats.Draws;
+					depthDraws += stats.DepthDraws;
+					shadowDraws += stats.ShadowDraws;
+					objectsVisible += stats.ObjectsVisible;
+					triangles += stats.Triangles;
 					last = now;
 
 					if ( i == 0 && !captured && Args.String( "-capture" ) is { } path )
@@ -232,21 +241,30 @@ internal static class CrowdRun
 						last = Stopwatch.GetTimestamp();
 					}
 				}
+				if ( measured.Count != frames )
+				{
+					Console.Error.WriteLine( $"Canceled during {variant.Name}: {measured.Count}/{frames} frames; no benchmark report written." );
+					return 1;
+				}
+				timestamps.Finish( frameNumber );
+				Console.WriteLine( $"{variant.Name}: GPU samples {timestamps.Samples.Count}/{measured.Count}" );
+				var gpuMedian = timestamps.Samples.Count == 0 ? double.NaN : Percentile( timestamps.Samples, 0.5 );
+				var gpuMean = timestamps.Samples.Count == 0 ? double.NaN : timestamps.Samples.Average();
 
 				double Median( Func<Frame, double> f ) => Percentile( measured.Select( f ).Where( x => !double.IsNaN( x ) ), 0.5 );
 				double Mean( Func<Frame, double> f ) => measured.Select( f ).Where( x => !double.IsNaN( x ) ).DefaultIfEmpty( double.NaN ).Average();
-				var s = system.Stats;
-				var line = $"{variant.Name,-9} animate {Median( f => f.Animate ),6:0.000} render {Median( f => f.Render ),6:0.000} copy {Median( f => f.Copy ),5:0.000} cpu {Median( f => f.Render + f.Copy ),6:0.000} (mean {Mean( f => f.Render + f.Copy ):0.000}) frame {Percentile( frameTimes, 0.5 ),6:0.000} (mean {frameTimes.DefaultIfEmpty( double.NaN ).Average():0.000}) gpu {Median( f => f.Gpu ),6:0.000} (mean {Mean( f => f.Gpu ):0.000})  "
-					+ $"{s.Draws}+{s.DepthDraws} depth+{s.ShadowDraws} shadow draws, {s.ObjectsVisible} objects visible, {s.Triangles / 1e6:0.00}M tris";
+				var s = (Draws: draws / (double)frames, DepthDraws: depthDraws / (double)frames, ShadowDraws: shadowDraws / (double)frames, ObjectsVisible: objectsVisible / (double)frames, Triangles: triangles / (double)frames);
+				var line = $"{variant.Name,-9} animate {Median( f => f.Animate ),6:0.000} render {Median( f => f.Render ),6:0.000} copy {Median( f => f.Copy ),5:0.000} cpu {Median( f => f.Render + f.Copy ),6:0.000} (mean {Mean( f => f.Render + f.Copy ):0.000}) frame {Percentile( frameTimes, 0.5 ),6:0.000} (mean {frameTimes.DefaultIfEmpty( double.NaN ).Average():0.000}) gpu {gpuMedian,6:0.000} (mean {gpuMean:0.000})  "
+					+ $"{s.Draws:0.0}+{s.DepthDraws:0.0} depth+{s.ShadowDraws:0.0} shadow draws, {s.ObjectsVisible:0.0} objects visible, {s.Triangles / 1e6:0.00}M tris per timed frame";
 				Console.WriteLine( line );
 				lines.Add( line );
-				csv.AppendLine( FormattableString.Invariant( $"{variant.Name},{measured.Count},{Median( f => f.Animate ):0.0000},{Median( f => f.Render ):0.0000},{Median( f => f.Copy ):0.0000},{Median( f => f.Render + f.Copy ):0.0000},{Percentile( frameTimes, 0.5 ):0.0000},{Median( f => f.Gpu ):0.0000},{s.Draws},{s.DepthDraws},{s.ShadowDraws},{s.ObjectsVisible},{s.Triangles},{Mean( f => f.Render + f.Copy ):0.0000},{frameTimes.DefaultIfEmpty( double.NaN ).Average():0.0000},{Mean( f => f.Gpu ):0.0000}" ) );
+				csv.AppendLine( FormattableString.Invariant( $"{variant.Name},{measured.Count},{Median( f => f.Animate ):0.0000},{Median( f => f.Render ):0.0000},{Median( f => f.Copy ):0.0000},{Median( f => f.Render + f.Copy ):0.0000},{Percentile( frameTimes, 0.5 ):0.0000},{gpuMedian:0.0000},{s.Draws},{s.DepthDraws},{s.ShadowDraws},{s.ObjectsVisible},{s.Triangles},{Mean( f => f.Render + f.Copy ):0.0000},{frameTimes.DefaultIfEmpty( double.NaN ).Average():0.0000},{gpuMean:0.0000}" ) );
 			}
 
 			gpu.WaitIdle();
 			Directory.CreateDirectory( output );
 			var md = new StringBuilder();
-			md.AppendLine( $"Borealis Lab -crowd, {DateTime.Now:yyyy-MM-dd HH:mm}, {gpu.Adapter.Name}, {width}x{height} {samples}x MSAA, vsync off, {count} citizens, {frames} measured frames per run (medians and means, ms)" );
+			md.AppendLine( $"Borealis Lab -crowd, {DateTime.Now:yyyy-MM-dd HH:mm}, {gpu.Adapter.Name}, target {width}x{height} {samples}x MSAA, swap chain {swapChain.Width}x{swapChain.Height} {swapChain.PresentMode}, {count} citizens, {frames} measured frames per run (medians and means, ms)" );
 			md.AppendLine();
 			md.AppendLine( "```" );
 			foreach ( var line in lines ) md.AppendLine( line );

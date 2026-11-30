@@ -72,6 +72,10 @@ internal class BorealisRenderTests( string[] presets, bool update, bool pullRequ
 		foreach ( var file in Directory.EnumerateFiles( output ) ) File.Delete( file );
 		foreach ( var dir in Directory.EnumerateDirectories( output ) ) Directory.Delete( dir, true );
 
+		var stagedPresets = Path.Combine( output, "candidate-presets" );
+		var stagedPackages = Path.Combine( output, "candidate-packages" );
+		string UpdateArgs( string staging ) => update ? $" -golden-truth-update -golden-truth-stage \"{staging}\"" : "";
+
 		// Only Lavapipe, and no implicit layers (vendor switchable graphics, overlays) between it and the engine
 		var environment = new Dictionary<string, string>
 		{
@@ -93,7 +97,7 @@ internal class BorealisRenderTests( string[] presets, bool update, bool pullRequ
 		Parallel.For( 0, runs.Length, new ParallelOptions { MaxDegreeOfParallelism = parallel }, i =>
 		{
 			// Validation warnings too: without -vulkan_validation_warnings the render system only reports errors
-			var arguments = $"{runs[i].Presets} -out \"{runs[i].Folder}\" -golden-truth \"{Path.GetFullPath( Path.Combine( root, GoldenTruth ) )}\"{(update ? " -golden-truth-update" : "")} " +
+			var arguments = $"{runs[i].Presets} -out \"{runs[i].Folder}\" -golden-truth \"{Path.GetFullPath( Path.Combine( root, GoldenTruth ) )}\"{UpdateArgs( stagedPresets )} " +
 				$"-vulkan_allow_cpu -vulkan_enable_validation -vulkan_validation_warnings -width {Width} -height {Height} -msaa {Samples} -capture-frame {CaptureFrame}";
 
 			// Each run's output in a file of its own, and anything that says the run didn't end cleanly: a resource still
@@ -143,7 +147,7 @@ internal class BorealisRenderTests( string[] presets, bool update, bool pullRequ
 		{
 			var packageOutput = Path.Combine( output, "packages" );
 			var packageLog = new List<string>();
-			var arguments = $"-package-corpus \"{packageOutput}\" -package-corpus-list \"{Path.GetFullPath( Path.Combine( root, PackageCorpusList ) )}\" -golden-truth \"{Path.GetFullPath( Path.Combine( root, PackageGoldenTruth ) )}\"{(update ? " -golden-truth-update" : "")} " +
+			var arguments = $"-package-corpus \"{packageOutput}\" -package-corpus-list \"{Path.GetFullPath( Path.Combine( root, PackageCorpusList ) )}\" -golden-truth \"{Path.GetFullPath( Path.Combine( root, PackageGoldenTruth ) )}\"{UpdateArgs( stagedPackages )} " +
 				"-vulkan_allow_cpu -vulkan_enable_validation -vulkan_validation_warnings";
 			packagesPassed = Utility.RunProcess( borealislab, arguments, game, environment, timeoutMs: 10 * 60 * 1000, onDataReceived: ( _, e ) =>
 			{
@@ -171,6 +175,25 @@ internal class BorealisRenderTests( string[] presets, bool update, bool pullRequ
 			Log.Error( $"Borealis render tests failed. Frames, diffs and .results.json are in {output}" );
 			if ( notifySlack ) NotifySlack.Run( $":x: Borealis render tests failed on {Environment.GetEnvironmentVariable( "GITHUB_REF_NAME" ) ?? "this build"}. The run's render-tests artifact has the frames and diffs." );
 			return ExitCode.Failure;
+		}
+
+		// Every child and its validation/shutdown checks passed. Only now can candidates replace approved images.
+		if ( update )
+		{
+			var candidates = new List<(string File, string Target)>();
+			Collect( stagedPresets, GoldenTruth );
+			if ( presets.Length == 0 ) Collect( stagedPackages, PackageGoldenTruth );
+			foreach ( var (file, target) in candidates )
+			{
+				Directory.CreateDirectory( Path.GetDirectoryName( target ) );
+				File.Copy( file, target, overwrite: true );
+			}
+
+			void Collect( string staged, string approved )
+			{
+				foreach ( var file in Directory.EnumerateFiles( staged, "*.png", SearchOption.AllDirectories ) )
+					candidates.Add( (file, Path.Combine( root, approved, Path.GetRelativePath( staged, file ) )) );
+			}
 		}
 
 		Log.Summary( update ? $"Wrote Borealis's approved images for {lines.Count} presets to {GoldenTruth}." : $"{lines.Count} presets match Borealis's approved images." );

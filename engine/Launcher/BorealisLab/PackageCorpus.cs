@@ -134,24 +134,42 @@ internal static class PackageCorpus
 
 		downloadDeadline = DateTime.UtcNow.AddMinutes( 2 );
 
-		using var gpu = GpuDevice.Create( new DeviceOptions
+		var results = new List<string>();
+		var failed = 0;
+		var previous = RenderHost.Current;
+		using ( var gpu = GpuDevice.Create( new DeviceOptions
 		{
 			ApplicationName = "Borealis Lab package corpus",
-			Validation = Args.Has( "-validation" ) || Args.Has( "-vulkan_enable_validation" ),
+			Validation = GoldenTruthRun.ValidationRequested,
+			SynchronizationValidation = Args.Has( "-sync-validation" ),
 			Presentation = false,
 			Message = m =>
 			{
 				if ( m.Severity != MessageSeverity.Error && !m.Text.Contains( "Validation", StringComparison.OrdinalIgnoreCase ) ) return;
 				Console.WriteLine( $"Borealis.Gpu: {m.Severity} {m.Text}" );
-				if ( GoldenTruthRun.Enabled ) GoldenTruthRun.Validation( m.Text );
+				GoldenTruthRun.Validation( m.Text );
 			},
-		} );
-		GoldenTruthRun.Adapter = gpu.Adapter.Name;
-		if ( gpu.ValidationEnabled ) GoldenTruthRun.ValidationLayer();
+		} ) )
+		{
+			GoldenTruthRun.Adapter = gpu.Adapter.Name;
+			if ( gpu.ValidationEnabled ) GoldenTruthRun.ValidationLayer();
+			RunEntries( gpu, entries, fixtures, cache, folder, previous, results, ref failed );
+		}
 
-		var results = new List<string>();
-		var failed = 0;
-		var previous = RenderHost.Current;
+		if ( !GoldenTruthRun.Finish() )
+		{
+			results.Add( "(validation)\t\tvalidation was unavailable or reported errors" );
+			failed++;
+		}
+
+		File.WriteAllLines( Path.Combine( folder, "results.txt" ), results );
+		Console.WriteLine( $"Package corpus: {entries.Count} pinned, {results.Count( r => r.Contains( "\tmatches", StringComparison.Ordinal ) )} match, {results.Count( r => r.Contains( "\tunavailable", StringComparison.Ordinal ) )} unavailable, {failed} failed" );
+		GoldenTruthRun.CompleteUpdates( failed == 0 );
+		return failed;
+	}
+
+	static void RunEntries( GpuDevice gpu, IReadOnlyList<Entry> entries, string fixtures, string cache, string folder, RenderHost previous, List<string> results, ref int failed )
+	{
 		try
 		{
 			foreach ( var entry in entries )
@@ -200,16 +218,6 @@ internal static class PackageCorpus
 			gpu.WaitIdle();
 			RenderHost.Current = previous;
 		}
-
-		if ( GoldenTruthRun.Enabled && !GoldenTruthRun.Finish() )
-		{
-			results.Add( "(teardown)\t\tvalidation messages after the last check" );
-			failed++;
-		}
-
-		File.WriteAllLines( Path.Combine( folder, "results.txt" ), results );
-		Console.WriteLine( $"Package corpus: {entries.Count} pinned, {results.Count( r => r.Contains( "\tmatches", StringComparison.Ordinal ) )} match, {results.Count( r => r.Contains( "\tunavailable", StringComparison.Ordinal ) )} unavailable, {failed} failed" );
-		return failed;
 	}
 
 	/// <summary>

@@ -5,9 +5,9 @@ using System.IO.Compression;
 namespace BorealisGpuTests;
 
 /// <summary>
-/// A test with an offscreen device of its own and the validation layer on, synchronisation checks included. A test is
-/// inconclusive where there's no Vulkan 1.3 GPU (a failure where <c>SBOX_TEST_REQUIRE</c> wants one: <see cref="Missing"/>),
-/// and fails if validation reported any error, shutdown included.
+/// A test with an offscreen device of its own and synchronisation validation where installed. A strict run
+/// (<see cref="Missing"/>) requires both the device and the validation layer. A local run without the layer
+/// checks its other assertions only. Validation errors fail the test, including at shutdown.
 /// </summary>
 public abstract class GpuTest
 {
@@ -47,6 +47,12 @@ public abstract class GpuTest
 		catch ( GpuException e )
 		{
 			Missing.Gpu( e.Message );
+		}
+
+		if ( !Device.ValidationEnabled )
+		{
+			if ( Missing.GpuRequired ) Missing.Gpu( "VK_LAYER_KHRONOS_validation is not enabled" );
+			TestContext.WriteLine( "VK_LAYER_KHRONOS_validation is not enabled; running without validation." );
 		}
 
 		// Spares go by frames in the tests, which run thousands of frames in moments; the tests of keeping them by time set it

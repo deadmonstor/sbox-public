@@ -76,6 +76,7 @@ internal static class BorealisLabApp
 
 		// Posing skinned presets and models takes the animation system, which only the longer list of native modules starts
 		var presets = PresetRun.Selected();
+		if ( presets is null ) return 2;
 		var posing = presets.Any( x => x.Preset is { Sequences.Length: > 0 } );
 
 		var backend = new Source2Backend();

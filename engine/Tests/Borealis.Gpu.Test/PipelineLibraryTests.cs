@@ -42,6 +42,59 @@ public class PipelineLibraryTests : GpuTest
 		Name = "Triangle",
 	};
 
+	[TestMethod]
+	public void MultisampleStateIsPreservedOrDiagnosed()
+	{
+		const int size = 64;
+		var msaa = TextureInfo.RenderTarget( size, size, Format.RGBA8Unorm, samples: 4 );
+		if ( (Device.SupportedSampleCounts( msaa.Format, msaa.Usage ) & 4) == 0 )
+			Assert.Inconclusive( "The device has no 4x RGBA8 color attachment" );
+		var vs = Shader( "triangle.vs.spv" );
+		var ps = Shader( "triangle.ps.spv" );
+		var info = Triangle( vs, ps );
+		info.DepthFormat = Format.Unknown;
+		info.Samples = 4;
+		info.MultisampleLines = false;
+
+		byte Peak( uint? mask )
+		{
+			info.SampleMask = mask;
+			var pipeline = Device.CreateGraphicsPipeline( info );
+			var target = Device.CreateTexture( msaa );
+			var resolved = Device.CreateTexture( TextureInfo.Texture2D( size, size, msaa.Format ) );
+			var list = Device.BeginCommandList( QueueType.Graphics, "Draw sample mask" );
+			list.Barrier( TextureBarrier.Transition( target, ImageLayout.Undefined, ImageLayout.ColorTarget, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite ) );
+			list.BeginRendering( [ColorTarget.Of( target, System.Numerics.Vector4.Zero )] );
+			list.SetViewport( 0, 0, size, size );
+			list.SetScissor( 0, 0, size, size );
+			list.SetPipeline( pipeline );
+			list.PushConstants( new System.Numerics.Vector4( 0, 0, 1, 0 ) );
+			list.Draw( 3 );
+			list.EndRendering();
+			list.Barrier( TextureBarrier.Transition( target, ImageLayout.ColorTarget, ImageLayout.CopySource, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite, PipelineStage.Transfer, MemoryAccess.TransferRead ) );
+			list.Barrier( TextureBarrier.Transition( resolved, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
+			list.ResolveTexture( target, resolved );
+			Device.Wait( Device.Submit( list ) );
+			var peak = ReadBack( resolved, ImageLayout.CopyDestination ).Max();
+			Device.Destroy( pipeline );
+			Device.Destroy( target );
+			Device.Destroy( resolved );
+			return peak;
+		}
+
+		byte all = Peak( null ), one = Peak( 1 );
+		Assert.IsTrue( one > 0 && one < all, $"one covered sample resolves below all four ({one} vs {all})" );
+		Assert.AreEqual( (byte)0, Peak( 0 ), "no samples may write through a zero mask" );
+		const string fallback = "Borealis.Gpu.LineRasterizationFallback";
+		Assert.AreEqual( 0, ValidationWarnings().Count( message => message.StartsWith( fallback, StringComparison.Ordinal ) ), "the mode has no effect on triangles" );
+		info.Topology = PrimitiveTopology.LineList;
+		Device.Destroy( Device.CreateGraphicsPipeline( info ) );
+		Device.Destroy( Device.CreateGraphicsPipeline( info ) );
+		Assert.AreEqual( 1, ValidationWarnings().Count( message => message.StartsWith( fallback, StringComparison.Ordinal ) ), "report the unsupported authored line mode once" );
+		Device.Destroy( vs );
+		Device.Destroy( ps );
+	}
+
 	/// <summary>
 	/// Pipelines that differ only in dynamic state share all four parts; another blend makes only another output part; a
 	/// pipeline without a pixel shader has its own fragment part.
@@ -75,7 +128,7 @@ public class PipelineLibraryTests : GpuTest
 
 		var stats = Device.PipelineLibraryCreation;
 		Assert.AreEqual( 7, stats.Parts );
-		Assert.AreEqual( 4, stats.Links );
+		Assert.AreEqual( 3, stats.Links, "the dynamic-state-only variant shares its native link" );
 
 		Assert.IsTrue( Device.WaitForOptimisedPipelines( TimeSpan.FromSeconds( 60 ) ) );
 		foreach ( var pipeline in (ReadOnlySpan<PipelineHandle>)[first, second, third, fourth] )
@@ -939,6 +992,7 @@ public class PipelineLibraryTests : GpuTest
 		// A builder's entry for the line that isn't ready yet, as while it makes the pipeline
 		var made = (ulong)typeof( Device ).GetMethod( "MakeCompute", Private ).Invoke( Device, [info, Device.PipelineLayout( info.Sets, graphics: false )] );
 		var ahead = Activator.CreateInstance( typeof( Device ).GetNestedType( "ComputeAhead", System.Reflection.BindingFlags.NonPublic ), nonPublic: true );
+		ahead.GetType().GetField( "Started" ).SetValue( ahead, true );
 		var entries = (System.Collections.IDictionary)typeof( Device ).GetField( "computeAhead", Private ).GetValue( Device );
 		lock ( entries ) entries.Add( line, ahead );
 

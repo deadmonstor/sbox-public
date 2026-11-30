@@ -2,8 +2,10 @@ using Borealis;
 using Borealis.Backend;
 using Borealis.Gpu;
 using Borealis.Source2.Models;
+using Borealis.Source2.Resources;
 using Sandbox;
 using System.IO;
+using System.Threading.Tasks;
 
 namespace BorealisGpuTests;
 
@@ -603,6 +605,77 @@ public class ContentLifetimeTests : RenderGpuTest
 		finally
 		{
 			BackendDevice.MissingModelSeconds = wait;
+			Device.WaitIdle();
+			Directory.Delete( root, true );
+		}
+	}
+
+	[TestMethod]
+	public void AMapMountReplacesCachedModelsWithoutFreeingHeldMeshes()
+	{
+		const string box = "models/dev/box.vmdl", sphere = "models/dev/sphere.vmdl";
+		const string path = "models/retry/scoped_map.vmdl";
+		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true };
+		if ( backend.Content.TryRead( box ) is not { } boxData || backend.Content.TryRead( sphere ) is not { } sphereData ) { Missing.Content( "The dev models aren't built" ); return; }
+		var root = Directory.CreateTempSubdirectory( "borealis-map-models-" ).FullName;
+		var first = Path.Combine( root, "first.vpk" );
+		var second = Path.Combine( root, "second.vpk" );
+		var grace = BackendDevice.ModelGraceSeconds;
+		try
+		{
+			File.WriteAllBytes( first, VpkFileTests.Write( [(path + "_c", boxData, 0)] ) );
+			File.WriteAllBytes( second, VpkFileTests.Write( [(path + "_c", sphereData, 0)] ) );
+			RenderMesh held, pinned;
+			Task<ModelFile> oldRead;
+			using var firstArchive = VpkFile.Open( first );
+			using ( backend.Content.MountPackage( firstArchive ) )
+			{
+				held = LoadStreamed( backend, path );
+				pinned = LoadStreamed( backend, path, groups: 1, pin: true );
+				Assert.IsNotNull( held );
+				Assert.IsNotNull( pinned );
+				backend.HoldModel( held );
+				oldRead = backend.ReadModel( path );
+				Assert.IsNotNull( oldRead.GetAwaiter().GetResult() );
+
+				backend.Content.AddFallback( root );
+				Assert.AreSame( oldRead, backend.ReadModel( path ), "unrelated content changes don't invalidate positive reads" );
+				Assert.AreSame( pinned, LoadStreamed( backend, path, groups: 1 ), "the pin survives while this map is mounted" );
+			}
+
+			BackendDevice.ModelGraceSeconds = 0;
+			RenderMesh replacement;
+			using var secondArchive = VpkFile.Open( second );
+			using ( backend.Content.MountPackage( secondArchive ) )
+			{
+				// No frame boundary is needed before either cache stops returning the old asset.
+				var newRead = backend.ReadModel( path );
+				Assert.AreNotSame( oldRead, newRead );
+				var newFile = newRead.GetAwaiter().GetResult();
+				Assert.IsNotNull( newFile );
+				Assert.AreNotEqual( oldRead.Result.Name, newFile.Name );
+				replacement = backend.LoadModelAsync( path, ulong.MaxValue, out var pending, pin: true );
+				if ( pending ) replacement = LoadStreamed( backend, path, pin: true );
+				Assert.IsNotNull( replacement );
+				Assert.AreNotEqual( held.Bounds, replacement.Bounds );
+
+				backend.BeginFrame();
+				Assert.IsTrue( ((BackendModel)pinned.Geometry).Freed, "an obsolete pin is retired even if its group isn't requested again" );
+				Assert.IsFalse( ((BackendModel)held.Geometry).Freed, "the old mesh is still held" );
+				backend.ReleaseModel( held );
+				backend.BeginFrame();
+				Assert.IsTrue( ((BackendModel)held.Geometry).Freed );
+				Assert.AreSame( replacement, LoadStreamed( backend, path ), "freeing the old mesh did not evict the replacement" );
+				Assert.AreSame( newRead, backend.ReadModel( path ) );
+			}
+
+			backend.BeginFrame();
+			Assert.IsTrue( ((BackendModel)replacement.Geometry).Freed, "a frame also retires stale meshes without a lookup" );
+			Assert.IsFalse( backend.ModelRead( path ) );
+		}
+		finally
+		{
+			BackendDevice.ModelGraceSeconds = grace;
 			Device.WaitIdle();
 			Directory.Delete( root, true );
 		}

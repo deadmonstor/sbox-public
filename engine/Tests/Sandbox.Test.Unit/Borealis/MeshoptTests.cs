@@ -76,6 +76,49 @@ public unsafe class MeshoptTests
 	}
 
 	[TestMethod]
+	[DataRow( 0xA0, 161, 80, 401 )] // 96 + 65 vertices, two group-header bytes per lane in each block
+	[DataRow( 0xA1, 257, 4, 27 )] // 256 + 1 vertices, one control byte per block
+	public void MinimumVertexBlockSizes( int header, int count, int stride, int size )
+	{
+		NeedLibrary();
+		var encoded = new byte[size];
+		encoded[0] = (byte)header;
+		if ( header == 0xA1 ) encoded[1] = encoded[2] = 0xAA; // all lanes zero
+
+		CollectionAssert.AreEqual( new byte[count * stride], Meshopt.DecodeVertexBuffer( encoded, count, stride ) );
+		Assert.ThrowsException<InvalidDataException>( () => Meshopt.DecodeVertexBuffer( encoded.AsSpan( 0, size - 1 ), count, stride ) );
+	}
+
+	[TestMethod]
+	[DataRow( 0xA0, 0, 0x0C, 53 )] // zero group then 16 raw bytes for one remaining vertex
+	[DataRow( 0xA1, 0xA9, 0x0C, 45 )] // 1-bit group then 16 raw bytes for one remaining vertex
+	[DataRow( 0xA1, 0xAB, 0, 43 )] // literal lane writes only the 17 present vertices
+	public void RawVertexGroupsAndLiteralLanesUseTheirOwnLengths( int header, int control, int groups, int size )
+	{
+		NeedLibrary();
+		var encoded = new byte[size];
+		encoded[0] = (byte)header;
+		var start = 1;
+		if ( header == 0xA1 ) encoded[start++] = (byte)control;
+		if ( groups != 0 ) encoded[start] = (byte)groups;
+
+		CollectionAssert.AreEqual( new byte[17 * 4], Meshopt.DecodeVertexBuffer( encoded, 17, 4 ) );
+		Assert.ThrowsException<InvalidDataException>( () => Meshopt.DecodeVertexBuffer( encoded.AsSpan( 0, size - 1 ), 17, 4 ) );
+	}
+
+	[TestMethod]
+	public void TruncatedInputIsRejectedBeforeSizingTheDestination()
+	{
+		NeedLibrary();
+		// The declared output sizes overflow an int; an input lacking even the mandatory headers
+		// must fail its format check instead of reaching destination sizing.
+		Assert.ThrowsException<InvalidDataException>( () => Meshopt.DecodeVertexBuffer( [0xA0], int.MaxValue, 4 ) );
+		Assert.ThrowsException<InvalidDataException>( () => Meshopt.DecodeVertexBuffer( [0xA1], int.MaxValue, 4 ) );
+		Assert.ThrowsException<InvalidDataException>( () => Meshopt.DecodeIndexBuffer( [0xE0], int.MaxValue - 1, 4 ) );
+		Assert.ThrowsException<InvalidDataException>( () => Meshopt.DecodeIndexBuffer( [0xE1], int.MaxValue - 1, 4 ) );
+	}
+
+	[TestMethod]
 	public void BadBuffersThrow()
 	{
 		NeedLibrary();

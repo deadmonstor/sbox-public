@@ -15,15 +15,16 @@ public class AutoExposureTests : GpuTest
 	const int Size = 64;
 
 	/// <summary>
-	/// A frame whose left half has luminance 0.5 and right half 0.8, counted a bucket a frame and read back three frames
-	/// later: the middle 90% (57 pixels square from 3, 3) lands in two buckets, 29 columns in the one holding 0.5 and 28 in
-	/// the one holding 0.8, and the rest count nothing - in log luminance (s&amp;box's sixteen buckets) and in the classic
-	/// eight. Then the exposure has a target.
+	/// A frame whose left half has luminance 0.5 and right half 0.8: the middle 90% lands in two buckets.
+	/// The compute path obtains a complete, sampled histogram from one frame; the raster parity path counts a bucket
+	/// a frame and reads it three frames later. Both log and classic luminance are exercised.
 	/// </summary>
 	[TestMethod]
-	[DataRow( true )]
-	[DataRow( false )]
-	public void BucketsCountPixelsInRange( bool logLuminance )
+	[DataRow( true, false )]
+	[DataRow( false, false )]
+	[DataRow( true, true )]
+	[DataRow( false, true )]
+	public void BucketsCountPixelsInRange( bool logLuminance, bool compute )
 	{
 		// The Slang module, as the game draws it
 		using var backend = new BackendDevice( Device );
@@ -31,8 +32,9 @@ public class AutoExposureTests : GpuTest
 		var exposure = new AutoExposure( Device, logLuminance );
 		try
 		{
-			var shader = backend.Shaders.Load( "shaders/tonemap_query.shader" );
-			if ( shader is null ) Missing.Content( "tonemap_query isn't built" );
+			var path = compute ? "shaders/borealis_exposure_histogram_cs.shader" : "shaders/tonemap_query.shader";
+			var shader = backend.Shaders.Load( path );
+			if ( shader is null ) Missing.Content( $"{path} isn't built" );
 
 			var pixels = new Half[Size * Size * 4];
 			for ( int y = 0; y < Size; y++ )
@@ -54,15 +56,15 @@ public class AutoExposureTests : GpuTest
 			var context = new GraphicsContext( Device, drawer, null );
 			context.Track( color, ImageLayout.CopyDestination );
 
-			// A bucket a frame, each read three frames after it's counted
-			for ( int frame = 0; frame < exposure.Buckets + 4; frame++ )
+			for ( int frame = 0; frame < (compute ? 1 : exposure.Buckets + 4); frame++ )
 			{
 				exposure.FrameUpdate( 0 );
 				var list = Device.BeginCommandList( QueueType.Graphics, "Count" );
 				context.Begin( list );
 				if ( !target.IsValid ) target = context.CreateTarget( Size, Size, Format.RGBA8Unorm, name: "Target" );
 				context.SetTarget( target );
-				exposure.Draw( context, shader, color, 0, 0, Size, Size );
+				if ( compute ) Assert.IsTrue( exposure.DrawHistogram( context, shader, color, 0, 0, Size, Size ) );
+				else exposure.Draw( context, shader, color, 0, 0, Size, Size );
 				context.Finish();
 				Device.Wait( Device.Submit( list ) );
 			}
@@ -75,15 +77,23 @@ public class AutoExposureTests : GpuTest
 				var value = logLuminance ? MathF.Log2( luminance ) : luminance;
 				return counts[bucket].Min <= value && value <= counts[bucket].Max;
 			};
+			var darkPixels = compute ? 7 * 15 : 29 * 57;
+			var brightPixels = compute ? 7 * 15 : 28 * 57;
 			for ( int i = 0; i < counts.Length; i++ )
 			{
-				var expected = holding( i, 0.5f ) ? 29 * 57 : holding( i, 0.8f ) ? 28 * 57 : 0;
+				var expected = holding( i, 0.5f ) ? darkPixels : holding( i, 0.8f ) ? brightPixels : 0;
 				Assert.AreEqual( expected, counts[i].Pixels, $"bucket {i} ({counts[i].Min}..{counts[i].Max})" );
 			}
 
 			exposure.FrameUpdate( 0 );
 			Assert.AreNotEqual( 1.0f, exposure.Target, "the histogram moves the target" );
 			Assert.IsTrue( float.IsFinite( exposure.Scale ) );
+			if ( compute )
+			{
+				Assert.IsFalse( exposure.DrawHistogram( context, null, color, 0, 0, Size, Size ), "a missing compute variant must restore raster fallback after a prior success" );
+				Assert.AreEqual( -1, exposure.BucketAt( 0 ).Pixels, "old compute counts must not mix with raster counts" );
+				if ( Device.Capabilities.PreciseOcclusion ) Assert.IsTrue( exposure.Reserve() >= 0, "precise raster metering may resume" );
+			}
 			context.Release();
 			Device.Destroy( color );
 		}
@@ -248,12 +258,15 @@ public class AutoExposureTests : GpuTest
 
 	/// <summary>
 	/// A frame picks its bucket as it begins (<see cref="AutoExposure.Reserve"/>, where native's pipeline picks it), so another
-	/// count drawn while the frame draws takes the next one: a 4x frame whose luminance is in the first bucket and a
-	/// single-sampled image whose luminance is in the second land each in their own, the frame's pixels four times each.
-	/// Counted the other way round, both would count nothing.
+	/// count drawn while the frame draws takes the next one. Both counts land in their own buckets when metered the same
+	/// way, and the prior count is discarded when a sample-mode switch changes the luminance calculation.
 	/// </summary>
 	[TestMethod]
-	public void FramesPickTheirBucketAsTheyBegin()
+	[DataRow( 1, 1, false )]
+	[DataRow( 4, 4, false )]
+	[DataRow( 1, 4, false )]
+	[DataRow( 1, 4, true )]
+	public void FramesPickTheirBucketAsTheyBegin( int otherSamples, int frameSamples, bool reserveSecond )
 	{
 		using var backend = new BackendDevice( Device );
 		var errors = new List<string>();
@@ -265,31 +278,42 @@ public class AutoExposureTests : GpuTest
 			var shader = backend.Shaders.Load( "shaders/tonemap_query.shader" );
 			if ( shader is null ) Missing.Content( "tonemap_query isn't built" );
 
-			// Log luminance -7.6 (the first bucket takes everything below -7.19) and -6.8 (the second, -7.19 to -6.38)
-			var frame = Upload( MathF.Pow( 2, -7.6f ) );
-			var other = Upload( MathF.Pow( 2, -6.8f ) );
+			// Luminance in consecutive log bins, starting from the first (or second after a previous count).
+			var frame = Upload( MathF.Pow( 2, reserveSecond ? -6.8f : -7.6f ) );
+			var other = Upload( MathF.Pow( 2, reserveSecond ? -6.0f : -6.8f ) );
 
 			var context = new GraphicsContext( Device, drawer, null );
 			context.Track( frame, ImageLayout.CopyDestination );
 			context.Track( other, ImageLayout.CopyDestination );
 			exposure.FrameUpdate( 0 );
-			var bucket = exposure.Reserve();
-			Assert.AreEqual( 0, bucket );
 
 			var list = Device.BeginCommandList( QueueType.Graphics, "Count" );
 			context.Begin( list );
 			var target = context.CreateTarget( Size, Size, Format.RGBA8Unorm, name: "Target" );
 			context.SetTarget( target );
-			Assert.IsTrue( exposure.Draw( context, shader, other, 0, 0, Size, Size ) );
-			Assert.IsTrue( exposure.Draw( context, shader, frame, 0, 0, Size, Size, 4, bucket ) );
-			Assert.IsFalse( exposure.Draw( context, shader, frame, 0, 0, Size, Size, 4, bucket ), "a reservation counts once" );
+			if ( reserveSecond )
+			{
+				Assert.IsTrue( exposure.Draw( context, shader, frame, 0, 0, Size, Size, otherSamples ) );
+				context.Finish();
+				Device.Wait( Device.Submit( list ) );
+				for ( int i = 0; i < 3; i++ ) exposure.FrameUpdate( 0 );
+				list = Device.BeginCommandList( QueueType.Graphics, "Count with sample-mode change" );
+				context.Begin( list );
+				context.SetTarget( target );
+			}
+			var bucket = exposure.Reserve();
+			Assert.AreEqual( reserveSecond ? 1 : 0, bucket );
+			Assert.IsTrue( exposure.Draw( context, shader, other, 0, 0, Size, Size, otherSamples ) );
+			Assert.IsTrue( exposure.Draw( context, shader, frame, 0, 0, Size, Size, frameSamples, bucket ) );
+			Assert.IsFalse( exposure.Draw( context, shader, frame, 0, 0, Size, Size, frameSamples, bucket ), "a reservation counts once" );
 			context.Finish();
 			Device.Wait( Device.Submit( list ) );
 
 			// Read three frames on
 			for ( int i = 0; i < 3; i++ ) exposure.FrameUpdate( 0 );
-			Assert.AreEqual( 57 * 57 * 4, exposure.BucketAt( 0 ).Pixels, "the frame's bucket" );
-			Assert.AreEqual( 57 * 57, exposure.BucketAt( 1 ).Pixels, "the other count's bucket" );
+			Assert.AreEqual( 57 * 57 * frameSamples, exposure.BucketAt( bucket ).Pixels, "the frame's reserved bucket" );
+			var expected = otherSamples == frameSamples ? 57 * 57 * otherSamples : -1;
+			Assert.AreEqual( expected, exposure.BucketAt( bucket + 1 ).Pixels, expected < 0 ? "a different metering mode invalidates the old count" : "the other count's bucket" );
 
 			Assert.AreEqual( 0, errors.Count, string.Join( "; ", errors ) );
 			context.Release();

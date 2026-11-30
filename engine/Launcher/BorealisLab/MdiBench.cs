@@ -15,8 +15,8 @@ namespace Sandbox.BorealisLab;
 /// <c>-mdi-bench</c>: what a draw costs the GPU's front end when meshes are drawn as many small indirect draws, as a
 /// meshlet cull that writes a command per kept meshlet would draw them. One depth-only pass over 40,000 patches of
 /// 98 sub-pixel triangles (64 vertices each, about 45% facing away, as Construct's prepass is), drawn as one draw, as
-/// one multi-draw with a command per patch or per run of patches, with and without a count from a buffer, and as half of
-/// the patches (what culling half of them would leave). GPU time of each, medians over the frames.
+/// one multi-draw with a command per patch or per run of patches, and selected subsets as one draw or multi-draws
+/// with tight and full-capacity count limits. Reports median GPU time and host recording cost over the frames.
 /// <c>-width</c>/<c>-height</c> (1280x800), <c>-frames</c> (60), <c>-patches</c> (40000).
 /// </summary>
 internal static unsafe class MdiBench
@@ -67,14 +67,20 @@ internal static unsafe class MdiBench
 				for ( int x = 0; x < Side; x++ )
 					vertices[p * VerticesPerPatch + y * Side + x] = new V4( cx + x * 0.43f * pixel.X, cy + y * 0.43f * pixel.Y, z, 1 );
 
-			var i = p * TrianglesPerPatch * 3;
+			// Pack even patches first so direct and indirect subset cases draw the same indices in the same order.
+			var packed = p % 2 == 0 ? p / 2 : (patches + 1) / 2 + p / 2;
+			var i = packed * TrianglesPerPatch * 3;
 			for ( int y = 0; y < Quads; y++ )
 			{
 				for ( int x = 0; x < Quads; x++ )
 				{
-					uint a = (uint)(y * Side + x), b = a + 1, c = a + Side, d = c + 1;
-					uint[] quad = flip ? [a, c, b, b, c, d] : [a, b, c, b, d, c];
-					foreach ( var v in quad ) indices[i++] = v;
+					uint a = (uint)(p * VerticesPerPatch + y * Side + x), b = a + 1, c = a + Side, d = c + 1;
+					indices[i++] = a;
+					indices[i++] = flip ? c : b;
+					indices[i++] = flip ? b : c;
+					indices[i++] = b;
+					indices[i++] = flip ? c : d;
+					indices[i++] = flip ? d : c;
 				}
 			}
 		}
@@ -84,34 +90,29 @@ internal static unsafe class MdiBench
 		var indexBuffer = gpu.CreateBuffer( new BufferInfo { Size = indices.Length * 4, Usage = BufferUsage.Index | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Mdi indices" } );
 		gpu.WriteBuffer<uint>( indexBuffer, indices );
 
-		// Commands: one per run of k patches, and every other patch alone; then the counts
 		int[] runs = [1, 2, 4, 8, 32];
-		var commands = new List<Command>();
-		var firstCommand = new Dictionary<string, int>();
-		void Add( string name, IEnumerable<(int First, int Count)> list )
+		var counts = runs.Select( k => (patches + k - 1) / k ).ToArray();
+		var firstCommands = new int[runs.Length];
+		var commands = new Command[counts.Sum()];
+		for ( int r = 0, at = 0; r < runs.Length; r++ )
 		{
-			firstCommand[name] = commands.Count;
-			foreach ( var (first, count) in list )
-				commands.Add( new Command { IndexCount = (uint)(count * TrianglesPerPatch * 3), InstanceCount = 1, FirstIndex = (uint)(first * TrianglesPerPatch * 3), VertexOffset = first * VerticesPerPatch, FirstInstance = 0 } );
+			firstCommands[r] = at;
+			var k = runs[r];
+			for ( int first = 0; first < patches; first += k )
+				commands[at++] = new Command { IndexCount = (uint)(Math.Min( k, patches - first ) * TrianglesPerPatch * 3), InstanceCount = 1, FirstIndex = (uint)(first * TrianglesPerPatch * 3) };
 		}
+		var commandBuffer = gpu.CreateBuffer( new BufferInfo { Size = commands.Length * sizeof( Command ), Usage = BufferUsage.Indirect | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Mdi commands" } );
+		gpu.WriteBuffer<Command>( commandBuffer, commands );
 
-		// Patch indices are local to the patch, so a run of patches can't share a vertex offset: each run's indices are
-		// rebased into a second index buffer laid out as the runs are (patch p's vertices at p * 64)
-		var global = new uint[indices.Length];
-		for ( int k = 0; k < indices.Length; k++ ) global[k] = indices[k] + (uint)(k / (TrianglesPerPatch * 3) * VerticesPerPatch);
-		var globalBuffer = gpu.CreateBuffer( new BufferInfo { Size = global.Length * 4, Usage = BufferUsage.Index | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Mdi global indices" } );
-		gpu.WriteBuffer<uint>( globalBuffer, global );
-
-		foreach ( var k in runs ) Add( $"runs{k}", Enumerable.Range( 0, (patches + k - 1) / k ).Select( r => (r * k, Math.Min( k, patches - r * k )) ) );
-		Add( "half1", Enumerable.Range( 0, patches / 2 ).Select( r => (r * 2, 1) ) );
-
-		var commandArray = commands.ToArray();
-		for ( int c = 0; c < commandArray.Length; c++ ) commandArray[c].VertexOffset = 0;
-		var commandBuffer = gpu.CreateBuffer( new BufferInfo { Size = commandArray.Length * sizeof( Command ), Usage = BufferUsage.Indirect | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Mdi commands" } );
-		gpu.WriteBuffer<Command>( commandBuffer, commandArray );
-		var counts = runs.Select( k => (uint)((patches + k - 1) / k) ).Append( (uint)(patches / 2) ).ToArray();
-		var countBuffer = gpu.CreateBuffer( new BufferInfo { Size = counts.Length * 4, Usage = BufferUsage.Indirect | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Mdi counts" } );
-		gpu.WriteBuffer<uint>( countBuffer, counts );
+		int[] selected = [.. new[] { patches / 2, patches / 8, patches / 32 }.Where( x => x > 0 ).Distinct()];
+		var counted = gpu.Capabilities.DrawIndirectCount;
+		BufferHandle countBuffer = default;
+		if ( counted )
+		{
+			uint[] actualCounts = [.. counts.Select( x => (uint)x ), .. selected.Select( x => (uint)x )];
+			countBuffer = gpu.CreateBuffer( new BufferInfo { Size = actualCounts.Length * 4, Usage = BufferUsage.Indirect | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Mdi counts" } );
+			gpu.WriteBuffer<uint>( countBuffer, actualCounts );
+		}
 
 		var shader = gpu.CreateShader( MapsSpirv( "mdi.vs.spv" ), "mdi vs" );
 		var pipeline = gpu.CreateGraphicsPipeline( new GraphicsPipelineInfo
@@ -139,56 +140,79 @@ internal static unsafe class MdiBench
 		// Each case: name and how to draw it
 		var cases = new List<(string Name, Action<CommandList> Draw)>
 		{
-			("one draw, all patches", l => { l.SetIndexBuffer( globalBuffer, IndexFormat.UInt32 ); l.DrawIndexed( global.Length ); }),
-			("one draw, every other patch's worth (a compacted half)", l => { l.SetIndexBuffer( globalBuffer, IndexFormat.UInt32 ); l.DrawIndexed( global.Length / 2 ); }),
+			("one draw, all patches", l => l.DrawIndexed( indices.Length )),
 		};
 
 		for ( int r = 0; r < runs.Length; r++ )
 		{
 			var k = runs[r];
-			var first = firstCommand[$"runs{k}"];
-			var count = (int)counts[r];
+			var first = firstCommands[r];
+			var count = counts[r];
 			var countOffset = r * 4;
-			cases.Add( ($"multi-draw, {count} commands of {k} patch{(k > 1 ? "es" : "")} ({k * TrianglesPerPatch} triangles)", l => { l.SetIndexBuffer( globalBuffer, IndexFormat.UInt32 ); l.DrawIndexedIndirect( commandBuffer, first * (long)sizeof( Command ), count, sizeof( Command ) ); }) );
-			cases.Add( ($"multi-draw with count, {count} commands of {k} patch{(k > 1 ? "es" : "")}", l => { l.SetIndexBuffer( globalBuffer, IndexFormat.UInt32 ); l.DrawIndexedIndirectCount( commandBuffer, first * (long)sizeof( Command ), countBuffer, countOffset, count, sizeof( Command ) ); }) );
+			cases.Add( ($"multi-draw, {count} commands of {k} patch{(k > 1 ? "es" : "")} ({k * TrianglesPerPatch} triangles)", l => l.DrawIndexedIndirect( commandBuffer, first * (long)sizeof( Command ), count, sizeof( Command ) )) );
+			if ( counted ) AddCounted( first, countOffset, count, $"multi-draw with count, {count} commands of {k} patch{(k > 1 ? "es" : "")}" );
 		}
 
-		var halfFirst = firstCommand["half1"];
-		cases.Add( ($"multi-draw with count, every other patch ({patches / 2} commands)", l => { l.SetIndexBuffer( globalBuffer, IndexFormat.UInt32 ); l.DrawIndexedIndirectCount( commandBuffer, halfFirst * (long)sizeof( Command ), countBuffer, runs.Length * 4, patches / 2, sizeof( Command ) ); }) );
+		for ( int s = 0; s < selected.Length; s++ )
+		{
+			var count = selected[s];
+			var countOffset = (runs.Length + s) * 4;
+			cases.Add( ($"one draw, {count} selected patches", l => l.DrawIndexed( count * TrianglesPerPatch * 3 )) );
+			cases.Add( ($"multi-draw, {count} selected patches", l => l.DrawIndexedIndirect( commandBuffer, 0, count, sizeof( Command ) )) );
+			if ( !counted ) continue;
+			AddCounted( 0, countOffset, count, $"multi-draw with count, {count} selected patches, max {count}" );
+			AddCounted( 0, countOffset, patches, $"multi-draw with count, {count} selected patches, max {patches}" );
+		}
 
-		using var timestamps = gpu.CreateTimestamps( cases.Count * 2 );
+		void AddCounted( int first, int countOffset, int maximum, string name )
+			=> cases.Add( (name, l => l.DrawIndexedIndirectCount( commandBuffer, first * (long)sizeof( Command ), countBuffer, countOffset, maximum, sizeof( Command ) )) );
+
+		var bits = gpu.TimestampValidBits( QueueType.Graphics );
+		using var timestamps = bits > 0 ? gpu.CreateTimestamps( cases.Count * 2 ) : null;
 		var period = gpu.Capabilities.TimestampPeriod / 1e6;
+		var mask = FrameGpuTimings.Mask( bits );
 		var times = cases.Select( _ => new List<double>() ).ToArray();
+		var recordTimes = cases.Select( _ => new List<double>( frames ) ).ToArray();
 		var ticks = new ulong[2];
 		for ( int f = 0; f < frames + 5; f++ )
 		{
 			var list = gpu.BeginCommandList( QueueType.Graphics, "Mdi" );
+			if ( timestamps is not null ) list.ResetTimestamps( timestamps, 0, cases.Count * 2 );
 			list.SetPipeline( pipeline );
 			for ( int c = 0; c < cases.Count; c++ )
 			{
 				list.Barrier( TextureBarrier.Transition( depth, ImageLayout.Undefined, ImageLayout.DepthTarget, PipelineStage.LateFragmentTests, MemoryAccess.DepthTargetWrite, PipelineStage.EarlyFragmentTests | PipelineStage.LateFragmentTests, MemoryAccess.DepthTargetRead | MemoryAccess.DepthTargetWrite ) );
-				list.WriteTimestamp( timestamps, c * 2 );
+				if ( timestamps is not null ) list.WriteTimestamp( timestamps, c * 2 );
 				list.BeginRendering( [], DepthTarget.Of( depth, 0.0f ) );
 				list.SetPipeline( pipeline );
 				list.SetVertexBuffer( 0, vertexBuffer );
+				list.SetIndexBuffer( indexBuffer, IndexFormat.UInt32 );
+				var recordStart = Stopwatch.GetTimestamp();
 				cases[c].Draw( list );
+				if ( f >= 5 ) recordTimes[c].Add( Stopwatch.GetElapsedTime( recordStart ).TotalMilliseconds );
 				list.EndRendering();
-				list.WriteTimestamp( timestamps, c * 2 + 1 );
+				if ( timestamps is not null ) list.WriteTimestamp( timestamps, c * 2 + 1 );
 			}
 
 			gpu.Submit( list );
 			gpu.WaitIdle();
-			if ( f < 5 ) continue;
+			if ( f < 5 || timestamps is null ) continue;
 			for ( int c = 0; c < cases.Count; c++ )
-				if ( timestamps.TryRead( c * 2, ticks ) ) times[c].Add( (ticks[1] - ticks[0]) * period );
+				if ( timestamps.TryRead( c * 2, ticks ) ) times[c].Add( ((ticks[1] - ticks[0]) & mask) * period );
 		}
 
 		Console.WriteLine( $"{gpu.Adapter}: {patches} patches, {patches * TrianglesPerPatch / 1e6:0.00}M triangles, {width}x{height}, {frames} frames, validation errors {errors}" );
+		if ( !counted ) Console.WriteLine( "Counted draws not supported; only direct and ordinary indirect cases were run." );
+		if ( timestamps is null ) Console.WriteLine( "Graphics timestamps unavailable on this device." );
 		for ( int c = 0; c < cases.Count; c++ )
 		{
-			var sorted = times[c].OrderBy( x => x ).ToList();
-			var median = sorted.Count > 0 ? sorted[sorted.Count / 2] : double.NaN;
-			Console.WriteLine( FormattableString.Invariant( $"  {median,7:0.000} ms [{sorted.FirstOrDefault():0.000}-{sorted.LastOrDefault():0.000}]  {cases[c].Name}" ) );
+			var sorted = times[c];
+			sorted.Sort();
+			var gpuTime = sorted.Count == 0 ? "unavailable" :
+				FormattableString.Invariant( $"{sorted[sorted.Count / 2],7:0.000} ms [{sorted[0]:0.000}-{sorted[^1]:0.000}]" );
+			recordTimes[c].Sort();
+			var recordMedian = recordTimes[c].Count > 0 ? recordTimes[c][recordTimes[c].Count / 2] : double.NaN;
+			Console.WriteLine( FormattableString.Invariant( $"  GPU {gpuTime} ({sorted.Count}/{frames} samples), record {recordMedian:0.000} ms  {cases[c].Name}" ) );
 		}
 
 		gpu.WaitIdle();

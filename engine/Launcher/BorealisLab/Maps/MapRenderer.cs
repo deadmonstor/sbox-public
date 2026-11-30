@@ -46,10 +46,10 @@ internal struct PassStats
 internal struct FrameTimes
 {
 	public double Wait, Prepare, Record, Submit, Total;
-
-	/// <summary>GPU time of a frame three frames back, from timestamps: shadows, prepass, forward and translucent, the copy to the window, and all of it; NaN until known.</summary>
-	public double GpuShadows, GpuPrepass, GpuForward, GpuCopy, Gpu;
 }
+
+/// <summary>A GPU timestamp sample for the recorded frame, not the frame during which it was read.</summary>
+internal readonly record struct MapGpuTimes( long Frame, double Gpu, double Shadows, double Prepass, double Forward, double Copy );
 
 /// <summary>A camera.</summary>
 internal readonly record struct MapView( string Name, V3 Position, V3 LookAt, float FieldOfView = 80, float ZNear = 5, float ZFar = 30000 );
@@ -145,7 +145,7 @@ internal sealed unsafe class MapRenderer : IDisposable
 		gpu.WriteBuffer<byte>( materialConstants, constants );
 
 		for ( int mode = 0; mode < 3; mode++ ) CreatePipelines( mode );
-		timestamps = gpu.CreateTimestamps( Stamps * Slots );
+		timings = new FrameGpuTimings( gpu, Stamps, ReadGpuTimes );
 
 		// Material objects: one persistent set each
 		Span<Binding> bindings = stackalloc Binding[3];
@@ -762,7 +762,7 @@ internal sealed unsafe class MapRenderer : IDisposable
 
 	void RecordPrepass( CommandList list )
 	{
-		list.WriteTimestamp( timestamps, slot * Stamps + 1 );
+		Stamp( list, 1 );
 		list.Barrier( TextureBarrier.Transition( depth, ImageLayout.Undefined, ImageLayout.DepthTarget, PipelineStage.LateFragmentTests, MemoryAccess.DepthTargetWrite, PipelineStage.EarlyFragmentTests | PipelineStage.LateFragmentTests, MemoryAccess.DepthTargetRead | MemoryAccess.DepthTargetWrite ) );
 		list.BeginLabel( "Prepass" );
 		list.BeginRendering( [], DepthTarget.Of( depth, 0.0f ) );
@@ -776,7 +776,7 @@ internal sealed unsafe class MapRenderer : IDisposable
 
 	void RecordForward( CommandList list, TextureHandle image )
 	{
-		list.WriteTimestamp( timestamps, slot * Stamps + 2 );
+		Stamp( list, 2 );
 		list.Barrier( TextureBarrier.Transition( shadow, Cascades > 0 ? ImageLayout.DepthTarget : ImageLayout.Undefined, ImageLayout.ShaderRead, PipelineStage.EarlyFragmentTests | PipelineStage.LateFragmentTests, MemoryAccess.DepthTargetWrite, PipelineStage.FragmentShader, MemoryAccess.ShaderRead ) );
 		list.Barrier( TextureBarrier.Transition( color, ImageLayout.Undefined, ImageLayout.ColorTarget, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetRead | MemoryAccess.ColorTargetWrite ) );
 		list.Barrier( TextureBarrier.Transition( resolved, ImageLayout.Undefined, ImageLayout.ColorTarget, PipelineStage.Transfer, MemoryAccess.TransferRead, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite ) );
@@ -799,12 +799,12 @@ internal sealed unsafe class MapRenderer : IDisposable
 		Passes[MaxCascades + 2] = blend;
 		list.EndRendering();
 		list.EndLabel();
-		list.WriteTimestamp( timestamps, slot * Stamps + 3 );
+		Stamp( list, 3 );
 
 		// Into the window
 		list.Barrier( TextureBarrier.Transition( resolved, ImageLayout.ColorTarget, ImageLayout.CopySource, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite, PipelineStage.Transfer, MemoryAccess.TransferRead ) );
 		if ( image.IsValid ) Blit( list, image );
-		list.WriteTimestamp( timestamps, slot * Stamps + 4 );
+		Stamp( list, 4 );
 	}
 
 	void Blit( CommandList list, TextureHandle image )
@@ -817,26 +817,33 @@ internal sealed unsafe class MapRenderer : IDisposable
 
 	readonly Stopwatch clock = Stopwatch.StartNew();
 
-	// Timestamps: per frame the start, after shadows, after the prepass, after forward and translucent, and the end, in four slots
-	const int Stamps = 5, Slots = 4;
-	readonly TimestampQueries timestamps;
-	int slot;
+	const int Stamps = 5;
+	readonly FrameGpuTimings timings;
+	(TimestampQueries Queries, int First)? slot;
 	long frame;
-	readonly ulong[] ticks = new ulong[Stamps];
 
-	FrameTimes ReadGpuTimes( FrameTimes times )
+	public List<MapGpuTimes> GpuSamples { get; } = new();
+	public double LastGpuTime { get; private set; } = double.NaN;
+
+	public void StartMeasurement()
 	{
-		times.GpuShadows = times.GpuPrepass = times.GpuForward = times.GpuCopy = times.Gpu = double.NaN;
-		var old = (int)((frame + 1) % Slots);
-		if ( frame < Slots || !timestamps.TryRead( old * Stamps, ticks ) ) return times;
+		GpuSamples.Clear();
+		timings.Start( frame );
+	}
 
-		var ms = gpu.Capabilities.TimestampPeriod / 1e6;
-		times.GpuShadows = (ticks[1] - ticks[0]) * ms;
-		times.GpuPrepass = (ticks[2] - ticks[1]) * ms;
-		times.GpuForward = (ticks[3] - ticks[2]) * ms;
-		times.GpuCopy = (ticks[4] - ticks[3]) * ms;
-		times.Gpu = (ticks[4] - ticks[0]) * ms;
-		return times;
+	public void FinishMeasurement() => timings.Finish( frame );
+
+	void Stamp( CommandList list, int index )
+	{
+		if ( slot is { } query ) list.WriteTimestamp( query.Queries, query.First + index );
+	}
+
+	void ReadGpuTimes( long recordedFrame, bool measured, ReadOnlySpan<ulong> ticks )
+	{
+		LastGpuTime = timings.Elapsed( ticks[0], ticks[4] );
+		if ( measured ) GpuSamples.Add( new MapGpuTimes( recordedFrame, LastGpuTime,
+			timings.Elapsed( ticks[0], ticks[1] ), timings.Elapsed( ticks[1], ticks[2] ),
+			timings.Elapsed( ticks[2], ticks[3] ), timings.Elapsed( ticks[3], ticks[4] ) ) );
 	}
 
 	/// <summary>
@@ -853,9 +860,9 @@ internal sealed unsafe class MapRenderer : IDisposable
 
 		Array.Clear( Passes );
 		var main = gpu.BeginCommandList( QueueType.Graphics, "Map frame" );
-		slot = (int)(frame % Slots);
-		main.ResetTimestamps( timestamps, slot * Stamps, Stamps );
-		main.WriteTimestamp( timestamps, slot * Stamps );
+		slot = timings.Begin( frame );
+		if ( slot is { } query ) main.ResetTimestamps( query.Queries, query.First, Stamps );
+		Stamp( main, 0 );
 		Prepare( view );
 		WriteInstances( main );
 		var t2 = clock.Elapsed.TotalMilliseconds;
@@ -888,15 +895,14 @@ internal sealed unsafe class MapRenderer : IDisposable
 		if ( image.IsValid ) swapChain.Present();
 		var t4 = clock.Elapsed.TotalMilliseconds;
 
-		var times = ReadGpuTimes( new FrameTimes { Wait = t1 - t0, Prepare = t2 - t1, Record = t3 - t2, Submit = t4 - t3, Total = t4 - t0 } );
 		frame++;
-		return times;
+		return new FrameTimes { Wait = t1 - t0, Prepare = t2 - t1, Record = t3 - t2, Submit = t4 - t3, Total = t4 - t0 };
 	}
 
 	public void Dispose()
 	{
 		gpu.WaitIdle();
-		timestamps.Dispose();
+		timings.Dispose();
 		foreach ( var t in (TextureHandle[])[color, depth, resolved, shadow] ) gpu.Destroy( t );
 		gpu.Destroy( sampler );
 		gpu.Destroy( shadowSampler );

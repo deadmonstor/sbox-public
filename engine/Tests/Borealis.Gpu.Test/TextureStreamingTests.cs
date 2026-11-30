@@ -693,11 +693,11 @@ public class TextureStreamingTests : GpuTest
 
 	/// <summary>
 	/// A texture asked to grow while its last swap still waits (<see cref="Device.ReplaceAfterFrames"/>): its image isn't yet the
-	/// one its resident mips say, so nothing is copied from it; every mip is written from the file, and the image it ends with
-	/// is the file's.
+	/// one its resident mips say, so a newer detail request waits for publication before copying the resident suffix.
+	/// It neither supersedes the queued image nor rereads pixels it can copy once the image is live.
 	/// </summary>
 	[TestMethod]
-	public void GrowthWhileASwapWaitsWritesEveryMip()
+	public void GrowthWaitsForPublicationBeforeUsingResidentMips()
 	{
 		var content = ContentFiles.FindGame();
 		var path = StreamingTextures( 1 )[0];
@@ -708,6 +708,7 @@ public class TextureStreamingTests : GpuTest
 			using var backend = new BackendDevice( Device ) { StreamTextures = true };
 			var texture = (BackendTexture)backend.MaterialTextureFile( path );
 			var stream = texture.Stream;
+			if ( stream.TailTop < 2 ) Assert.Inconclusive( "The texture needs two steps above its tail." );
 			var streamer = backend.Streamer;
 			using var material = new BackendMaterial( "streamed", null, null, new( StringComparer.OrdinalIgnoreCase ) { ["g_tColor"] = texture } );
 			Device.ReplaceAfterFrames = 100_000;
@@ -721,19 +722,32 @@ public class TextureStreamingTests : GpuTest
 			}
 
 			Assert.IsTrue( Device.IsReplacing( texture.Handle ), "its swap waits" );
+			var firstTop = stream.ResidentTop;
+			var builds = streamer.BuildsStarted;
 			var (written, copied) = (streamer.WrittenBytes, streamer.CopiedBytes);
-			for ( int frame = 0; frame < 200 && stream.ResidentTop > 0; frame++ )
+			for ( int frame = 0; frame < 12; frame++ )
 			{
 				backend.AskTextures( material, TextureSizes.All );
 				backend.BeginFrame();
 				Thread.Sleep( 5 );
 			}
 
-			Assert.AreEqual( 0, stream.ResidentTop );
-			Assert.AreEqual( 0, streamer.CopiedBytes - copied, "nothing copied from an image that isn't the resident one yet" );
-			Assert.AreEqual( MipsBytes( full, 0, full.Mips ), streamer.WrittenBytes - written, "every mip written" );
+			Assert.AreEqual( firstTop, stream.ResidentTop, "finer demand does not supersede a queued image" );
+			Assert.AreEqual( builds, streamer.BuildsStarted );
+			Assert.AreEqual( written, streamer.WrittenBytes );
+			Assert.AreEqual( copied, streamer.CopiedBytes );
 
-			Device.ReplaceAfterFrames = after;
+			Device.ReplaceAfterFrames = 0;
+			Device.ReplaceSoon();
+			for ( int frame = 0; frame < 200 && stream.ResidentTop > 0; frame++ )
+			{
+				backend.AskTextures( material, TextureSizes.All );
+				backend.BeginFrame();
+				Thread.Sleep( 5 );
+			}
+			Assert.AreEqual( 0, stream.ResidentTop );
+			Assert.AreEqual( MipsBytes( full, firstTop, full.Mips ), streamer.CopiedBytes - copied );
+			Assert.AreEqual( MipsBytes( full, 0, firstTop ), streamer.WrittenBytes - written );
 			SettleImage( backend, texture, texture.Width );
 			for ( int mip = 0; mip < full.Mips; mip++ ) Assert.IsTrue( ReadMip( texture.Handle, mip ).AsSpan().SequenceEqual( full.Mip( mip ) ), $"mip {mip}" );
 			Device.WaitIdle();
@@ -798,6 +812,58 @@ public class TextureStreamingTests : GpuTest
 			SettleImage( backend, texture, texture.Width );
 			for ( int mip = 0; mip < expected.Mips; mip++ ) Assert.IsTrue( ReadMip( texture.Handle, mip ).AsSpan().SequenceEqual( expected.Mip( mip ) ), $"mip {mip}" );
 			Device.WaitIdle();
+		}
+		finally
+		{
+			Directory.Delete( folder, true );
+		}
+	}
+
+	[TestMethod]
+	public void CompatibleFileReloadKeepsItsImageHandle()
+	{
+		var game = ContentFiles.FindGame();
+		string path = null;
+		byte[] bytes = null;
+		var rawMip = -1;
+		foreach ( var candidate in StreamingTextures( 8 ) )
+		{
+			var file = game.TryRead( candidate );
+			var mips = TextureFile.StoredMips( file );
+			var raw = Array.FindIndex( mips, static mip => mip.Stored == mip.Size && mip.Stored > 0 );
+			if ( raw < 0 ) continue;
+			(path, bytes, rawMip) = (candidate, file, raw);
+			break;
+		}
+		if ( bytes is null ) Missing.Content( "No file texture with an uncompressed mip payload." );
+
+		var folder = Path.Combine( Path.GetTempPath(), $"borealis-file-refresh-{Guid.NewGuid():N}" );
+		var name = Path.Combine( folder, path + "_c" );
+		Directory.CreateDirectory( Path.GetDirectoryName( name ) );
+		File.WriteAllBytes( name, bytes );
+		try
+		{
+			using var backend = new BackendDevice( Device, new ContentFiles( folder ) );
+			var image = (BackendTexture)backend.LoadTexture( path );
+			var handle = image.Handle;
+			var slot = image.BindlessIndex;
+			var before = ReadMip( handle, rawMip );
+			bytes[TextureFile.StoredMips( bytes )[rawMip].Position] ^= 0x80;
+			File.WriteAllBytes( name, bytes );
+			backend.QueueTextureRefresh( path );
+			for ( int frame = 0; frame < 200 && !Device.IsReplacing( handle ); frame++ )
+			{
+				backend.BeginFrame();
+				Thread.Sleep( 3 );
+			}
+			Assert.IsTrue( Device.IsReplacing( handle ), "the compatible revision was prepared and queued" );
+			backend.BeginFrame();
+			Assert.IsFalse( Device.IsReplacing( handle ), "the same logical image has the new revision" );
+			Assert.AreSame( image, backend.LoadTexture( path ) );
+			Assert.AreEqual( slot, image.BindlessIndex );
+			var after = ReadMip( handle, rawMip );
+			Assert.IsFalse( after.AsSpan().SequenceEqual( before ) );
+			Assert.IsTrue( after.AsSpan().SequenceEqual( TextureFile.Read( bytes ).Mip( rawMip ) ) );
 		}
 		finally
 		{
@@ -1183,13 +1249,21 @@ public class TextureStreamingTests : GpuTest
 
 		try
 		{
+			var originalIndex = texture.BindlessIndex;
+			Assert.IsTrue( stream.EmergencyTail.IsValid, "growth reserved a compatible tail before publishing" );
+			Device.Allocator.RefuseDeviceLocal = true;
+			Device.Allocator.SystemFallback = false;
 			Device.MemoryBudgetLimit = 1;
 			Ask( 400, () => stream.ResidentTop == stream.TailTop );
 			Assert.AreEqual( stream.TailTop, stream.ResidentTop, "a capped budget gives mips back" );
+			Assert.AreEqual( originalIndex, texture.BindlessIndex, "the emergency tail keeps the live descriptor identity" );
+			Assert.IsFalse( stream.EmergencyTail.IsValid, "no new image allocation was needed to release the fine mips" );
 		}
 		finally
 		{
 			Device.MemoryBudgetLimit = 0;
+			Device.Allocator.RefuseDeviceLocal = false;
+			Device.Allocator.SystemFallback = true;
 		}
 
 		Device.WaitIdle();

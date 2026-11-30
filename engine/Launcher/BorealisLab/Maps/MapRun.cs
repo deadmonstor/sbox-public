@@ -88,7 +88,12 @@ internal static class MapRun
 		var frames = Math.Max( Args.Int( "-frames", 600 ), 10 );
 		var warmup = Math.Max( Args.Int( "-warmup", 120 ), 1 );
 		var only = Args.String( "-variants" )?.Split( ',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries );
-		var variants = only is null ? Variants : Variants.Where( v => only.Contains( v.Name, StringComparer.OrdinalIgnoreCase ) ).ToArray();
+		var variants = only is null ? Variants : only.Select( name => Variants.FirstOrDefault( v => v.Name.Equals( name, StringComparison.OrdinalIgnoreCase ) ) ).ToArray();
+		if ( !Args.Has( "-real" ) && (variants.Length == 0 || variants.Any( v => v is null )) )
+		{
+			Console.Error.WriteLine( $"Every -variants name must be one of {string.Join( ", ", Variants.Select( v => v.Name ) )}" );
+			return 2;
+		}
 		var views = Args.String( "-camera-pos" ) is { } cameraPos ? [new MapView( Args.String( "-view" ) ?? "camera", Vector( cameraPos ), Args.String( "-camera-lookat" ) is { } at ? Vector( at ) : new V3( 0, 0, 30 ), Args.Float( "-camera-fov", 80 ) )]
 			: Args.String( "-view" ) is { } viewName ? ConstructViews.Where( v => v.Name.Equals( viewName, StringComparison.OrdinalIgnoreCase ) ).ToArray() : ConstructViews;
 		if ( views.Length == 0 )
@@ -176,7 +181,7 @@ internal static class MapRun
 			renderer.SunDirection = V3.Normalize( new V3( v[0], v[1], v[2] ) );
 		}
 		var results = new List<string>();
-		var csv = new StringBuilder( "view,variant,step,mode,parallel,cascades,frames,wait_ms,prepare_ms,record_ms,submit_ms,cpu_ms,frame_ms,frame_p95_ms,record_p95_ms,gpu_ms,gpu_shadows_ms,gpu_prepass_ms,gpu_forward_ms,draws,triangles,materials,pipelines,set_binds,indirect_calls,gcs\n" );
+		var csv = new StringBuilder( "view,variant,step,mode,parallel,cascades,frames,wait_ms,prepare_ms,record_ms,submit_ms,cpu_ms,frame_ms,frame_p95_ms,record_p95_ms,gpu_ms,gpu_shadows_ms,gpu_prepass_ms,gpu_forward_ms,draws,triangles,materials,pipelines,set_binds,indirect_calls,gcs,gpu_samples\n" );
 		var passTable = new StringBuilder();
 
 		// The window's title shows frames a second, the GPU's time and the camera live
@@ -186,7 +191,7 @@ internal static class MapRun
 		FrameTimes Render( MapView view )
 		{
 			var drawn = renderer.Render( view, swapChain );
-			title.Frame( titleName, default, drawn.Gpu, null, view.Position, setTitle );
+			title.Frame( titleName, default, renderer.LastGpuTime, null, view.Position, setTitle );
 			return drawn;
 		}
 
@@ -206,6 +211,7 @@ internal static class MapRun
 					Pump( window );
 					Render( view );
 				}
+				renderer.StartMeasurement();
 
 				var times = new List<FrameTimes>( frames );
 				var frameTimes = new List<double>( frames );
@@ -219,18 +225,25 @@ internal static class MapRun
 					frameTimes.Add( Stopwatch.GetElapsedTime( last, now ).TotalMilliseconds );
 					last = now;
 				}
+				renderer.FinishMeasurement();
+				if ( times.Count != frames )
+				{
+					Console.Error.WriteLine( $"Canceled during {view.Name} {variant.Name}: {times.Count}/{frames} frames; no benchmark report written." );
+					return 1;
+				}
 
 				gcs = GC.CollectionCount( 0 ) - gcs;
 				var total = default( PassStats );
 				foreach ( var pass in renderer.Passes ) total.Add( pass );
 
 				double Median( Func<FrameTimes, double> f ) => Percentile( times.Select( f ).Where( x => !double.IsNaN( x ) ), 0.5 );
+				double MedianGpu( Func<MapGpuTimes, double> f ) => Percentile( renderer.GpuSamples.Select( f ), 0.5 );
 				var cpu = Median( t => t.Prepare + t.Record + t.Submit );
-				var line = $"{view.Name,-9} {variant.Name,-20} wait {Median( t => t.Wait ),6:0.000}  prepare {Median( t => t.Prepare ),6:0.000}  record {Median( t => t.Record ),6:0.000}  submit {Median( t => t.Submit ),6:0.000}  cpu {cpu,6:0.000}  frame {Percentile( frameTimes, 0.5 ),6:0.000} (p95 {Percentile( frameTimes, 0.95 ):0.000})  gpu {Median( t => t.Gpu ):0.000} (shadows {Median( t => t.GpuShadows ):0.000}, prepass {Median( t => t.GpuPrepass ):0.000}, forward {Median( t => t.GpuForward ):0.000})  "
+				var line = $"{view.Name,-9} {variant.Name,-20} wait {Median( t => t.Wait ),6:0.000}  prepare {Median( t => t.Prepare ),6:0.000}  record {Median( t => t.Record ),6:0.000}  submit {Median( t => t.Submit ),6:0.000}  cpu {cpu,6:0.000}  frame {Percentile( frameTimes, 0.5 ),6:0.000} (p95 {Percentile( frameTimes, 0.95 ):0.000})  gpu {MedianGpu( t => t.Gpu ):0.000} (shadows {MedianGpu( t => t.Shadows ):0.000}, prepass {MedianGpu( t => t.Prepass ):0.000}, forward {MedianGpu( t => t.Forward ):0.000}; {renderer.GpuSamples.Count}/{times.Count} samples)  "
 					+ $"{total.Draws} draws, {total.Triangles / 1e6:0.00}M tris, {total.Pipelines} pipelines, {total.SetBinds} set binds, {total.IndirectCalls} indirect, {gcs} GCs";
 				Console.WriteLine( line );
 				results.Add( line );
-				csv.AppendLine( FormattableString.Invariant( $"{view.Name},{variant.Name},{variant.Step},{variant.Mode},{variant.Parallel},{variant.Cascades},{times.Count},{Median( t => t.Wait ):0.0000},{Median( t => t.Prepare ):0.0000},{Median( t => t.Record ):0.0000},{Median( t => t.Submit ):0.0000},{cpu:0.0000},{Percentile( frameTimes, 0.5 ):0.0000},{Percentile( frameTimes, 0.95 ):0.0000},{Percentile( times.Select( t => t.Record ), 0.95 ):0.0000},{Median( t => t.Gpu ):0.0000},{Median( t => t.GpuShadows ):0.0000},{Median( t => t.GpuPrepass ):0.0000},{Median( t => t.GpuForward ):0.0000},{total.Draws},{total.Triangles},{total.Materials},{total.Pipelines},{total.SetBinds},{total.IndirectCalls},{gcs}" ) );
+				csv.AppendLine( FormattableString.Invariant( $"{view.Name},{variant.Name},{variant.Step},{variant.Mode},{variant.Parallel},{variant.Cascades},{times.Count},{Median( t => t.Wait ):0.0000},{Median( t => t.Prepare ):0.0000},{Median( t => t.Record ):0.0000},{Median( t => t.Submit ):0.0000},{cpu:0.0000},{Percentile( frameTimes, 0.5 ):0.0000},{Percentile( frameTimes, 0.95 ):0.0000},{Percentile( times.Select( t => t.Record ), 0.95 ):0.0000},{MedianGpu( t => t.Gpu ):0.0000},{MedianGpu( t => t.Shadows ):0.0000},{MedianGpu( t => t.Prepass ):0.0000},{MedianGpu( t => t.Forward ):0.0000},{total.Draws},{total.Triangles},{total.Materials},{total.Pipelines},{total.SetBinds},{total.IndirectCalls},{gcs},{renderer.GpuSamples.Count}" ) );
 
 				passTable.AppendLine( $"| {view.Name} | {variant.Name} | {string.Join( " | ", renderer.Passes.Select( p => $"{p.Draws} / {p.Triangles / 1000}k / {p.Materials} / {p.Pipelines} / {p.SetBinds}{(p.IndirectCalls > 0 ? $" / {p.IndirectCalls} MDI" : "")}" ) )} |" );
 			}
@@ -252,7 +265,7 @@ internal static class MapRun
 		gpu.WaitIdle();
 		Directory.CreateDirectory( output );
 		var md = new StringBuilder();
-		md.AppendLine( $"Borealis Lab -map {ident}, {DateTime.Now:yyyy-MM-dd HH:mm}, {gpu.Adapter.Name}, {width}x{height} {samples}x MSAA, vsync {(Args.Has( "-vsync" ) ? "on" : "off")}, {frames} measured frames per run (medians, ms)" );
+		md.AppendLine( $"Borealis Lab -map {ident}, {DateTime.Now:yyyy-MM-dd HH:mm}, {gpu.Adapter.Name}, target {width}x{height} {samples}x MSAA, swap chain {swapChain.Width}x{swapChain.Height} {swapChain.PresentMode}, {frames} measured frames per run (medians, ms)" );
 		if ( unoptimised.Length > 0 ) md.AppendLine( $"**Debug build: {unoptimised}**" );
 		md.AppendLine();
 		md.AppendLine( "```" );

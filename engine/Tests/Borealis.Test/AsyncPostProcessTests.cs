@@ -192,10 +192,11 @@ public class AsyncPostProcessTests
 				frame.Output = RenderOutput.ForTarget( target );
 				frame.Stages = new ReflectingStages();
 				frame.Normals = system.Layers.OfType<ScreenSpaceReflectionsLayer>().Single().NormalsFor( frame );
-				Assert.IsNotNull( frame.Normals );
 				recorder.Plan( frame, parallel: false, asyncCompute: false );
 				history = recorder.Planned.Any( p => p.Layer is ScreenSpaceReflectionsHistoryLayer );
-				return recorder.Planned.Any( p => p.Layer is ScreenSpaceReflectionsLayer );
+				var traces = recorder.Planned.Any( p => p.Layer is ScreenSpaceReflectionsLayer );
+				Assert.AreEqual( traces, frame.Normals is not null );
+				return traces;
 			}
 
 			Assert.IsFalse( Plans( new RenderWorld(), out var emptyHistory ), "nothing drawn, nothing traced" );
@@ -209,8 +210,8 @@ public class AsyncPostProcessTests
 
 			var world = new RenderWorld();
 			world.Add( new MeshObject( TestMesh( false ), new Transform( new Vector3( 30, 0, 0 ) ) ) );
-			Assert.IsTrue( Plans( world, out var history ) );
-			Assert.IsTrue( history );
+			Assert.AreEqual( !gpuDriven, Plans( world, out var history ), "opaque geometry needs a depth prepass to trace reflections" );
+			Assert.AreEqual( !gpuDriven, history );
 		}
 		finally
 		{

@@ -384,8 +384,10 @@ public class MemoryAllocatorTests : GpuTest
 	public void OverTheBudgetAllocationsGoToSystemMemory()
 	{
 		var properties = Device.Allocator.MemoryProperties;
-		if ( Enumerable.Range( 0, (int)properties.memoryTypeCount ).All( i => (properties.Type( i ).propertyFlags & Vk.MemoryDeviceLocal) != 0 ) )
-			Assert.Inconclusive( "Every memory type is device-local (Lavapipe): there's no system memory to fall back to" );
+		uint systemTypes = 0;
+		for ( int i = 0; i < properties.memoryTypeCount; i++ )
+			if ( (properties.Type( i ).propertyFlags & Vk.MemoryDeviceLocal) == 0 ) systemTypes |= 1u << i;
+		if ( systemTypes == 0 ) Assert.Inconclusive( "Every memory type is device-local: there's no system memory to fall back to" );
 
 		var warnings = new List<string>();
 		using var allocator = new MemoryAllocator( Device.Vk, Device.Allocator.MemoryProperties, false ) { QuietSeconds = 0, GrowBlocks = false, MakeBlocksAhead = false, Warn = warnings.Add };
@@ -396,7 +398,11 @@ public class MemoryAllocatorTests : GpuTest
 		allocator.UpdateBudget( nothing, everything );
 		allocator.BudgetLimit = (long)(allocator.BlockSize * 3 / 2);
 
-		var eighth = new VkMemoryRequirements { size = allocator.BlockSize / 8, alignment = 256, memoryTypeBits = ~0u };
+		// A per-heap budget does not rule out other compatible device-local heaps. Give this resource one local
+		// type plus system types so exhausting its only eligible local heap must cause a spill.
+		var localType = 1u << allocator.FindType( ~0u, MemoryLocation.Device );
+		Assert.AreEqual( 0u, localType & systemTypes, "the preferred type is device-local" );
+		var eighth = new VkMemoryRequirements { size = allocator.BlockSize / 8, alignment = 256, memoryTypeBits = localType | systemTypes };
 		var placed = new List<Allocation>();
 		for ( int i = 0; i < 12; i++ ) placed.Add( allocator.Allocate( eighth, MemoryLocation.Device, image: true, content: true ) );
 
@@ -569,6 +575,7 @@ public class MemoryAllocatorTests : GpuTest
 
 		var copy = Device.Relocate( texture );
 		Assert.IsTrue( copy.IsValid );
+		Assert.IsTrue( Device.BindlessIndex( copy ) >= 0, "public relocation returns a bindable copy" );
 		Assert.AreNotEqual( Device.Get( texture ).Memory, Device.Get( copy ).Memory );
 		Device.Destroy( texture );
 
@@ -768,6 +775,30 @@ public class MemoryAllocatorTests : GpuTest
 		Assert.AreEqual( reserved - texture.size, allocator.Reserved, "freed at once" );
 		allocator.Free( other );
 		allocator.Free( small );
+	}
+
+	[TestMethod]
+	public void ContentImagesShareWhenNativeAllocationSlotsAreScarce()
+	{
+		using var allocator = new MemoryAllocator( Device.Vk, Device.Allocator.MemoryProperties, false )
+		{
+			GrowBlocks = false,
+			MakeBlocksAhead = false,
+			ShareLargeBlocks = true,
+			OwnBigContentImages = true,
+			MaxMemoryAllocations = 2,
+		};
+		var info = new VkMemoryRequirements { size = 5504 << 10, alignment = 65536, memoryTypeBits = ~0u };
+		var first = allocator.Allocate( info, MemoryLocation.Device, image: true, content: true );
+		var second = allocator.Allocate( info, MemoryLocation.Device, image: true, content: true );
+		var third = allocator.Allocate( info, MemoryLocation.Device, image: true, content: true );
+		Assert.IsTrue( first.Block.Dedicated );
+		Assert.IsTrue( second.Block.Large );
+		Assert.AreSame( second.Block, third.Block );
+		Assert.AreEqual( 2L, allocator.DriverAllocations );
+		allocator.Free( third );
+		allocator.Free( second );
+		allocator.Free( first );
 	}
 
 	/// <summary>

@@ -36,6 +36,65 @@ public class GpuDrivenTests : RenderGpuTest
 		Assert.AreEqual( (maskBits / 8 - 8, 8L), Borealis.Backend.BackendDevice.MaskRange( maskBits, maskBits / 8 - 8, 64 ), "cut at its end" );
 	}
 
+	[DataTestMethod]
+	[DataRow( false )]
+	[DataRow( true )]
+	public void MaterialPulledVariantsFollowCompiledSiblingWrites( bool fallback )
+	{
+		var folder = Path.Combine( Path.GetTempPath(), $"borealis-pulled-{Guid.NewGuid():N}" );
+		Directory.CreateDirectory( folder );
+		try
+		{
+			var bytes = Fixtures.WithCompiledShaders().Read( "shaders/line.shader" );
+			var compiled = Path.Combine( folder, "pulled.shader_c" );
+			var sibling = Path.Combine( folder, "pulled.gpudriven.shader_c" );
+			File.WriteAllBytes( compiled, bytes );
+			var files = new ContentFiles { Resolve = path => path == "shaders/pulled.shader_c" ? compiled : null };
+			using var library = new ShaderLibrary( Device, files );
+			var shader = fallback
+				? ShaderFile.FromModule( "fallback.shader", [new ShaderMode { Name = "Depth", Fallback = "pulled.shader", Settings = [] }], [], [] )
+				: library.Load( "shaders/pulled.shader" );
+			Assert.IsNotNull( shader );
+			var retired = new List<ShaderVariant>();
+			using var material = new BackendMaterial( "pulled", shader, null, null ) { RetireVariant = retired.Add };
+			ShaderVariant Pick( string key ) => material.GpuDrivenVariant( library, "Depth", key, null, null );
+
+			Assert.IsNull( Pick( "first" ), "missing sibling is cached" );
+			Assert.IsNull( material.GpuDrivenVariant( library, "AbsentMode", "unrelated", null, null ) );
+
+			File.WriteAllBytes( sibling, bytes );
+			File.SetLastWriteTimeUtc( sibling, new DateTime( 2020, 1, 1, 0, 0, 0, DateTimeKind.Utc ) );
+			library.FileWritten( sibling );
+			var first = Pick( "first" );
+			Assert.IsNotNull( first, "a sibling appearing after a cached miss can draw" );
+			Assert.IsNotNull( Pick( "second" ) );
+
+			library.FileWritten( Path.Combine( folder, "unrelated.shader_c" ) );
+			Assert.AreSame( first, Pick( "first" ), "an unrelated write leaves the variant kept" );
+			Assert.IsTrue( material.Keeps( "second", gpuDriven: true ) );
+			Assert.AreEqual( 0, retired.Count );
+
+			File.WriteAllBytes( sibling, bytes );
+			File.SetLastWriteTimeUtc( sibling, new DateTime( 2020, 1, 2, 0, 0, 0, DateTimeKind.Utc ) );
+			library.FileWritten( sibling );
+			var rewritten = Pick( "first" );
+			Assert.IsNotNull( rewritten );
+			Assert.AreNotSame( first, rewritten, "a successful cache hit cannot hide a rewritten sibling" );
+			CollectionAssert.Contains( retired, first );
+			Assert.IsFalse( material.Keeps( "second", gpuDriven: true ), "all keys for the replaced sibling are dropped" );
+			Assert.IsTrue( material.Keeps( "unrelated", gpuDriven: true ), "unrelated keys are left alone" );
+
+			File.Delete( sibling );
+			library.FileWritten( sibling );
+			Assert.IsNull( Pick( "first" ), "removal returns the material to its classic path" );
+			CollectionAssert.Contains( retired, rewritten );
+		}
+		finally
+		{
+			Directory.Delete( folder, true );
+		}
+	}
+
 	const int Width = 480, Height = 300;
 	const int Rows = 3;
 
@@ -147,10 +206,72 @@ public class GpuDrivenTests : RenderGpuTest
 		}
 	}
 
+	[TestMethod]
+	public void OffsetVisibilityPrepassPreservesTheOtherViewsDepth()
+	{
+		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true, HiZOcclusion = false };
+		RequireGpuDrivenDepth( backend );
+		RequireCountedDraws( backend );
+		if ( !Device.Capabilities.ComputeGroup256 || backend.GpuDrivenVisibilityShaders.Ids is null )
+			Assert.Inconclusive( "This device has no GPU-driven visibility pass" );
+
+		var previous = RenderHost.Current;
+		RenderHost.Current = new BackendRenderHost( backend );
+		try
+		{
+			using var system = new RenderSystem { ParallelRecording = false, Shadows = false };
+			using var target = ViewTarget.Create( new Vector2Int( Width, Height ), 1, TextureFormat.RGBA16161616F, TextureFormat.D32, "Shared depth" );
+			var world = new RenderWorld();
+			var (mesh, fragments) = Boxes( backend, backend.CreateMaterial( "Visibility boxes", Color.White ), 0 );
+			world.Add( new AggregateObject( mesh, fragments ) );
+			var view = new RenderView
+			{
+				Position = new Vector3( -500, -300, 300 ),
+				FieldOfView = 70,
+				ZNear = 4,
+				ZFar = 4000,
+				Viewport = new Rect( Width / 2, 0, Width / 2, Height ),
+			};
+			view.Rotation = Rotation.LookAt( -view.Position.WithZ( view.Position.z - 40 ) );
+
+			for ( int i = 0; i < 2; i++ )
+			{
+				backend.BeginFrame();
+				RenderHost.Current.NextFrame();
+				system.Render( world, view, target );
+			}
+
+			backend.BeginFrame();
+			RenderHost.Current.NextFrame();
+			var (depth, layout) = BackendDevice.Unwrap( target.Depth );
+			var clear = Device.BeginCommandList( QueueType.Graphics, "Initialize shared depth" );
+			var stages = PipelineStage.EarlyFragmentTests | PipelineStage.LateFragmentTests;
+			clear.Barrier( TextureBarrier.Transition( depth, layout, ImageLayout.DepthTarget, PipelineStage.AllCommands, MemoryAccess.MemoryWrite, stages, MemoryAccess.DepthTargetWrite ) );
+			clear.BeginRendering( [], new DepthTarget { Texture = depth, Load = LoadOp.Clear, Store = StoreOp.Store, ClearDepth = 0.75f } );
+			clear.EndRendering();
+			Device.Submit( clear );
+			BackendDevice.SetLayout( target.Depth, ImageLayout.DepthTarget );
+
+			var census = new DrawCensus();
+			backend.Census = census;
+			try { system.Render( world, view, target ); }
+			finally { backend.Census = null; }
+			Assert.IsTrue( census.Draws.Any( d => d.Path == DrawCensus.Path.BucketIds ), "the offset view must actually record the IDs pass" );
+
+			var depths = ReadBack( depth, BackendDevice.Unwrap( target.Depth ).Layout );
+			Assert.AreEqual( 0.75f, BitConverter.ToSingle( depths, (Width * (Height / 2) + Width / 4) * 4 ), "the other view's depth is untouched" );
+			Assert.AreEqual( 0f, BitConverter.ToSingle( depths, (Width - 1) * 4 ), "depth inside the offset view is still cleared" );
+		}
+		finally
+		{
+			Device.WaitIdle();
+			RenderHost.Current = previous;
+		}
+	}
+
 	/// <summary>
-	/// Forward over only the triangles that own a sample, for fragments a wall mostly hides: one of more triangles than a
-	/// compaction group scans at once (counted and copied in parts) and one of fewer (read once for its count and copy),
-	/// each drawn from its owned triangles alone, the classic pixels.
+	/// Forward over only the triangles that own a sample, for fragments a wall mostly hides. A single large fragment
+	/// exercises the ordinary compactor's chunked scan; both it and the small fragment must match the classic pixels.
 	/// </summary>
 	[TestMethod]
 	public void MostlyHiddenFragmentsCompactTheirOwnedTriangles()
@@ -280,6 +401,7 @@ public class GpuDrivenTests : RenderGpuTest
 	[TestMethod]
 	public void TheIdOutputIsLeftOutWhereTargetOneIsNotIds()
 	{
+		if ( !Device.ValidationEnabled ) Missing.Gpu( "The validation layer isn't installed: it checks the shader attachment interface" );
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDrivenMeshes = true, GpuDriven = true };
 		RequireGpuDrivenDepth( backend );
 
@@ -327,14 +449,17 @@ public class GpuDrivenTests : RenderGpuTest
 	/// serial recording does.
 	/// </summary>
 	[TestMethod]
-	public void AggregatesRecordFromParallelSegments()
+	[DataRow( false )]
+	[DataRow( true )]
+	public void AggregatesRecordFromParallelSegments( bool visibility )
 	{
 		// Every parallel frame draws none of the aggregates there, though the serial one does: not with the visibility pass
 		// off, nor on hardware, nor for fewer workers or a one-threaded rasterizer; not found yet (2026-11-30)
-		if ( Device.Adapter.Software ) Assert.Inconclusive( "Lavapipe: parallel recording with the visibility pass draws none of the aggregates (passes on hardware; cause not found)" );
+		if ( visibility && Device.Adapter.Name.Contains( "llvmpipe", StringComparison.OrdinalIgnoreCase ) )
+			Assert.Inconclusive( "Lavapipe: parallel recording with the visibility pass draws none of the aggregates (passes on hardware; cause not found)" );
 
 		// The meshes stay classic, for workers to record beside the aggregates' run
-		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true, GpuDrivenMeshes = false };
+		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = visibility, GpuDrivenMeshes = false };
 		RequireGpuDrivenDepth( backend );
 
 		var previousHost = RenderHost.Current;
@@ -398,6 +523,13 @@ public class GpuDrivenTests : RenderGpuTest
 			Assert.AreEqual( 0, Device.ValidationErrors, "no validation errors" );
 			Assert.IsTrue( workerMs > 0, "segments recorded on workers" );
 			Assert.AreEqual( 0, Different( serial.Pixels, parallel ), "parallel recording draws what serial recording does" );
+			if ( !visibility )
+			{
+				var counts = system.Stats.GpuCulling;
+				Assert.IsTrue( counts.Available, "received the parallel frames' delayed cull counters" );
+				Assert.IsTrue( counts.Draws > 0 && counts.DepthDraws > 0 && counts.ShadowDraws > 0,
+					$"GPU-driven aggregates survived forward, depth and shadow culls: {counts}" );
+			}
 		}
 		finally
 		{
@@ -1265,12 +1397,16 @@ public class GpuDrivenTests : RenderGpuTest
 	/// GPU-driven switches.
 	/// </summary>
 	[TestMethod]
-	public void RecordMemoGivesTheRecordsLookingUpDoes()
+	[DataRow( false, false )]
+	[DataRow( true, false )]
+	[DataRow( false, true )]
+	[DataRow( true, true )]
+	public void RecordMemoGivesTheRecordsLookingUpDoes( bool compact, bool surface )
 	{
 		// Views preparing their own batches, which the memo serves (resident lists are drawn from plans instead)
-		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenResident = false };
+		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenResident = false, GpuDrivenCompaction = compact };
 		RequireGpuDrivenDepth( backend );
-		RequireCountedDraws( backend );
+		if ( compact ) RequireCountedDraws( backend );
 
 		var previousHost = RenderHost.Current;
 		RenderHost.Current = new BackendRenderHost( backend );
@@ -1301,14 +1437,16 @@ public class GpuDrivenTests : RenderGpuTest
 			world.Add( twins[0] );
 			world.Add( twins[1] );
 
-			// A surface's aggregate too, where the engine's Slang and the rock's textures are built
 			var core = ContentFiles.FindGame().Roots.FirstOrDefault();
-			var slang = core is not null && File.Exists( Path.Combine( EngineFolders.NativeIn( Path.GetDirectoryName( core ) ), EngineFolders.Library( "slang" ) ) );
-			if ( slang ) backend.Surfaces.AddFolder( Path.GetFullPath( Path.Combine( core, "..", "..", "engine", "Launcher", "BorealisLab", "Surfaces" ) ) );
-			var color = slang ? backend.LoadTexture( Fixtures.Rope.Color ) : null;
-			var normal = slang ? backend.LoadTexture( Fixtures.Rope.Normal ) : null;
-			var rma = slang ? backend.LoadTexture( Fixtures.Rope.Rma ) : null;
-			using var rock = color is not null && normal is not null && rma is not null ? new Rock { Color = color, Normal = normal, Rma = rma, Tint = new Vector3( 1, 0.8f, 0.6f ) } : null;
+			if ( surface && (core is null || !File.Exists( Path.Combine( EngineFolders.NativeIn( Path.GetDirectoryName( core ) ), EngineFolders.Library( "slang" ) ) )) ) Missing.Content( "The engine's Slang isn't built" );
+			if ( surface ) backend.Surfaces.AddFolder( Path.GetFullPath( Path.Combine( core, "..", "..", "engine", "Launcher", "BorealisLab", "Surfaces" ) ) );
+			var rope = surface ? Fixtures.Rope : default;
+			if ( surface && (backend.Content.Find( rope.Color ) is null || backend.Content.Find( rope.Normal ) is null || backend.Content.Find( rope.Rma ) is null) )
+				Missing.Content( "The surface memo test's rope textures aren't built" );
+			var color = surface ? backend.LoadTexture( rope.Color ) : null;
+			var normal = surface ? backend.LoadTexture( rope.Normal ) : null;
+			var rma = surface ? backend.LoadTexture( rope.Rma ) : null;
+			using var rock = surface ? new Rock { Color = color, Normal = normal, Rma = rma, Tint = new Vector3( 1, 0.8f, 0.6f ) } : null;
 			if ( rock is not null )
 			{
 				var (mesh, fragments) = Boxes( backend, rock, 240 );
@@ -1355,9 +1493,9 @@ public class GpuDrivenTests : RenderGpuTest
 			}
 
 			Records( true );
-			var hits = backend.GpuDrivenRecordMemoHits;
 			last = Records( false );
-			hits = backend.GpuDrivenRecordMemoHits;
+			Assert.IsTrue( last.Length > 0, "the frame drew GPU-culled, even without compaction" );
+			var hits = backend.GpuDrivenRecordMemoHits;
 			var memoAgain = Records( true );
 			Assert.IsTrue( backend.GpuDrivenRecordMemoHits > hits, "a frame like the last takes its records from the memo" );
 			for ( int c = 0; c < memoAgain.Length; c++ ) CollectionAssert.AreEqual( last[c], memoAgain[c], $"nothing changed: call {c}'s records" );
@@ -1402,9 +1540,9 @@ public class GpuDrivenTests : RenderGpuTest
 			Same( "full vertices for depth", moves: false );
 			backend.PositionStreams = true;
 			backend.GpuDrivenVisibility = false;
-			Same( "no visibility" );
+			Same( "no visibility", moves: compact );
 			backend.GpuDrivenVisibility = true;
-			Same( "visibility again" );
+			Same( "visibility again", moves: compact );
 			// Splits only compiled variants' buckets: these are surfaces, so nothing moves, and the memo still matches
 			backend.GpuDrivenMaterialBuckets = true;
 			Same( "a bucket per material", moves: false );
@@ -2361,8 +2499,8 @@ public class GpuDrivenTests : RenderGpuTest
 	/// <summary>
 	/// Resident static overlays (<see cref="BackendDevice.GpuDrivenResidentOverlays"/>): coplanar overlapping overlays of two
 	/// materials in render orders 0 and 1, and one out of view, draw from lists culled on the GPU with their order kept, so the
-	/// same overlay wins each pixel as when the view prepares them; render order 2's overlay with object attributes, which
-	/// would draw after its order's call anyway, draws after its list; render order 3, which holds an overlay with two LODs,
+	/// same overlay wins each pixel as when the view prepares them. Empty attributes don't prevent residency; render order
+	/// 2's nonempty object bindings draw after its list. Render order 3, which holds an overlay with two LODs,
 	/// isn't listed and the view draws all of it; and a frame like the last makes no plan.
 	/// </summary>
 	[TestMethod]
@@ -2393,6 +2531,7 @@ public class GpuDrivenTests : RenderGpuTest
 				world.Add( overlay );
 				overlays.Add( overlay );
 			}
+			overlays[0].Attributes = backend.CreateParameters();
 
 			// Out of view, between the others in their order
 			world.Add( new MeshObject( meshes[1], new Transform( new Vector3( 0, 3000, 0 ) ) ) { LayerMatch = LayerMatch.StaticOverlay } );
@@ -2400,6 +2539,7 @@ public class GpuDrivenTests : RenderGpuTest
 			// Render order 2 holds one the GPU-driven path doesn't take, which draws after the list; render order 3 one with LODs,
 			// which isn't resident: the view draws that order itself
 			var attributes = backend.CreateParameters();
+			attributes.Set( "OverlayTestObjectBinding", true );
 			world.Add( new MeshObject( meshes[0], new Transform( new Vector3( 20, 60, 10 ) ) ) { LayerMatch = LayerMatch.StaticOverlay, RenderOrder = 2, Attributes = attributes } );
 			world.Add( new MeshObject( meshes[1], new Transform( new Vector3( -20, 60, 10 ) ) ) { LayerMatch = LayerMatch.StaticOverlay, RenderOrder = 2 } );
 			var draws = meshes[1].Draws.ToArray();
@@ -2434,8 +2574,9 @@ public class GpuDrivenTests : RenderGpuTest
 
 			var listed = aggregates.ResidentOverlays( system.MainPass );
 			CollectionAssert.AreEqual( new[] { 0, 1, 2 }, listed.Select( o => o.RenderOrder ).ToArray(), "render orders 0 to 2 are listed, 3 isn't" );
+			Assert.IsTrue( listed[0].Groups.Any( group => group.Members.Contains( overlays[0] ) ), "an empty attribute wrapper is resident" );
 			var orders = meshFeature.RunsFor( system.MainPass ).OverlayOrders;
-			CollectionAssert.AreEqual( new[] { 2, 3, 3 }, orders.ToArray(), "the view prepared render order 2's overlay with attributes and both of render order 3's" );
+			CollectionAssert.AreEqual( new[] { 2, 3, 3 }, orders.ToArray(), "the view prepared render order 2's overlay with nonempty bindings and both of render order 3's" );
 			Assert.AreEqual( 0, Different( own, resident ), "resident overlays draw what the view's own do" );
 
 			var builds = backend.GpuDrivenPlanBuilds;
@@ -2460,8 +2601,7 @@ public class GpuDrivenTests : RenderGpuTest
 	/// at partly covered edges too. The wall is red, so the cut-out's own colour marks the samples colour drew it at: in every
 	/// frame they're those its depth covers, and with ids those its ids own. One whose colour biases its depth
 	/// (<c>[DepthBias]</c>, which the prepass doesn't) keeps its authored depth test and draws the same colour with visibility
-	/// on and off, not nothing. Its depth-only bucket draws ids with its variant's pixel shader and has a pixel material record
-	/// for it (record 0 there read another material's words, which lost the device).
+	/// on and off, not nothing. The unbiased prepass cannot supply ownership for that cut-out, which draws whole in forward.
 	/// </summary>
 	[TestMethod]
 	[DataRow( 1, true, false )]
@@ -2550,7 +2690,7 @@ public class GpuDrivenTests : RenderGpuTest
 			int Unlike( SampleReadback.Sample[] a ) => Enumerable.Range( 0, a.Length ).Count( i => a[i].Depth != classic[i].Depth || a[i].R != classic[i].R || a[i].G != classic[i].G );
 			Assert.AreEqual( 0, Device.ValidationErrors, "no validation errors" );
 			Assert.IsFalse( coldIds, "the first frame with visibility draws no ids yet" );
-			Assert.IsTrue( drewIds && drewAgain, "the next frames draw ids" );
+			if ( !biased ) Assert.IsTrue( drewIds && drewAgain, "the next frames draw ids" );
 			// The cut-out's colour: neither the red wall nor the clear (as a sample nothing drew holds it)
 			var clear = classic.First( c => c.Depth == 0 );
 			bool CutoutColour( SampleReadback.Sample c ) => !(c.G < c.R * 0.05f) && !(c.R == clear.R && c.G == clear.G);
@@ -2559,7 +2699,11 @@ public class GpuDrivenTests : RenderGpuTest
 			Assert.IsTrue( drawn.Count > 1000, $"the cut-out's colour shows ({drawn.Count} samples)" );
 			foreach ( var (frame, name) in ((SampleReadback.Sample[], string)[])[(off, "visibility off"), (cold, "the first frame with visibility"), (ids, "a frame with ids"), (again, "the next")] )
 				Assert.IsTrue( Coloured( frame ).SetEquals( drawn ), $"{name} draws the cut-out's colour at the classic samples ({Coloured( frame ).Except( drawn ).Count()} more, {drawn.Except( Coloured( frame ) ).Count()} fewer)" );
-			if ( biased ) return;
+			if ( biased )
+			{
+				Assert.IsFalse( ids.Any( s => s.IdX != 0 ) || again.Any( s => s.IdX != 0 ), "a biased cut-out must not claim samples from its unbiased prepass" );
+				return;
+			}
 
 			Assert.AreEqual( 0, Unlike( off ), "GPU-driven without visibility draws the classic samples" );
 			Assert.AreEqual( 0, Unlike( cold ), "the first frame with visibility draws the classic samples" );
@@ -2987,7 +3131,6 @@ public class GpuDrivenTests : RenderGpuTest
 	{
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = false, GpuDrivenMeshes = true };
 		RequireGpuDrivenDepth( backend );
-		RequireCountedDraws( backend );
 
 		var previousHost = RenderHost.Current;
 		RenderHost.Current = new BackendRenderHost( backend );
@@ -4046,14 +4189,14 @@ public class GpuDrivenTests : RenderGpuTest
 			world.Lighting.AmbientColor = new Color( 0.12f, 0.15f, 0.2f, 1 );
 			world.Lighting.SunShadowCascades = 0;
 
-			// Six walls facing the camera, a fragment each of 72 x 36 quads (5,184 triangles), in one mesh
-			const int walls = 6, across = 72, up = 36;
+			// Eight walls cross the batching threshold; each has 72 x 36 quads (5,184 triangles), in one mesh.
+			const int walls = 8, across = 72, up = 36;
 			var vertices = new List<MeshVertex>();
 			var indices = new List<uint>();
 			var wallFragments = new AggregateObject.FragmentDraw[walls];
 			for ( int w = 0; w < walls; w++ )
 			{
-				var origin = new Vector3( 400 + (w % 2) * 300, (w / 2 - 1) * 260 - 110, -60 );
+				var origin = new Vector3( 400 + (w % 2) * 300, w / 2 * 230 - 450, -60 );
 				var (first, firstVertex) = (indices.Count, (uint)vertices.Count);
 				for ( int j = 0; j <= up; j++ )
 					for ( int i = 0; i <= across; i++ )

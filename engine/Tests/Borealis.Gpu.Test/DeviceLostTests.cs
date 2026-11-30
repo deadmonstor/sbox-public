@@ -64,8 +64,8 @@ public class DeviceLostTests : GpuTest
 	}
 
 	/// <summary>
-	/// Once the device is lost, it says why and what it was doing, waits and frames don't block, a submission throws a
-	/// device-lost error, and it still disposes.
+	/// Device loss stops ordinary waits and frames. WaitIdle rejects a host-only loss until the driver confirms it.
+	/// Submitting still reports device loss, and the device disposes.
 	/// </summary>
 	[TestMethod]
 	[Timeout( 30_000 )]
@@ -84,6 +84,11 @@ public class DeviceLostTests : GpuTest
 		Device.Wait( point );
 		Assert.IsTrue( Device.IsComplete( Device.LastSubmitted( QueueType.Graphics ) ) );
 		Device.BeginFrame();
+		var idle = Assert.ThrowsException<GpuException>( Device.WaitIdle );
+		Assert.IsTrue( idle.IsDeviceLost, idle.Message );
+
+		// The submitted work is already complete; simulate native loss confirmation without provoking a real GPU reset.
+		Device.MarkLost( "Confirmed on purpose", byDriver: true );
 		Device.WaitIdle();
 
 		var after = Device.BeginCommandList( QueueType.Graphics, "After the loss" );
@@ -194,19 +199,19 @@ public class DeviceLostTests : GpuTest
 	internal static bool SignalStall( Device device, (ulong Never, SyncPoint Stalled) stall ) => Signal( device, stall.Never, stall.Stalled );
 
 	/// <summary>
-	/// A replacement (<see cref="Device.Replace"/>) due while the GPU stops getting anywhere: the wait before the swap runs
-	/// into the host timeout, so nothing is swapped and no binding written. The texture keeps its image, the new image stays
-	/// waiting, and both are kept while the stalled work may still sample the old one.
+	/// A replacement can publish a separate descriptor version while a queue is stalled; it cannot free resources
+	/// captured by the old version until that queue completes.
 	/// </summary>
 	[TestMethod]
 	[Timeout( 60_000 )]
-	public void APendingReplacementWaitsThroughAHostTimeout()
+	public void APendingReplacementPublishesBeforeAStalledQueueFinishes()
 	{
 		var live = Device.CreateTexture( TextureInfo.Texture2D( 1, 1, Format.RGBA8Unorm, name: "Replaced" ) );
 		Device.WriteTexture( live, [255, 0, 0, 255] );
 		var image = Device.CreateTexture( TextureInfo.Texture2D( 2, 2, Format.RGBA8Unorm, name: "New" ) );
 		Device.WriteTexture( image, new byte[16] );
 		var oldImage = Device.Get( live ).Image;
+		var oldDescriptors = Device.Bindless.Set;
 		var buffer = Device.CreateBuffer( new BufferInfo { Size = 256, Usage = BufferUsage.Storage, Name = "Used by the stalled list" } );
 
 		Device.HangSeconds = 1;
@@ -218,15 +223,16 @@ public class DeviceLostTests : GpuTest
 		{
 			Device.Replace( live, image );
 
-			// The replacement is due: its wait for the GPU times out
 			Device.BeginFrame();
-			Assert.IsTrue( Device.IsHung );
-			Assert.AreEqual( 0, Device.ReplacementWaits, "the wait didn't see the GPU finish" );
-			Assert.AreEqual( 0, Device.TexturesReplaced );
-			Assert.IsTrue( Device.IsReplacing( live ), "the replacement is still waiting" );
-			Assert.AreEqual( oldImage, Device.Get( live ).Image, "the texture keeps its image" );
-			Assert.AreEqual( 1, Device.InfoOf( live ).Width );
-			Assert.IsTrue( Device.IsAlive( image ), "the new image is kept" );
+			Assert.IsFalse( Device.IsHung, "publication did not wait for the stalled queue" );
+			Assert.AreEqual( 0, Device.ReplacementWaits );
+			Assert.AreEqual( 1, Device.TexturesReplaced );
+			Assert.IsFalse( Device.IsReplacing( live ) );
+			Assert.AreNotEqual( oldImage, Device.Get( live ).Image );
+			Assert.AreNotEqual( oldDescriptors, Device.Bindless.Set );
+			Assert.AreEqual( 2, Device.InfoOf( live ).Width );
+			Assert.IsFalse( Device.IsAlive( image ), "the old backing's handle retired" );
+			Assert.IsTrue( Device.RetiringBytes > 0, "the old backing still waits for completion" );
 		}
 		finally
 		{
@@ -235,10 +241,10 @@ public class DeviceLostTests : GpuTest
 
 		Assert.IsTrue( finished, "the stalled list finished once signalled" );
 		for ( int i = 0; i < Device.FramesInFlight; i++ ) Device.BeginFrame();
-		Assert.AreEqual( oldImage, Device.Get( live ).Image, "nothing is swapped on a lost device" );
+		Assert.AreEqual( 2, Device.InfoOf( live ).Width );
 
 		var errors = TakeValidationErrors();
-		CollectionAssert.AreEqual( new[] { "Borealis.Gpu.DeviceLost" }, errors, string.Join( ", ", errors ) );
+		CollectionAssert.AreEqual( Array.Empty<string>(), errors, string.Join( ", ", errors ) );
 	}
 
 	/// <summary>

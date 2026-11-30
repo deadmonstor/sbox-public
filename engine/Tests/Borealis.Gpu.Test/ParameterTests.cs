@@ -6,8 +6,7 @@ using System.Threading.Tasks;
 namespace BorealisGpuTests;
 
 /// <summary>
-/// Shader parameters on Borealis.Gpu (<see cref="BackendParameters"/>), which recording threads read without a lock while
-/// they're written.
+/// Shader parameters on Borealis.Gpu (<see cref="BackendParameters"/>), which recording threads can read while they're written.
 /// </summary>
 [TestClass]
 public class ParameterTests
@@ -131,6 +130,28 @@ public class ParameterTests
 		Assert.AreEqual( false, parameters.Get( flag ) );
 		Assert.AreEqual( 0, parameters.GetCombo( count ) );
 		Assert.AreEqual( 0, allocated, $"setting changed values every frame allocated {allocated} B" );
+	}
+
+	[TestMethod]
+	public void SharedReadsRetainTheirSnapshotsAcrossUpdatesAndClears()
+	{
+		var parameters = new BackendParameters();
+		var name = new StringToken( "g_matView" );
+		var initial = Matrix.CreateTranslation( new Vector3( 1, 2, 3 ) );
+		parameters.Set( name, initial );
+		var first = parameters.Get( name );
+		Assert.AreSame( first, parameters.Get( name ), "unchanged reads share the published box" );
+
+		var next = Matrix.CreateScale( 2 );
+		parameters.Set( name, next );
+		var second = parameters.Get( name );
+		Assert.AreEqual( next, second );
+
+		parameters.Clear();
+		parameters.Set( name, Matrix.Identity );
+		Assert.AreEqual( Matrix.Identity, parameters.Get( name ) );
+		Assert.AreEqual( initial, first, "a reader may outlive subsequent writes" );
+		Assert.AreEqual( next, second, "clearing and reusing the slot cannot change a published box" );
 	}
 
 	/// <summary>

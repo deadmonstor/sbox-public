@@ -67,7 +67,7 @@ public class SoundResourceTests
 		// 48 kHz Opus, stereo
 		var info = 48000u | (4u << 16) | (2u << 24);
 		var samples = new byte[] { 1, 2, 3, 4, 5, 6, 7 };
-		var sound = SoundResource.Read( Make( 5, info, 100, 4800, 0.1f, [9, 8], [0, 0, 7, 4800, 7], 4000, samples ) );
+		var sound = SoundResource.Read( Make( 5, info, 100, 4800, 0.1f, [9, 8], [0, 0, 5, 3840, 7, 5760], 4000, samples ) );
 
 		Assert.AreEqual( 5, sound.Version );
 		Assert.AreEqual( 48000, sound.Rate );
@@ -78,9 +78,17 @@ public class SoundResourceTests
 		Assert.AreEqual( 4800, sound.SampleCount );
 		Assert.AreEqual( 0.1f, sound.Duration );
 		CollectionAssert.AreEqual( new byte[] { 9, 8 }, sound.WaveHeader );
-		CollectionAssert.AreEqual( new uint[] { 0, 0, 7, 4800, 7 }, sound.SeekTable );
+		CollectionAssert.AreEqual( new uint[] { 0, 0, 5, 3840, 7, 5760 }, sound.SeekTable );
 		CollectionAssert.AreEqual( samples, sound.Samples.ToArray() );
 		Assert.AreEqual( 4, sound.SampleFrameSize );
+	}
+
+	[TestMethod]
+	public void OpusSeekTerminatorMustCoverPlayback()
+	{
+		const uint info = 48000u | (4u << 16) | (2u << 24);
+		var data = Make( 5, info, -1, 4800, 0.1f, [], [0, 0, 7, 3840], 0, new byte[7] );
+		Assert.ThrowsException<InvalidDataException>( () => SoundResource.Read( data ) );
 	}
 
 	/// <summary>Version 3's bit-packed info: type 2 bits, bits 5, channels 2, sample size 3, format 2, rate 17.</summary>

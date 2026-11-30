@@ -152,6 +152,7 @@ public class EntityLumpTests
 		w.Write( blob.Length );
 		w.Write( packedMain );
 		w.Write( after );
+		w.Write( 0xFFEEDD00u ); // outer blob-stream trailer
 		return ((MemoryStream)w.BaseStream).ToArray();
 	}
 

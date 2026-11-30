@@ -90,6 +90,45 @@ public class PngTextureTests
 		}
 	}
 
+	[TestMethod]
+	public void PngTextureKeepsOnlyRequestedMips()
+	{
+		const int size = 257, vtex = 28, headerSize = vtex + 40;
+		var pixels = new byte[size * size * 4];
+		new Random( 1 ).NextBytes( pixels );
+		var png = Encode( size, size, 6, 8, pixels, interlaced: false );
+		var file = new byte[headerSize + png.Length];
+
+		// Resource header and a single DATA block with one listed mip (generate the full chain).
+		BinaryPrimitives.WriteInt32LittleEndian( file, headerSize );
+		BinaryPrimitives.WriteUInt16LittleEndian( file.AsSpan( 4 ), 12 );
+		BinaryPrimitives.WriteInt32LittleEndian( file.AsSpan( 8 ), 8 );
+		BinaryPrimitives.WriteInt32LittleEndian( file.AsSpan( 12 ), 1 );
+		"DATA"u8.CopyTo( file.AsSpan( 16 ) );
+		BinaryPrimitives.WriteInt32LittleEndian( file.AsSpan( 20 ), vtex - 20 );
+		BinaryPrimitives.WriteInt32LittleEndian( file.AsSpan( 24 ), headerSize - vtex );
+		BinaryPrimitives.WriteUInt16LittleEndian( file.AsSpan( vtex ), 1 );
+		BinaryPrimitives.WriteUInt16LittleEndian( file.AsSpan( vtex + 20 ), size );
+		BinaryPrimitives.WriteUInt16LittleEndian( file.AsSpan( vtex + 22 ), size );
+		BinaryPrimitives.WriteUInt16LittleEndian( file.AsSpan( vtex + 24 ), 1 );
+		file[vtex + 26] = 16;
+		file[vtex + 27] = 1;
+		png.CopyTo( file, headerSize );
+
+		var full = TextureFile.Read( file, 0 );
+		Assert.AreEqual( 0, full.TopMip );
+		Assert.AreEqual( 9, full.Mips );
+		Assert.AreEqual( 2, full.TailTop );
+		foreach ( var (request, top) in new[] { (TextureFile.Tail, full.TailTop), (4, 4) } )
+		{
+			var read = TextureFile.Read( file, request );
+			Assert.AreEqual( top, read.TopMip );
+			Assert.AreEqual( (full.Width, full.Height, full.Mips, full.TailTop), (read.Width, read.Height, read.Mips, read.TailTop) );
+			for ( int mip = 0; mip < top; mip++ ) Assert.IsNull( read.MipData[mip], $"mip {mip} is not resident" );
+			for ( int mip = top; mip < full.Mips; mip++ ) CollectionAssert.AreEqual( full.MipData[mip], read.MipData[mip], $"mip {mip}" );
+		}
+	}
+
 	/// <summary>Palettes with transparency at 4 bits, 16-bit grey with alpha, and interlaced images decode as their pixels.</summary>
 	[TestMethod]
 	public void PngColourTypesDecode()
@@ -111,7 +150,7 @@ public class PngTextureTests
 		}
 
 		var paletted = Encode( width, height, 3, 4, indices, interlaced: false, palette, alphas );
-		CollectionAssert.AreEqual( expected, Png.Decode( paletted ).Rgba, "4-bit palette" );
+		CollectionAssert.AreEqual( expected, Png.Decode( paletted, width, height ), "4-bit palette" );
 
 		// 16-bit grey and alpha: the high bytes
 		var grey = new byte[width * height * 4];
@@ -122,13 +161,16 @@ public class PngTextureTests
 			expected[i * 4 + 3] = grey[i * 4 + 2];
 		}
 
-		CollectionAssert.AreEqual( expected, Png.Decode( Encode( width, height, 4, 16, grey, interlaced: false ) ).Rgba, "16-bit grey and alpha" );
+		CollectionAssert.AreEqual( expected, Png.Decode( Encode( width, height, 4, 16, grey, interlaced: false ), width, height ), "16-bit grey and alpha" );
 
 		// RGBA, interlaced
 		var rgba = new byte[width * height * 4];
 		random.NextBytes( rgba );
-		CollectionAssert.AreEqual( rgba, Png.Decode( Encode( width, height, 6, 8, rgba, interlaced: true ) ).Rgba, "interlaced" );
-		CollectionAssert.AreEqual( rgba, Png.Decode( Encode( width, height, 6, 8, rgba, interlaced: false ) ).Rgba, "filtered" );
+		var interlaced = Encode( width, height, 6, 8, rgba, interlaced: true );
+		Span<byte> stackPng = stackalloc byte[interlaced.Length];
+		interlaced.AsSpan().CopyTo( stackPng );
+		CollectionAssert.AreEqual( rgba, Png.Decode( stackPng, width, height ), "interlaced from stack memory" );
+		CollectionAssert.AreEqual( rgba, Png.Decode( Encode( width, height, 6, 8, rgba, interlaced: false ), width, height ), "filtered" );
 	}
 
 	/// <summary>
@@ -199,10 +241,12 @@ public class PngTextureTests
 		if ( palette is not null ) Chunk( png, "PLTE", palette );
 		if ( alphas is not null ) Chunk( png, "tRNS", alphas );
 
-		// Two data chunks, as encoders split them
+		// Split the zlib header and trailer across chunks, including an empty IDAT.
 		var data = compressed.ToArray();
-		Chunk( png, "IDAT", data[..(data.Length / 2)] );
-		Chunk( png, "IDAT", data[(data.Length / 2)..] );
+		Chunk( png, "IDAT", data[..1] );
+		Chunk( png, "IDAT", [] );
+		Chunk( png, "IDAT", data[1..^1] );
+		Chunk( png, "IDAT", data[^1..] );
 		Chunk( png, "IEND", [] );
 		return png.ToArray();
 	}

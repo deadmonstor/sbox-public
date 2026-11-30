@@ -54,6 +54,54 @@ public class ContentFilesTests
 		}
 	}
 
+	[TestMethod]
+	public void LooseLookupDoesNotFollowLinkedDirectoriesOutsideItsRoot()
+	{
+		var folder = Path.Combine( Path.GetTempPath(), $"borealis-links-{Guid.NewGuid():N}" );
+		var root = Path.Combine( folder, "root" );
+		var outside = Path.Combine( folder, "outside" );
+		var link = Path.Combine( root, "link" );
+		var inside = Path.Combine( root, "inside" );
+		var inRootLink = Path.Combine( root, "internal-link" );
+		Directory.CreateDirectory( root );
+		Directory.CreateDirectory( outside );
+		Directory.CreateDirectory( inside );
+		try
+		{
+			try
+			{
+				Directory.CreateSymbolicLink( link, outside );
+				Directory.CreateSymbolicLink( inRootLink, inside );
+			}
+			catch ( Exception e ) when ( e is UnauthorizedAccessException or IOException or PlatformNotSupportedException )
+			{
+				Assert.Inconclusive( $"Cannot create a test directory link: {e.Message}" );
+			}
+
+			var compiled = Path.Combine( outside, "sample.vmat_c" );
+			var source = Path.Combine( outside, "sample.shader" );
+			File.WriteAllText( compiled, "compiled" );
+			File.WriteAllText( source, "source" );
+			var files = new ContentFiles( root );
+			files.AddFallback( root );
+			Assert.IsNull( files.Find( "link/sample.vmat" ) );
+			Assert.IsNull( files.FindSource( "link/sample.shader" ) );
+			var contained = Path.Combine( inside, "sample.vmat_c" );
+			File.WriteAllText( contained, "inside" );
+			Assert.AreEqual( contained, files.Find( "internal-link/sample.vmat" ), "a link entirely within the configured root is allowed" );
+			files.Resolve = _ => compiled;
+			files.ResolveSource = _ => source;
+			Assert.AreEqual( compiled, files.Find( "link/sample.vmat" ), "the trusted physical resolver may open its own path" );
+			Assert.AreEqual( source, files.FindSource( "link/sample.shader" ) );
+		}
+		finally
+		{
+			if ( Directory.Exists( link ) ) Directory.Delete( link );
+			if ( Directory.Exists( inRootLink ) ) Directory.Delete( inRootLink );
+			Directory.Delete( folder, true );
+		}
+	}
+
 	/// <summary>
 	/// Fallback folders (the rest of the engine's GAME search path: the menu's compiled files) are searched last: a folder
 	/// or a package's file the resolver finds wins over them, and what only they have is found there.

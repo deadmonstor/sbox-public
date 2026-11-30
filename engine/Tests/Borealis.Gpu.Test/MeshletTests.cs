@@ -189,20 +189,43 @@ public class MeshletTests
 
 		var set = MeshletBuilder.Build( indices, Position, 0, MeshletConfig.Default );
 		var corners = set.Corners();
-		var span = (int)corners.Span;
-		Assert.AreEqual( span + 1 + set.Triangles, corners.Words.Length );
-		Assert.AreEqual( 0u, corners.Words[0] );
-		Assert.AreEqual( (uint)set.Triangles, corners.Words[span] );
+		Assert.IsNotNull( corners );
+		Assert.IsFalse( corners.Sparse, "the dense grid should use direct indexing" );
+		CheckCornerTable( set, corners );
+	}
+
+	static void CheckCornerTable( MeshletSet set, MeshletCorners corners )
+	{
+		var keyCount = corners.Sparse ? (int)corners.Words[0] : (int)corners.Span;
+		var keys = corners.Sparse ? corners.Words.AsSpan( 1, keyCount ) : Span<uint>.Empty;
+		var offsetsAt = corners.Sparse ? 1 + keyCount : 0;
+		var offsets = corners.Words.AsSpan( offsetsAt, keyCount + 1 );
+		var trianglesAt = offsetsAt + keyCount + 1;
+		Assert.AreEqual( trianglesAt + set.Triangles, corners.Words.Length );
+		Assert.AreEqual( 0u, offsets[0] );
+		Assert.AreEqual( (uint)set.Triangles, offsets[^1] );
+
+		if ( corners.Sparse )
+		{
+			Assert.AreEqual( corners.Low, keys[0] );
+			Assert.AreEqual( corners.Span, keys[^1] - corners.Low + 1 );
+		}
 
 		var seen = new bool[set.Triangles];
-		for ( int v = 0; v < span; v++ )
+		for ( int v = 0; v < keyCount; v++ )
 		{
-			Assert.IsTrue( corners.Words[v] <= corners.Words[v + 1] );
-			var last = -1;
-			for ( var k = corners.Words[v]; k < corners.Words[v + 1]; k++ )
+			var firstCorner = corners.Sparse ? keys[v] : corners.Low + (uint)v;
+			Assert.IsTrue( offsets[v] <= offsets[v + 1] );
+			if ( corners.Sparse )
 			{
-				var t = (int)corners.Words[span + 1 + k];
-				Assert.AreEqual( corners.Low + (uint)v, set.Indices[t * 3], $"triangle {t} is under {corners.Low + v}" );
+				Assert.IsTrue( v == 0 || keys[v - 1] < firstCorner );
+				Assert.IsTrue( offsets[v] < offsets[v + 1], "sparse keys name nonempty runs" );
+			}
+			var last = -1;
+			for ( var k = offsets[v]; k < offsets[v + 1]; k++ )
+			{
+				var t = (int)corners.Words[trianglesAt + k];
+				Assert.AreEqual( firstCorner, set.Indices[t * 3], $"triangle {t} is under {firstCorner}" );
 				Assert.IsTrue( t > last, "a run's triangles are in meshlet order" );
 				Assert.IsFalse( seen[t] );
 				seen[t] = true;
@@ -211,6 +234,20 @@ public class MeshletTests
 		}
 
 		Assert.IsTrue( seen.All( s => s ), "every triangle is under its first corner" );
+	}
+
+	[TestMethod]
+	public void SparseCornerTableKeepsBoundsAndTriangleOrder()
+	{
+		const uint far = 10_000_000;
+		var set = new MeshletSet( [far, 5, 6, 4, 5, 6, far, 7, 8, 4, 7, 8, 50, 5, 6], [] );
+		var table = set.Corners( 13 );
+		Assert.IsNotNull( table );
+		Assert.IsTrue( table.Sparse );
+		Assert.AreEqual( 4u, table.Low );
+		Assert.AreEqual( far - 4 + 1, table.Span );
+		CollectionAssert.AreEqual( new uint[] { 3, 4, 50, far, 0, 2, 3, 5, 1, 3, 4, 0, 2 }, table.Words );
+		Assert.IsNull( set.Corners( 12 ) );
 	}
 
 	/// <summary>meshoptimizer is built without its asserts: a call it would assert on throws here instead of reaching it.</summary>
@@ -292,7 +329,11 @@ public class MeshletTests
 				{
 					var level = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>( levels.Buffers[k].Data ).ToArray();
 					var own = levels.Buffers[k].Meshlets.Find( 0, level.Length, cooked.VertexBuffers[vbIndex], baseVertex );
-					Assert.IsTrue( MeshletSet.FromCooked( level, own.Span, config ) is { InPlace: true } levelSet && levelSet.Corners() is { } levelCorners && levelCorners.Words.Length == levelCorners.Span + 1 + levelSet.Triangles, "each level's meshlets cover it, taken as they are, with a first-corner table" );
+					var levelSet = MeshletSet.FromCooked( level, own.Span, config );
+					Assert.IsTrue( levelSet is { InPlace: true }, "each level's meshlets cover it and are taken as they are" );
+					var levelCorners = levelSet.Corners();
+					Assert.IsNotNull( levelCorners, "each level has a first-corner table" );
+					CheckCornerTable( levelSet, levelCorners );
 				}
 
 				levelCount += levels.Buffers.Count;
@@ -337,7 +378,7 @@ public class MeshletTests
 			Assert.IsNull( version1[b]?.Lods, "and no levels" );
 		}
 
-		block[4] = 3;
+		BitConverter.TryWriteBytes( block.AsSpan( 4 ), Borealis.Source2.Models.CookedMeshlets.Version + 1 );
 		Assert.IsNull( Borealis.Source2.Models.CookedMeshlets.Read( block, read.VertexBuffers.ToArray(), read.IndexBuffers.ToArray() ), "another version is left to the load" );
 	}
 

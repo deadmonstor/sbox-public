@@ -16,9 +16,11 @@ public class FrameBufferCopyTests : RenderGpuTest
 	const int Width = 64, Height = 32;
 
 	[TestMethod]
-	public void CopyHoldsTheTargetAndIsReadable()
+	[DataRow( true )]
+	[DataRow( false )]
+	public void CopyHoldsTheTargetAndIsReadable( bool blur )
 	{
-		using var backend = new BackendDevice( Device );
+		using var backend = new BackendDevice( Device ) { FrameBufferCopyMips = blur };
 		var previousHost = RenderHost.Current;
 		RenderHost.Current = new BackendRenderHost( backend );
 		try
@@ -44,6 +46,17 @@ public class FrameBufferCopyTests : RenderGpuTest
 			context.BeginFrameBufferReads( copy, new Rect( 0, 0, Width, Height ) );
 			context.CopyFrameBuffer();
 			var layout = context.LayoutOf( (BackendTexture)copy );
+			var fullMips = blur && Device.SupportsBlitInto( Format.RGBA16Float );
+			var name = new StringToken( "FrameBufferCopyTexture" );
+			var parameters = (BackendParameters)context.Attributes;
+			Assert.AreEqual( fullMips, context.HasCopiedFrameBuffer, "only a complete chain may be reused as history" );
+			if ( fullMips ) Assert.AreSame( copy, parameters.Get( name ) );
+			else Assert.AreEqual( 0, ((TextureMip)parameters.Get( name )).Mip );
+			context.EndFrameBufferReads();
+			context.BeginFrameBufferReads( copy, new Rect( 0, 0, Width, Height ), madeBefore: true );
+			context.CopyFrameBuffer();
+			if ( fullMips ) Assert.AreSame( copy, parameters.Get( name ) );
+			else Assert.AreEqual( 0, ((TextureMip)parameters.Get( name )).Mip, "later segments also bind only the valid mip" );
 			context.EndFrameBufferReads();
 			context.Submit();
 			Device.WaitIdle();
@@ -55,8 +68,11 @@ public class FrameBufferCopyTests : RenderGpuTest
 			Assert.AreEqual( 0.5f, (float)BitConverter.ToHalf( texels, 2 ), "green copied" );
 
 			// The blurred mips refraction reads, made from it: a flat colour stays that colour
-			var mip = ReadMip( handle, 3 );
-			Assert.AreEqual( 0.5f, (float)BitConverter.ToHalf( mip, 2 ), 0.01f, "mip 3 made from the copy" );
+			if ( fullMips )
+			{
+				var mip = ReadMip( handle, 3 );
+				Assert.AreEqual( 0.5f, (float)BitConverter.ToHalf( mip, 2 ), 0.01f, "mip 3 made from the copy" );
+			}
 			BackendDevice.SetLayout( copy, ImageLayout.CopySource );
 		}
 		finally

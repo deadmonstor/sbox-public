@@ -257,6 +257,27 @@ public class ShaderFileTests
 
 		Assert.IsTrue( pixel.HasCombo( forward ) && pixel.HasCombo( complexity ) && pixel.HasCombo( format ) );
 	}
+
+	[TestMethod]
+	public void SharedMaterialConstantsMustBeCoveredByTheWritingStage()
+	{
+		const int set = ShaderAbi.VertexSet;
+		var binding = ShaderAbi.ConstantBuffer( 0 );
+		var shader = ShaderFile.FromModule( "shared_globals.shader", [], [], [] );
+		ShaderStage Stage( ShaderProgramType type, int size, params (ShaderVariable, int)[] members ) =>
+			new( null, shader, new ModuleStage { Type = type, Globals = (set, binding, size), GlobalMembers = members }, null );
+		static ShaderVariable Constant( string name, VariableType type = VariableType.Float ) =>
+			new() { Name = name, Type = type, FloatDefault = [0, 0, 0, 0], IntDefault = [0, 0, 0, 0] };
+
+		var writer = Stage( ShaderProgramType.Vertex, 32, (Constant( "Extra" ), 16), (Constant( "Shared" ), 0) );
+		var subset = Stage( ShaderProgramType.Pixel, 16, (Constant( "Shared" ), 0) );
+		Assert.IsTrue( writer.CoversMaterialConstants( subset, set, binding ), "a consumer can read a subset of the bound buffer" );
+		Assert.IsFalse( subset.CoversMaterialConstants( writer, set, binding ), "the binder does not union the ranges" );
+		Assert.IsFalse( writer.CoversMaterialConstants( Stage( ShaderProgramType.Pixel, 48, (Constant( "Shared" ), 0) ), set, binding ), "larger range" );
+		Assert.IsFalse( writer.CoversMaterialConstants( Stage( ShaderProgramType.Pixel, 32, (Constant( "Shared" ), 4) ), set, binding ), "different offset" );
+		Assert.IsFalse( writer.CoversMaterialConstants( Stage( ShaderProgramType.Pixel, 32, (Constant( "Shared", VariableType.Int ), 0) ), set, binding ), "same width, different type" );
+		Assert.IsFalse( writer.CoversMaterialConstants( Stage( ShaderProgramType.Pixel, 32, (Constant( "Other" ), 0) ), set, binding ), "same layout, different value" );
+	}
 }
 
 /// <summary>
@@ -1111,6 +1132,63 @@ public class ShaderDrawTests : GpuTest
 		{
 			System.IO.Directory.Delete( folder, true );
 		}
+	}
+
+	[TestMethod]
+	public void RetiredShaderGenerationKeepsModulesUntilItsQueuedPipelineFinishes()
+	{
+		using var library = new ShaderLibrary( Device, new ContentFiles() );
+		using var stream = typeof( BorealisGpuSample.SampleScene ).Assembly.GetManifestResourceStream( "triangle.vs.spv" );
+		var spirv = new byte[stream.Length];
+		stream.ReadExactly( spirv );
+		var bytecode = ShaderBytecode.FromModule( new ModuleStage { Type = ShaderProgramType.Vertex, Spirv = spirv } );
+		Device.HoldBuilders = true;
+		PipelineHandle pipeline;
+		ShaderHandle module;
+		WeakReference<ShaderFile> formerOwner;
+		bool drained;
+		try
+		{
+			Device.SkipDrawsUntilReady = true;
+			(pipeline, module, formerOwner) = QueueRetiringShader( Device, library, bytecode );
+			GC.Collect();
+			Assert.IsTrue( OwnerAlive( formerOwner ), "the queued handle keeps the source owner alive" );
+			library.CollectRetiredShaderModules();
+			Assert.IsTrue( Device.Shaders.IsAlive( module.Index, module.Generation ), "a queued pipeline still needs its module" );
+		}
+		finally
+		{
+			Device.HoldBuilders = false;
+			drained = Device.WaitForPendingPipelines( TimeSpan.FromSeconds( 5 ) );
+		}
+
+		Assert.IsTrue( drained );
+		Assert.IsTrue( Device.IsReady( pipeline ), Device.GetPipelineFailure( pipeline )?.Message );
+		GC.Collect();
+		Assert.IsFalse( OwnerAlive( formerOwner ), "the cache does not retain a completed pipeline's source owner" );
+		library.CollectRetiredShaderModules();
+		Assert.IsTrue( System.Threading.SpinWait.SpinUntil( () => !Device.Shaders.IsAlive( module.Index, module.Generation ), TimeSpan.FromSeconds( 3 ) ) );
+		Assert.IsTrue( Device.IsReady( pipeline ), "the built pipeline outlives its shader module" );
+		Device.Destroy( pipeline );
+	}
+
+	[System.Runtime.CompilerServices.MethodImpl( System.Runtime.CompilerServices.MethodImplOptions.NoInlining )]
+	static bool OwnerAlive( WeakReference<ShaderFile> weak ) => weak.TryGetTarget( out _ );
+
+	[System.Runtime.CompilerServices.MethodImpl( System.Runtime.CompilerServices.MethodImplOptions.NoInlining )]
+	static (PipelineHandle Pipeline, ShaderHandle Handle, WeakReference<ShaderFile> Owner) QueueRetiringShader( Device device, ShaderLibrary library, ShaderBytecode bytecode )
+	{
+		var owner = ShaderFile.FromModule( "retiring.shader", [], [], [] );
+		var module = library.Module( bytecode, owner.Name, owner );
+		var pipeline = device.CreateGraphicsPipeline( new GraphicsPipelineInfo
+		{
+			VertexShader = module,
+			VertexEntry = "MainVs",
+			Topology = PrimitiveTopology.TriangleList,
+			ColorFormats = [Format.RGBA8Unorm],
+			SkipUntilReady = true,
+		} );
+		return (pipeline, new ShaderHandle( module.Index, module.Generation ), new( owner ));
 	}
 
 	/// <summary>A compiled vfx shader: the test content's unlit (the game's own may be a Slang compile).</summary>

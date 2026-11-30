@@ -234,6 +234,7 @@ public class EnvironmentTests
 		world.FogVolumes.Add( new FogVolume { Bounds = new BBox( new Vector3( -4000 ), new Vector3( 4000 ) ), Strength = 0.15f, Exponent = 1 } );
 		world.Lighting.VolumetricFog.Enabled = true;
 		world.Lighting.VolumetricFog.Scattering = 1;
+		world.Lighting.VolumetricFog.DrawDistance = 1000;
 		using var target = ViewTarget.Create( new Vector2Int( 64, 64 ) );
 		using var system = new RenderSystem();
 
@@ -264,6 +265,39 @@ public class EnvironmentTests
 		}
 	}
 
+	[TestMethod]
+	public void VolumetricFogDiscardsHistoryAcrossAWorldSwitchOrCameraCut()
+	{
+		var world = new RenderWorld();
+		world.FogVolumes.Add( new FogVolume { Bounds = new BBox( new Vector3( -4000 ), new Vector3( 4000 ) ), Strength = 0.15f, Exponent = 1 } );
+		world.Lighting.VolumetricFog.Enabled = true;
+		world.Lighting.VolumetricFog.Scattering = 1;
+		world.Lighting.VolumetricFog.DrawDistance = 1000;
+		var view = TestScenes.LookingDownX();
+		using var target = ViewTarget.Create( new Vector2Int( 64, 64 ) );
+		using var system = new RenderSystem();
+
+		void Integrate()
+		{
+			RenderHost.Current.NextFrame();
+			system.Render( world, view, target );
+			Assert.AreNotSame( VolumetricFog.OpaqueBlack, system.Fog.FogVolumeTexture );
+		}
+
+		Integrate();
+		view.Position += Vector3.Forward;
+		system.Fog.MatchHistory( world, view );
+		Assert.AreNotSame( VolumetricFog.OpaqueBlack, system.Fog.FogVolumeTexture, "continuous movement reprojects the previous volume" );
+
+		view.Position += Vector3.Forward * 300;
+		system.Fog.MatchHistory( world, view );
+		Assert.AreSame( VolumetricFog.OpaqueBlack, system.Fog.FogVolumeTexture, "a cut never displays the previous volume" );
+
+		Integrate();
+		system.Fog.MatchHistory( new RenderWorld(), view );
+		Assert.AreSame( VolumetricFog.OpaqueBlack, system.Fog.FogVolumeTexture, "even an identical pose cannot share fog across worlds" );
+	}
+
 	/// <summary>
 	/// The fog's froxels follow the host's (the fog quality's <c>volume_fog_*</c>): native's defaults, then High's, then Low's
 	/// with its width rounded down to whole thread groups, each made at that size (a frame to start scattering again, as
@@ -276,6 +310,7 @@ public class EnvironmentTests
 		world.FogVolumes.Add( new FogVolume { Bounds = new BBox( new Vector3( -4000 ), new Vector3( 4000 ) ), Strength = 0.15f, Exponent = 1 } );
 		world.Lighting.VolumetricFog.Enabled = true;
 		world.Lighting.VolumetricFog.Scattering = 1;
+		world.Lighting.VolumetricFog.DrawDistance = 1000;
 		using var target = ViewTarget.Create( new Vector2Int( 64, 64 ) );
 		using var system = new RenderSystem();
 
@@ -314,10 +349,8 @@ public class EnvironmentTests
 
 	/// <summary>
 	/// A fog with nothing to scatter (no volumes, or no scattering) stops: views read opaque black, and its history is
-	/// dropped. Back within <see cref="VolumetricFog.IdleFramesBeforeRelease"/> frames it keeps its volumes, cleared before
-	/// they're read again (the integrated fog to opaque black, alpha 1, no extinction); idle that long it lets them go and
-	/// makes them again on return, at the host's size then. Its first frame scatters with the settings' anisotropy and
-	/// scattering.
+	/// dropped. Back within <see cref="VolumetricFog.IdleFramesBeforeRelease"/> frames it keeps its allocations, but does
+	/// not sample them until a new integration. Idle that long, it lets them go and makes them again at the host's size.
 	/// </summary>
 	[TestMethod]
 	public void IdleVolumetricFogDropsItsHistoryThenItsVolumes()
@@ -329,8 +362,10 @@ public class EnvironmentTests
 		settings.Enabled = true;
 		settings.Scattering = 1;
 		settings.Anisotropy = -0.4f;
+		settings.DrawDistance = 1000;
 		using var target = ViewTarget.Create( new Vector2Int( 64, 64 ) );
 		using var system = new RenderSystem();
+		var view = TestScenes.LookingDownX();
 		var device = HeadlessRenderHost.Headless;
 		var fog = system.Fog;
 		var cleared = new List<(GpuTexture Texture, Color Color)>();
@@ -343,21 +378,21 @@ public class EnvironmentTests
 			{
 				using var frame = device.Capture();
 				RenderHost.Current.NextFrame();
-				system.Render( world, TestScenes.LookingDownX(), target );
+				system.Render( world, view, target );
 				dispatches += frame.Commands.Count( c => c.Op == Headless.GpuOp.Dispatch && c.In( "VolumetricFog" ) );
 			}
 
 			return dispatches;
 		}
 
-		// Its volumes cleared since the last look: the integrated fog to opaque black, the rest to nothing
-		void ClearedForUse( string when )
+		void StartsWithoutHistory( string when )
 		{
-			var clears = cleared.Where( c => c.Texture is Headless.HeadlessTexture { Name: var name } && name.Contains( "fog_rt" ) ).ToList();
+			var bound = ((Headless.HeadlessParameters)system.FrameContext.Attributes).Get( new StringToken( "FogVolume" ) );
+			Assert.AreSame( VolumetricFog.OpaqueBlack, bound, $"{when}: shading reads no history until integration" );
+			Assert.AreSame( fog.Volume, fog.FogVolumeTexture, $"{when}: next frame can read the integrated fog" );
+			Assert.IsFalse( cleared.Any( c => c.Texture is Headless.HeadlessTexture { Name: var name }
+				&& (name.Contains( "fog_rt" ) || name.Contains( "fog lighting scratch" )) ), $"{when}: no eager full-volume clear" );
 			cleared.Clear();
-			Assert.IsTrue( clears.Contains( (fog.Volume, Color.Black) ), $"{when}: the integrated fog cleared to opaque black" );
-			Assert.AreEqual( 4, clears.Count, $"{when}: each of its volumes cleared once" );
-			Assert.AreEqual( 3, clears.Count( c => c.Color == Color.Transparent ), $"{when}: lighting and history to nothing" );
 		}
 
 		try
@@ -365,10 +400,11 @@ public class EnvironmentTests
 			cleared.Clear();
 			Assert.IsTrue( Frames( 1 ) > 0, "fog runs" );
 			Assert.AreEqual( (-0.4f, 0.0022f), fog.Scatters, "its first frame scatters with the settings'" );
-			ClearedForUse( "first frame" );
+			StartsWithoutHistory( "first frame" );
 			var volumes = fog.Volume;
 			Assert.AreSame( volumes, fog.FogVolumeTexture, "views read what it integrated" );
 			Frames( 2 );
+			Assert.AreSame( volumes, ((Headless.HeadlessParameters)system.FrameContext.Attributes).Get( new StringToken( "FogVolume" ) ), "an active continuous view reads its history" );
 
 			// A short while without volumes, then back: the same volumes, their history dropped
 			world.FogVolumes.Clear();
@@ -381,7 +417,7 @@ public class EnvironmentTests
 			world.FogVolumes.Add( volume );
 			Assert.IsTrue( Frames( 1 ) > 0 );
 			Assert.AreSame( volumes, fog.Volume, "the same volumes on return" );
-			ClearedForUse( "back after a short while" );
+			StartsWithoutHistory( "back after a short while" );
 
 			// No scattering is as idle as no volumes
 			settings.Scattering = 0;
@@ -389,9 +425,9 @@ public class EnvironmentTests
 			Assert.AreSame( VolumetricFog.OpaqueBlack, fog.FogVolumeTexture );
 			settings.Scattering = 1;
 			Assert.IsTrue( Frames( 1 ) > 0 );
-			ClearedForUse( "scattering again" );
+			StartsWithoutHistory( "scattering again" );
 
-			// Idle past the release: the volumes go, and come back new, cleared
+			// Idle past the release: the volumes go, and come back new with no history.
 			world.FogVolumes.Clear();
 			Frames( VolumetricFog.IdleFramesBeforeRelease - 1 );
 			Assert.AreSame( volumes, fog.Volume, "kept until the last idle frame" );
@@ -403,7 +439,7 @@ public class EnvironmentTests
 			Assert.IsTrue( Frames( 1 ) > 0 );
 			Assert.IsNotNull( fog.Volume );
 			Assert.AreNotSame( volumes, fog.Volume, "made again" );
-			ClearedForUse( "back after the release" );
+			StartsWithoutHistory( "back after the release" );
 
 			// The host's size changed while idle: made again at that size on return
 			volumes = fog.Volume;
@@ -417,7 +453,7 @@ public class EnvironmentTests
 			Assert.AreEqual( new Vector3Int( 192, 128, 64 ), fog.Size );
 			Assert.AreEqual( new Vector2Int( 192, 128 ), fog.Volume.Size, "made again at the host's size" );
 			Assert.IsTrue( ((Headless.HeadlessTexture)volumes).Disposed, "the old size's let go" );
-			ClearedForUse( "back at a new size" );
+			StartsWithoutHistory( "back at a new size" );
 			Assert.AreSame( fog.Volume, fog.FogVolumeTexture );
 		}
 		finally
@@ -439,15 +475,17 @@ public class EnvironmentTests
 		var settings = world.Lighting.VolumetricFog;
 		settings.Enabled = true;
 		settings.Scattering = 1;
+		settings.DrawDistance = 1000;
 		using var target = ViewTarget.Create( new Vector2Int( 64, 64 ) );
 		using var system = new RenderSystem();
+		var view = TestScenes.LookingDownX();
 
 		void Frames( int count )
 		{
 			for ( int i = 0; i < count; i++ )
 			{
 				RenderHost.Current.NextFrame();
-				system.Render( world, TestScenes.LookingDownX(), target );
+				system.Render( world, view, target );
 			}
 		}
 

@@ -311,6 +311,12 @@ internal sealed class HeadlessContext : GpuContext
 		Record( Command( GpuOp.Resolve ) with { Texture = target.Resolved, Source = target.Color } );
 	}
 
+	public override void Resolve( in RenderOutput output, RectInt viewport )
+	{
+		if ( output.Target is not { Samples: > 1 } target ) return;
+		Record( Command( GpuOp.Resolve ) with { Texture = target.Resolved, Source = target.Color, Region = viewport } );
+	}
+
 	public override void ResolveScratch( in RenderOutput output, RectInt viewport )
 	{
 		if ( output.Scratch is not { } scratch || output.Texture is not { } texture ) return;
@@ -366,6 +372,9 @@ internal sealed class HeadlessContext : GpuContext
 
 	public override void ClearDepthRegion( int x, int y, int width, int height )
 		=> Record( Command( GpuOp.ClearDepthRegion ) with { Depth = bound.Depth, Region = new RectInt( x, y, width, height ) } );
+
+	public override void ClearTexture( GpuTexture texture, Color color )
+		=> Record( Command( GpuOp.ClearTexture ) with { Texture = texture, ClearColor = color } );
 
 	public override void SetConstants<T>( StringToken name, in T value )
 	{
@@ -451,6 +460,8 @@ internal sealed class HeadlessContext : GpuContext
 
 	public override void EndFrameBufferReads() => frameBufferCopy = null;
 
+	internal override bool HasCopiedFrameBuffer => frameBufferCopied && !frameBufferMadeBefore;
+
 	public override void CopyFrameBuffer()
 	{
 		if ( frameBufferCopy is null || frameBufferCopied ) return;
@@ -483,6 +494,13 @@ internal sealed class HeadlessContext : GpuContext
 	{
 		device.NoteUse( material );
 		Record( Command( GpuOp.DrawFullscreen ) with { Material = material, Parameters = parameters, Mode = shaderMode, Texture = bound.Color, Depth = bound.Depth } );
+	}
+
+	public override bool DrawFullscreenNow( GpuMaterial material, ShaderParameters parameters, StringToken shaderMode )
+	{
+		if ( material is null ) return false;
+		DrawFullscreen( material, parameters, shaderMode );
+		return true;
 	}
 
 	public override void DrawIndexedInstanced( in RenderMesh.Draw draw, int instanceCount )

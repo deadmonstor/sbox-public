@@ -20,11 +20,14 @@ public class CrashReportTests
 		public readonly List<(string Category, string Text)> Breadcrumbs = new();
 		public readonly List<(string Message, bool Exiting, string[] Fingerprint)> Sent = new();
 		public string[] Fingerprint;
+		public bool ThrowOnCrashTags;
+		public bool FailNextSend;
 		public readonly nint Context = (nint)NativeMemory.AllocZeroed( 256 );
 		public readonly nint LayoutCount = (nint)NativeMemory.AllocZeroed( 4 );
 
 		public void SetTag( string key, string value )
 		{
+			if ( ThrowOnCrashTags && key.StartsWith( "gpu_crash_", StringComparison.Ordinal ) ) throw new InvalidOperationException( "Crash metadata failed" );
 			lock ( Tags )
 			{
 				if ( value is null ) Tags.Remove( key );
@@ -41,6 +44,11 @@ public class CrashReportTests
 
 		public void Send( string message, bool exiting = true )
 		{
+			if ( FailNextSend )
+			{
+				FailNextSend = false;
+				throw new InvalidOperationException( "Crash sink is temporarily unavailable" );
+			}
 			lock ( Sent ) Sent.Add( (message, exiting, Fingerprint) );
 		}
 
@@ -133,7 +141,7 @@ public class CrashReportTests
 	/// <summary>
 	/// A forced hang: a graphics list waits for a compute value nothing signals, so the host's timeout takes the device as
 	/// lost. The breadcrumbs list the stalled list as submitted but never started (QUEUED), the one before it as completed,
-	/// and the conclusion says the GPU started none of the work it was given; the failing call is the host's timeout.
+	/// and the conclusion limits its diagnosis to the retained work; the failing call is the host's timeout.
 	/// </summary>
 	[TestMethod]
 	[Timeout( 60_000 )]
@@ -161,7 +169,7 @@ public class CrashReportTests
 				var crumb = reporter.Crumb( "gpu_crash" );
 				StringAssert.Matches( crumb, new System.Text.RegularExpressions.Regex( @"\n  \d+  QUEUED    frame \d+  Stalled.*\[graphics\]\n" ) );
 				StringAssert.Matches( crumb, new System.Text.RegularExpressions.Regex( @"\n  \d+  completed  Before the hang  \[graphics\]\n" ) );
-				StringAssert.Contains( report.Conclusion, "the GPU started none of the work it was given" );
+				StringAssert.Contains( report.Conclusion, "none of the unfinished submissions in the retained breadcrumbs show progress" );
 			}
 			finally
 			{
@@ -172,12 +180,12 @@ public class CrashReportTests
 
 	/// <summary>
 	/// A list the GPU stopped part way through (its front end reached a marker the work before it never finished) is
-	/// REACHED in the breadcrumbs, with the marker it didn't finish and the pipelines it bound, and the conclusion says
-	/// that's where it hung.
+	/// REACHED in the breadcrumbs, with the marker it didn't finish and the pipelines it bound. The verdict must not
+	/// claim that this identifies the faulting operation.
 	/// </summary>
 	[TestMethod]
 	[Timeout( 60_000 )]
-	public void ListStoppedPartWayIsWhereItHung()
+	public void ListStoppedPartWayIsReportedWithoutBlamingIt()
 	{
 		WithDevice( ( device, reporter ) =>
 		{
@@ -197,12 +205,32 @@ public class CrashReportTests
 			var report = device.ReportLoss();
 			var crumb = reporter.Crumb( "gpu_crash" );
 			StringAssert.Matches( crumb, new System.Text.RegularExpressions.Regex( @"\n  \d+  REACHED   frame \d+  Stuck list.*first not done 'draw two'.*\[graphics\]\n" ) );
-			StringAssert.Contains( report.Conclusion, "the GPU was part way through the work marked REACHED" );
+			StringAssert.Contains( report.Conclusion, "some retained submissions show progress but no recorded completion" );
+			StringAssert.Contains( report.Conclusion, "not where the fault occurred" );
 
 			// Native's recent shaders: the pipelines bound in the lists the GPU hadn't finished
 			StringAssert.Contains( crumb, "[recent_shaders]" );
 			StringAssert.Contains( crumb, "\n  Stuck list: Pattern pipeline\n" );
 		}, markers: true );
+	}
+
+	[TestMethod]
+	[Timeout( 60_000 )]
+	public void CrashMetadataFailureDoesNotSuppressSendAndFailedSendCanRetry()
+	{
+		WithDevice( ( device, reporter ) =>
+		{
+			reporter.ThrowOnCrashTags = true;
+			reporter.FailNextSend = true;
+			device.MarkLost( "Lost on purpose", call: "vkQueueSubmit2" );
+
+			var report = device.ReportLoss();
+			Assert.IsFalse( reporter.FailNextSend, "metadata failure must not suppress Send" );
+			Assert.IsFalse( device.LossReported );
+			Assert.AreSame( report, device.ReportLoss() );
+			Assert.IsTrue( device.LossReported );
+			Assert.AreEqual( 1, reporter.Sent.Count );
+		} );
 	}
 
 	/// <summary>

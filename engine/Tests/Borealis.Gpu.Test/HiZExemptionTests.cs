@@ -277,6 +277,7 @@ public class HiZExemptionTests : RenderGpuTest
 
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true, GpuDriven = true, GpuDrivenVisibility = true, GpuDrivenResidentCull = residentCull, Meshlets = meshlets, HiZMinFragments = 0, HiZAlways = true };
 		GpuDrivenTests.RequireGpuDrivenDepth( backend );
+		GpuDrivenTests.RequireCountedDraws( backend );
 		if ( backend.HiZShader is null ) Assert.Inconclusive( "borealis_hiz_cs isn't built, or pass modules are off" );
 		var can = backend.LoadModel( "models/citizen_props/trashcan01.vmdl" );
 		if ( can is null ) Missing.Content( "models/citizen_props/trashcan01.vmdl isn't built" );

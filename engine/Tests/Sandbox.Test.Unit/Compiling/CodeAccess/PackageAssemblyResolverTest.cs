@@ -54,6 +54,43 @@ public class PackageAssemblyResolverTest
 	}
 
 	[TestMethod]
+	public void EnrollmentWaitsForTransitiveDependenciesAfterReplacement()
+	{
+		const string leafName = "package.enrollment.leaf";
+		const string middleName = "package.enrollment.middle";
+		const string topName = "package.enrollment.top";
+		var leaf = Compile( leafName, "public class Leaf { }" );
+		var middle = Compile( middleName, "public class Middle { public Leaf Value; }", MetadataReference.CreateFromImage( leaf ) );
+		var top = Compile( topName, "public class Top { public Middle Value; }", MetadataReference.CreateFromImage( middle ) );
+		var changed = Compile( topName, "public class Top { public Middle Value; public int Changed; }", MetadataReference.CreateFromImage( middle ) );
+
+		using var loader = new PackageLoader( "TransitiveEnrollmentTest", typeof( PackageAssemblyResolverTest ).Assembly ) { ToolsMode = true };
+		using var enroller = loader.CreateEnroller( "test" );
+		var enrolled = new List<LoadedAssembly>();
+		enroller.OnAssemblyAdded += enrolled.Add;
+
+		LoadedAssembly Load( string name, byte[] bytes )
+		{
+			using var stream = new MemoryStream( bytes );
+			Assert.IsTrue( loader.LoadAssemblyFromStream( name, stream, out var assembly ) );
+			return assembly;
+		}
+
+		enroller.Add( Load( middleName, middle ) );
+		var original = Load( topName, top );
+		enroller.Add( original );
+		Assert.AreEqual( 0, enrolled.Count, "a physically loaded middle package is not yet ready" );
+
+		var replacement = Load( topName, changed );
+		enroller.OnRegisterEvent( replacement );
+		Assert.AreEqual( 0, enrolled.Count, "a full replacement waits for the same dependencies" );
+
+		enroller.Add( Load( leafName, leaf ) );
+		CollectionAssert.AreEquivalent( new[] { leafName, middleName, topName }, enrolled.Select( x => x.Name ).ToArray() );
+		Assert.AreSame( replacement, enrolled.Single( x => x.Name == topName ) );
+	}
+
+	[TestMethod]
 	public void StreamedAssembly_ReplacesSameVersionAndEvictsOlderVersions()
 	{
 		var version1 = Compile( "package.resolver.versioned", "[assembly: System.Reflection.AssemblyVersion( \"1.0.0.0\" )] public sealed class V1 { }" );

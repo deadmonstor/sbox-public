@@ -162,8 +162,8 @@ public class SdlWindowTests
 	/// <summary>
 	/// A frame presented with nothing submitted for its image, and one submitted for twice, would leave the queue waiting on a
 	/// semaphore nothing signals (the GPU's watchdog then resets the device, as Construct's load did one time in ten): the
-	/// present submits an empty frame for the image, and the second submission goes as an ordinary one. Both are counted and
-	/// validation sees nothing wrong.
+	/// present submits an empty frame for the image, and a second submission for that image is rejected. Both are counted
+	/// and validation sees nothing wrong.
 	/// </summary>
 	[TestMethod]
 	public void PresentsWithoutOrWithRepeatedSubmissionsDontHang()
@@ -192,7 +192,9 @@ public class SdlWindowTests
 					var list = device.BeginCommandList( QueueType.Graphics, "First" );
 					list.Barrier( TextureBarrier.Transition( image, ImageLayout.Undefined, ImageLayout.Present, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.BottomOfPipe, MemoryAccess.None ) );
 					device.Submit( list, swapChain: swapChain );
-					device.Submit( device.BeginCommandList( QueueType.Graphics, "Second" ), swapChain: swapChain );
+					var again = device.BeginCommandList( QueueType.Graphics, "Second" );
+					Assert.ThrowsException<InvalidOperationException>( () => device.Submit( again, swapChain: swapChain ) );
+					again.Discard();
 					swapChain.Present();
 					Assert.AreEqual( 1, swapChain.RepeatedSubmits );
 

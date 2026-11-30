@@ -36,6 +36,65 @@ public class DrawerLifetimeTests : GpuTest
 	}
 
 	[TestMethod]
+	public void ReplacedClassicShaderRetiresItsDrawerPipelineWithoutInvalidatingAHeldVariant()
+	{
+		var files = ShaderFileTests.Files;
+		using var library = new ShaderLibrary( Device, files );
+		using var defaults = new ShaderDefaults( Device );
+		using var drawer = new ShaderDrawer( Device, library, defaults ) { MaterialObjects = false };
+		const string path = "shaders/unlit.shader";
+		var attributes = new ShaderAttributes();
+		var previous = library.Load( path );
+		var held = drawer.Variant( previous, attributes, "Default" );
+		var unrelated = library.Load( "shaders/line.shader" );
+		var unrelatedVariant = drawer.Variant( unrelated, attributes, "Forward" );
+		var color = Device.CreateTexture( TextureInfo.RenderTarget( 4, 4, Format.RGBA8Unorm ) );
+		try
+		{
+			var before = Device.Pipelines.Count;
+			Record( held );
+			Assert.AreEqual( before + 1, Device.Pipelines.Count );
+
+			Assert.IsTrue( library.Add( path, files.Read( "shaders/line.shader" ) ) );
+			var current = library.Load( path );
+			Assert.AreNotSame( previous, current );
+			Assert.IsTrue( library.IsRetiredFile( previous ) );
+			Assert.IsFalse( library.IsRetiredFile( current ) );
+			Assert.IsFalse( library.IsRetiredFile( unrelated ) );
+			Device.BeginFrame();
+			Assert.AreSame( unrelatedVariant, drawer.Variant( unrelated, attributes, "Forward" ) );
+			Assert.AreEqual( before, Device.Pipelines.Count, "only the replaced shader's pipeline is pruned" );
+
+			Record( held );
+			Assert.AreEqual( before + 1, Device.Pipelines.Count, "the externally held variant can still draw" );
+			Device.BeginFrame();
+			Assert.IsNotNull( drawer.Variant( current, attributes, "Forward" ) );
+			Assert.AreEqual( before, Device.Pipelines.Count, "drawing the old generation does not keep it cached" );
+		}
+		finally
+		{
+			Device.Destroy( color );
+		}
+
+		void Record( ShaderVariant variant )
+		{
+			var list = Device.BeginCommandList( QueueType.Graphics, "Classic shader retirement" );
+			try
+			{
+				list.Barrier( TextureBarrier.Transition( color, ImageLayout.Undefined, ImageLayout.ColorTarget, PipelineStage.None, MemoryAccess.None, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite ) );
+				list.BeginRendering( [ColorTarget.Of( color, System.Numerics.Vector4.Zero )] );
+				Assert.IsTrue( drawer.Draw( list, variant, attributes, Format.RGBA8Unorm, Format.Unknown, 1,
+					new GeometryDraw { Topology = PrimitiveTopology.TriangleList, Count = 3 }, new( 0, 0, 4, 4 ) ) );
+				list.EndRendering();
+			}
+			finally
+			{
+				list.Discard();
+			}
+		}
+	}
+
+	[TestMethod]
 	public void ADisposedContextsDrawersGo()
 	{
 		using var backend = new BackendDevice( Device );

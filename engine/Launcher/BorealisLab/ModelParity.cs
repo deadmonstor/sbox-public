@@ -115,6 +115,7 @@ internal static class ModelParity
 
 		var file = ModelFile.Load( device.Content, test.Path );
 		comparedDraws = 0;
+		skippedDraws = 0;
 		var mismatches = Compare( model, file );
 
 		// Clothing: the engine's models and the reader's, checked the same way
@@ -192,8 +193,8 @@ internal static class ModelParity
 			+ (weights.Length > 0 ? $" morphs {string.Join( ", ", weights.Select( x => $"{x.Name} {x.Weight:F2}" ) )}" : "");
 		var line = $"{test.Name}: {test.Path}{(test.MeshGroups is { } m ? $" mesh groups {m}" : "")}{posed}: "
 			+ $"engine {info.TotalVertices} vertices, {info.TotalTriangles} triangles, {info.TotalDrawCalls} draws, {info.LodCount} LODs, bounds {model.Bounds.Mins} {model.Bounds.Maxs}"
-			+ $"; {comparedDraws} draws' vertices compared; materials as surfaces so far: {string.Join( ", ", device.Surfaces.ConvertedPaths.Select( System.IO.Path.GetFileNameWithoutExtension ) )}"
-			+ (mismatches.Count == 0 ? "; reader matches" : $"; reader differs: {string.Join( "; ", mismatches )}")
+			+ $"; {comparedDraws} draws' vertices compared, {skippedDraws} unreadable/non-triangle draws; materials as surfaces so far: {string.Join( ", ", device.Surfaces.ConvertedPaths.Select( System.IO.Path.GetFileNameWithoutExtension ) )}"
+			+ (mismatches.Count == 0 ? "; checked structure matches (no native image comparison)" : $"; parity checks failed: {string.Join( "; ", mismatches )}")
 			+ (ok ? "" : " FAIL");
 		return (line, ok);
 	}
@@ -276,6 +277,7 @@ internal static class ModelParity
 	static List<string> Compare( Model model, ModelFile file )
 	{
 		var errors = new List<string>();
+		var before = comparedDraws;
 		var info = model.MeshInfo;
 		void Check<T>( string what, T engine, T reader )
 		{
@@ -298,12 +300,17 @@ internal static class ModelParity
 		{
 			var engine = model.GetBoneTransform( b );
 			var reader = bindPose[b];
-			if ( !string.Equals( model.GetBoneName( b ), file.Skeleton.Names[b], StringComparison.OrdinalIgnoreCase ) || (engine.Position - new Vector3( reader.M41, reader.M42, reader.M43 )).Length > 1e-2f ) bindPoseErrors++;
+			if ( !System.Numerics.Matrix4x4.Decompose( reader, out var scale, out var rotation, out var position )
+				|| !string.Equals( model.GetBoneName( b ), file.Skeleton.Names[b], StringComparison.OrdinalIgnoreCase )
+				|| (engine.Position - new Vector3( position.X, position.Y, position.Z )).Length > 1e-2f
+				|| (engine.Scale - new Vector3( scale.X, scale.Y, scale.Z )).Length > 1e-3f
+				|| MathF.Abs( System.Numerics.Quaternion.Dot( engine.Rotation, rotation ) ) < 0.99999f )
+				bindPoseErrors++;
 		}
 
-		if ( bindPoseErrors > 0 ) errors.Add( $"{bindPoseErrors} bones' names or bind positions differ" );
+		if ( bindPoseErrors > 0 ) errors.Add( $"{bindPoseErrors} bones' names or bind poses differ" );
 
-		// Skinned meshes: weights per vertex and bones, as native's model gives them to Borealis
+		// Check the reader's mesh-to-model bone mapping. TryReadDrawCall doesn't return blend weights.
 		for ( int m = 0; m < Math.Min( info.Meshes.Length, file.Meshes.Count ); m++ )
 		{
 			if ( !file.Meshes[m].IsSkinned ) continue;
@@ -335,23 +342,40 @@ internal static class ModelParity
 			}
 		}
 
+		if ( info.TotalDrawCalls > 0 && comparedDraws == before ) errors.Add( "no draw vertices were compared" );
+
 		return errors;
 	}
 
 	/// <summary>
-	/// A draw's vertices as the engine reads them back from its own GPU buffers (<c>Model.TryReadDrawCall</c>) against
-	/// the reader's decoded ones, index by index: position, uv, normal and tangent.
+	/// A draw's vertices from the engine geometry API, which can itself read the compiled file, against the reader's
+	/// decoded position, uv, normal and tangent.
 	/// </summary>
 	static int comparedDraws;
+	static int skippedDraws;
 
 	static void CompareVertices( Model model, ModelFile file, int mesh, int draw, List<string> errors )
 	{
-		if ( !model.TryReadDrawCall( mesh, draw, out var engine, out var engineIndices, out _ ) ) return;
+		if ( !model.TryReadDrawCall( mesh, draw, out var engine, out var engineIndices, out _ ) || engineIndices.Length == 0 )
+		{
+			skippedDraws++;
+			return;
+		}
 		comparedDraws++;
 
-		var call = file.Meshes[mesh].DrawCalls[draw];
-		var buffer = file.Meshes[mesh].VertexBuffers[call.VertexBuffers[0].Buffer];
-		var indices = file.Meshes[mesh].IndexBuffers[call.IndexBuffer.Buffer];
+		var source = file.Meshes[mesh];
+		var call = source.DrawCalls[draw];
+		var (vertexBuffer, vertexBind) = call.VertexBuffers[0];
+		var (indexBuffer, indexBind) = call.IndexBuffer;
+		var buffer = source.VertexBuffers[vertexBuffer];
+		var indices = source.IndexBuffers[indexBuffer];
+		var first = call.StartIndex + indexBind / indices.Size;
+		var baseVertex = call.BaseVertex + vertexBind / buffer.Stride;
+		if ( engineIndices.Length != call.IndexCount )
+		{
+			errors.Add( $"mesh {mesh} draw {draw}: {engineIndices.Length} engine indices != {call.IndexCount}" );
+			return;
+		}
 		var position = buffer.Find( "POSITION" ).Value;
 		var uv = buffer.Find( "TEXCOORD" );
 		var normal = buffer.Find( "NORMAL" );
@@ -361,7 +385,7 @@ internal static class ModelParity
 		for ( int i = 0; i < engineIndices.Length; i++ )
 		{
 			var a = engine[engineIndices[i]];
-			var v = (int)indices[call.StartIndex + i] + call.BaseVertex;
+			var v = (int)indices[first + i] + baseVertex;
 			var p = buffer.Read( position, v );
 			if ( (new Vector3( p.X, p.Y, p.Z ) - a.Position).Length > 1e-3f ) positions++;
 			if ( uv is { } u )

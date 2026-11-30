@@ -1,6 +1,9 @@
 using Borealis;
 using Borealis.Features;
 using Borealis.Gpu;
+using BorealisTests.Headless;
+using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using static BorealisTests.TestScenes;
@@ -116,11 +119,10 @@ public class EffectsTests
 	}
 
 	/// <summary>
-	/// A renderer that draws views of two sizes in turn (a camera's window-sized view and its 128 px cube faces) keeps a
-	/// frame-buffer copy of each. Before, it made a new 10 MiB copy, the driver's allocation, at every turn.
+	/// A renderer alternating between three target sizes keeps all three frame-buffer copies until a fourth is needed.
 	/// </summary>
 	[TestMethod]
-	public void FrameBufferCopiesOfTwoSizesAreKept()
+	public void FrameBufferCopiesOfThreeSizesAreKept()
 	{
 		using var system = new RenderSystem();
 		var window = system.FrameBufferCopy( new Rect( 0, 0, 1280, 720 ) );
@@ -130,10 +132,11 @@ public class EffectsTests
 		Assert.AreSame( face, system.FrameBufferCopy( new Rect( 0, 0, 128, 128 ) ), "and the face's" );
 		Assert.AreEqual( 1280, window.Width );
 
-		// A third size takes the place of the one not used last
+		// A third size does not evict an existing copy.
 		var other = system.FrameBufferCopy( new Rect( 0, 0, 640, 360 ) );
 		Assert.AreSame( face, system.FrameBufferCopy( new Rect( 0, 0, 128, 128 ) ) );
 		Assert.AreSame( other, system.FrameBufferCopy( new Rect( 0, 0, 640, 360 ) ) );
+		Assert.AreSame( window, system.FrameBufferCopy( new Rect( 0, 0, 1280, 720 ) ) );
 	}
 
 	/// <summary>
@@ -148,20 +151,162 @@ public class EffectsTests
 		world.Add( custom );
 		var view = LookingDownX();
 		using var system = new RenderSystem();
-		CollectAndPrepare( system, world, view );
+		using var target = ViewTarget.Create( new Vector2Int( (int)view.Viewport.Width, (int)view.Viewport.Height ), 1 );
+		void Render()
+		{
+			RenderHost.Current.NextFrame();
+			system.Render( world, view, target );
+		}
+		Render();
 		var first = system.FrameBufferCopy( view.Viewport );
 
 		custom.WantsFrameBufferCopy = false;
-		for ( ulong i = 0; i < RenderSystem.IdleFrameBufferCopyFrames - 1; i++ ) CollectAndPrepare( system, world, view );
+		for ( ulong i = 0; i < RenderSystem.IdleFrameBufferCopyFrames - 1; i++ ) Render();
 		Assert.AreEqual( 0, system.FrameBufferCopiesIdled, "kept for a while" );
 
-		CollectAndPrepare( system, world, view );
+		Render();
 		Assert.AreEqual( 1, system.FrameBufferCopiesIdled, "then freed" );
 
 		custom.WantsFrameBufferCopy = true;
-		CollectAndPrepare( system, world, view );
+		Render();
 		Assert.AreNotSame( first, system.FrameBufferCopy( view.Viewport ), "made again when a frame reads it" );
 		Assert.AreEqual( 1, system.FrameBufferCopiesIdled );
+	}
+
+	[TestMethod]
+	public void ImplicitFlippedOutputReusesItsThreeRecentAttachmentShapes()
+	{
+		using var system = new RenderSystem { ParallelRecording = false };
+		var world = new RenderWorld();
+		var host = RenderHost.Current;
+		using var first = host.Device.CreateTexture( TextureDesc.Target( 64, 64, TextureFormat.RGBA8888 ), "first" );
+		using var second = host.Device.CreateTexture( TextureDesc.Target( 80, 64, TextureFormat.RGBA8888 ), "second" );
+		using var third = host.Device.CreateTexture( TextureDesc.Target( 96, 64, TextureFormat.RGBA8888 ), "third" );
+
+		(GpuTexture Scene, GpuTexture Scratch, GpuTexture Flip) Render( GpuTexture output )
+		{
+			using var capture = HeadlessRenderHost.Headless.Capture();
+			host.NextFrame();
+			var view = LookingDownX();
+			view.FlipX = true;
+			system.Render( world, view, output, 4, stages: null );
+			var scene = capture.Commands.Single( c => c.Op == GpuOp.Resolve );
+			var scratch = capture.Commands.Single( c => c.Op == GpuOp.ResolveScratch );
+			return (scene.Source, scratch.Source, scratch.Texture);
+		}
+
+		var a = Render( first );
+		var b = Render( second );
+		var c = Render( third );
+		Assert.AreNotSame( a.Scene, b.Scene );
+		Assert.AreNotSame( b.Scratch, c.Scratch );
+		Assert.AreNotSame( c.Flip, a.Flip );
+		Assert.AreEqual( a, Render( first ) );
+		Assert.AreEqual( b, Render( second ) );
+		Assert.AreEqual( c, Render( third ) );
+	}
+
+	[TestMethod]
+	public void RefractionHistorySurvivesNormalMotionButNotACameraCut()
+	{
+		var world = new RenderWorld();
+		world.Add( new MeshObject( TestMesh( true ), new Transform( new Vector3( 40, 0, 0 ) ) ) { WantsFrameBufferCopy = true } );
+		using var system = new RenderSystem { ParallelRecording = false };
+		using var target = ViewTarget.Create( new Vector2Int( 64, 64 ) );
+		var view = LookingDownX();
+		view.Position = new Vector3( -400, 0, 0 );
+
+		void Render()
+		{
+			RenderHost.Current.NextFrame();
+			system.Render( world, view, target );
+		}
+
+		Render();
+		Assert.IsFalse( system.Frame.FrameBufferHistoryValid );
+		view.Position += Vector3.Forward;
+		Render();
+		Assert.IsTrue( system.Frame.FrameBufferHistoryValid, "a nearby pose uses the previous successful copy" );
+		view.Position = default;
+		Render();
+		Assert.IsFalse( system.Frame.FrameBufferHistoryValid, "a same-size target cannot reuse pre-cut color" );
+		Render();
+		Assert.IsTrue( system.Frame.FrameBufferHistoryValid );
+	}
+
+	[TestMethod]
+	public void UnblurredRefractionKeepsSceneDepthButNotTheStencil()
+	{
+		var world = new RenderWorld();
+		world.Add( new MeshObject( TestMesh( true ), new Transform( new Vector3( 40, 0, 0 ) ) ) { WantsFrameBufferCopy = true } );
+		using var system = new RenderSystem { ParallelRecording = false };
+		using var target = ViewTarget.Create( new Vector2Int( 64, 64 ) );
+		var view = LookingDownX();
+		view.RefractionBlur = false;
+		using var capture = HeadlessRenderHost.Headless.Capture();
+
+		RenderHost.Current.NextFrame();
+		system.Render( world, view, target );
+
+		Assert.IsNotNull( system.DepthChain, "unblurred glass still reconstructs the underlying position" );
+		Assert.IsFalse( capture.Commands.Any( c => c.In( "Refraction Stencil Layer" ) ) );
+		Assert.IsTrue( capture.Commands.Any( c => c.Op == GpuOp.CopyFrameBuffer ) );
+	}
+
+	[TestMethod]
+	public void HostFramesEvictParkedCopiesAndOcclusionHistory()
+	{
+		var world = new RenderWorld();
+		world.Add( new MeshObject( TestMesh( true ), new Transform( new Vector3( 40, 0, 0 ) ) ) { WantsFrameBufferCopy = true } );
+		using var system = new RenderSystem { ParallelRecording = false };
+		using var target = ViewTarget.Create( new Vector2Int( 64, 64 ) );
+		var view = LookingDownX();
+		var host = RenderHost.Current;
+		host.NextFrame();
+		system.Render( world, view, target );
+		var copy = system.FrameBufferCopy( view.Viewport );
+		var occlusion = system.OcclusionHistory.Target( 64, 64 );
+
+		for ( ulong i = 0; i <= RenderSystem.IdleFrameBufferCopyFrames + 60; i++ ) host.NextFrame();
+
+		Assert.AreNotSame( copy, system.FrameBufferCopy( view.Viewport ) );
+		Assert.AreNotSame( occlusion, system.OcclusionHistory.Target( 64, 64 ) );
+	}
+
+	sealed class FailingSetup : RenderFeature
+	{
+		public override Type ObjectType => typeof( TestCustom );
+		public bool Enabled = true;
+		internal override void Setup( GpuContext context, RenderWorld world, ViewPass view )
+		{
+			if ( Enabled ) throw new InvalidOperationException( "setup" );
+		}
+
+		internal override void EndSetupWork( bool submit )
+		{
+			if ( Enabled && !submit ) throw new ApplicationException( "cleanup" );
+		}
+	}
+
+	[TestMethod]
+	public void CleanupFailureDoesNotReplaceSetupFailureOrLeaveTheFrameActive()
+	{
+		var world = new RenderWorld();
+		using var system = new RenderSystem { ParallelRecording = false };
+		using var target = ViewTarget.Create( new Vector2Int( 64, 64 ) );
+		var view = LookingDownX();
+		var feature = new FailingSetup();
+		system.AddFeature( feature );
+
+		var error = Assert.ThrowsException<InvalidOperationException>( () => system.Render( world, view, target ) );
+		Assert.AreEqual( "setup", error.Message );
+		Assert.AreEqual( "cleanup", ((List<Exception>)error.Data["Borealis.FrameCleanup"]).Single().Message );
+		Assert.AreEqual( 0, world.Rendering );
+		Assert.IsNull( system.Frame.Output.Target );
+
+		feature.Enabled = false;
+		system.Render( world, view, target );
+		Assert.AreEqual( 0, world.Rendering );
 	}
 
 	[TestMethod]

@@ -45,6 +45,21 @@ public class IndexPageTests : GpuTest
 		Device.WaitIdle();
 	}
 
+	[TestMethod]
+	public void LevelBudgetAdmitsOnlyThePrefixThatFitsThePage()
+	{
+		using var tables = new GpuDrivenTables( Device ) { SmallFirstPages = false };
+		var (page, slot, _) = tables.ReserveIndices( GpuDrivenTables.IndexPageSize - 1024, IndexFormat.UInt16, 0 );
+		uint[][] levels = [new uint[300], new uint[270]];
+		Span<uint> starts = stackalloc uint[2];
+		var count = tables.ReserveLevelPrefix( slot, IndexFormat.UInt16, levels, starts, null, 100, 800, out var placed, out var bytes );
+		Assert.AreEqual( 1, count, "the unplaceable second level must not block the first" );
+		Assert.AreEqual( 600L, bytes );
+		Assert.AreEqual( page, placed );
+		Assert.AreEqual( (GpuDrivenTables.IndexPageSize - 608) / 2u, starts[0] );
+		Assert.AreEqual( 608L, tables.LevelBytes.Used );
+	}
+
 	/// <summary>
 	/// The census of an index page shared by two meshes of unaligned sizes, with a generated level at its far end: once one
 	/// mesh goes, its aligned bytes are a hole in a page still held, the level's bytes are levels and not a hole, and the dead

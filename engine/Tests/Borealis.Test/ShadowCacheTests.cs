@@ -71,10 +71,18 @@ public class ShadowCacheTests
 		{
 			act();
 			CollectAndPrepare( system, world, view );
-			Assert.AreEqual( expected ? 6 : 0, StaticCacheViews( system ), change );
+			Assert.AreEqual( expected ? 1 : 0, StaticCacheViews( system ), change );
 			CollectAndPrepare( system, world, view );
 			Assert.AreEqual( 0, StaticCacheViews( system ), $"kept after {change}" );
 		}
+
+		// Crossing the cube diagonal changes the old and new faces independently, not every face.
+		var changes = new Borealis.Shadows.StaticCasterChanges();
+		changes.Add( new Vector3( 0, 0, -20 ), Vector3.One );
+		changes.Add( new Vector3( 0, 20, 0 ), Vector3.One, removes: false );
+		var (dirty, stale) = changes.Faces( 0, Vector3.Zero, 50, cube: true );
+		Assert.AreEqual( 2, System.Numerics.BitOperations.PopCount( dirty ) );
+		Assert.AreEqual( 1, System.Numerics.BitOperations.PopCount( stale ) );
 
 		Redraws( "moved out of reach", () => far.Transform = new Transform( new Vector3( 420, 0, -20 ) ), expected: false );
 		Redraws( "moved", () => near.Transform = new Transform( new Vector3( 100, 5, -20 ) ) );
@@ -133,11 +141,14 @@ public class ShadowCacheTests
 		Assert.AreEqual( 6, StaticCacheViews( system ), "its static casters, once" );
 		Assert.IsTrue( Cached() );
 		Assert.IsFalse( DrawsBox(), "left out of the map, which copies the cache" );
+		var workingMap = system.ShadowMaps.Passes.ToArray().First( OverCache ).TargetMap;
+		var version = workingMap.Version;
 
 		CollectAndPrepare( system, world, view );
 		Assert.AreEqual( 0, StaticCacheViews( system ), "then kept" );
-		Assert.AreEqual( 6, system.ShadowMaps.Passes.Length, "the map still updates" );
-		Assert.IsTrue( Cached() );
+		Assert.AreEqual( 0, system.ShadowMaps.Passes.Length, "an unchanged plain copy needs no view preparation" );
+		Assert.AreEqual( version, workingMap.Version, "the working cube keeps its depth" );
+		Assert.AreEqual( 1, system.ShadowMaps.CubeShadows.Length, "the light still publishes a shadow" );
 
 		light.Transform = new Transform( new Vector3( 100, 5, 0 ) );
 		CollectAndPrepare( system, world, view );
@@ -190,7 +201,7 @@ public class ShadowCacheTests
 
 			crate.Transform = new Transform( new Vector3( 100, 5, -20 ) );
 			CollectAndPrepare( system, world, view );
-			Assert.AreEqual( 6, StaticCacheViews( system ), "the crate moved: drawn again" );
+			Assert.AreEqual( 1, StaticCacheViews( system ), "only the crate's face is drawn again" );
 			Assert.IsTrue( Live() && !Cached(), "without it, which is drawn on top" );
 
 			// Settled again, but the cache is newer than a caster takes to settle: kept, the crate still drawn on top
@@ -289,7 +300,7 @@ public class ShadowCacheTests
 
 		animating.Animates = true;
 		CollectAndPrepare( system, world, view );
-		Assert.AreEqual( 6, StaticCacheViews( system ), "once it says so, the cache is drawn again without it" );
+		Assert.AreEqual( 1, StaticCacheViews( system ), "the swaying mesh's cache face is drawn again without it" );
 		Assert.IsTrue( Live( sways ) && !Cached( sways ), "its material animates: drawn live" );
 		Assert.IsTrue( Cached( still ) && !Live( still ), "a plain static mesh stays cached" );
 
@@ -332,9 +343,8 @@ public class ShadowCacheTests
 	}
 
 	/// <summary>
-	/// A static mesh that animates vertices at only some of its LODs isn't cached by a light either, whole: a light picks LODs
-	/// from the main camera, so its cache can't know which one it will need. Only the sun's far cascade, which picks them by its
-	/// own texels, keeps the LODs that don't animate (<see cref="CascadeCacheTests"/>).
+	/// A static mesh that animates vertices at only some of its LODs is drawn live in a cached light. Only the far sun
+	/// cascade currently splits animated LODs from the ones it can cache (<see cref="CascadeCacheTests"/>).
 	/// </summary>
 	[TestMethod]
 	public void AStaticMeshThatAnimatesSomeLodsIsDrawnLiveWholeInACachedLight()
@@ -369,11 +379,8 @@ public class ShadowCacheTests
 	}
 
 	/// <summary>
-	/// A cached light's cache holds casters that aren't static once they've settled, so its updates draw nothing on top of the
-	/// copy and its map is kept as it is. A settled caster moving within its reach draws the cache again without it, drawn on
-	/// top each update in the faces it's in; the first face copies the cache into all six, and the others draw nothing. Once it
-	/// has settled again, the cache is drawn again with it. A custom object that isn't static is never cached: its draws change
-	/// without it moving.
+	/// The static copy's casters can settle. Nothing prepares an unchanged map with no live casters. A moved settled caster
+	/// is drawn live until it settles again. A custom object that isn't static is never cached.
 	/// </summary>
 	[TestMethod]
 	public void CachedLightHoldsSettledCasters()
@@ -382,6 +389,8 @@ public class ShadowCacheTests
 		world.Lighting.SunColor = Color.Black;
 		var crate = new MeshObject( null, new Transform( new Vector3( 100, 0, -20 ) ) ) { LocalBounds = UnitBox };
 		world.Add( crate );
+		var far = new MeshObject( null, new Transform( new Vector3( 400, 0, -20 ) ) ) { LocalBounds = UnitBox };
+		world.Add( far );
 
 		var view = LookingDownX();
 		using var system = new RenderSystem();
@@ -398,12 +407,16 @@ public class ShadowCacheTests
 		Assert.AreEqual( 7, system.ShadowMaps.Drawn.Length, "the cache, and the map's first face, which copies it into all six" );
 
 		CollectAndPrepare( system, world, view );
-		Assert.AreEqual( 6, system.ShadowMaps.Passes.Length, "the map still updates" );
-		Assert.AreEqual( 0, system.ShadowMaps.Drawn.Length, "but nothing moved, so it's kept" );
+		Assert.AreEqual( 0, system.ShadowMaps.Passes.Length, "a known plain static copy requires no shadow views" );
+		Assert.AreEqual( 0, system.ShadowMaps.Drawn.Length, "and no depth work" );
+
+		far.Transform = new Transform( new Vector3( 420, 0, -20 ) );
+		CollectAndPrepare( system, world, view );
+		Assert.AreEqual( 0, system.ShadowMaps.Passes.Length, "a distant caster's motion doesn't invalidate the plain map" );
 
 		crate.Transform = new Transform( new Vector3( 100, 5, -20 ) );
 		CollectAndPrepare( system, world, view );
-		Assert.AreEqual( 6, StaticCacheViews( system ), "a settled caster moved: the cache is drawn again" );
+		Assert.AreEqual( 1, StaticCacheViews( system ), "only the moved caster's face invalidates the cache" );
 		Assert.IsTrue( !InCache() && OnTop(), "without it, which is drawn on top" );
 		var faces = system.ShadowMaps.Drawn.ToArray().Where( p => !IsCache( p ) ).ToArray();
 		Assert.IsTrue( faces.Length < 6 && faces.All( p => p.TargetSlice == 0 || p.Visible( mesh ).Contains( crate.Index ) ), "the first face, which copies the cache, and the faces it's drawn in" );
@@ -683,7 +696,10 @@ public class ShadowCacheTests
 		far.Position = new Vector3( -2000, 0, 0 );
 		far.ZFar = 5000;
 		var near = LookingDownX();
-		near.Position = new Vector3( 350, 0, 0 );
+		// Keep every light inside the frustum and above the 128px floor under linear pixel sizing.
+		near.Position = new Vector3( 270, 0, 0 );
+		near.Viewport = new Rect( 0, 0, 4096, 4096 );
+		near.Update();
 		var updates = RenderHost.Current.Shadows.MaxUpdatesPerFrame;
 		RenderHost.Current.Shadows.MaxUpdatesPerFrame = 2;
 		try
@@ -910,13 +926,18 @@ public class ShadowCacheTests
 	} );
 
 	/// <summary>
-	/// A planar refraction rendered from the middle of its parent's recording takes the sun cascades its parent drew, though it
-	/// leaves out a tag (the water surface) the parent draws and is smaller; a plain child view leaving the tag out draws its own.
+	/// A child can share receiver-pruned cascades only when its receiver projection and caster domain match the parent's.
 	/// </summary>
+	[DataRow( false, false, true )]
+	[DataRow( true, false, false )]
+	[DataRow( false, true, false )]
 	[TestMethod]
-	public void RefractionUsesItsParentsCascades()
+	public void RefractionSharesOnlyCompatibleCascades( bool oblique, bool excludes, bool shares )
 	{
-		foreach ( var refraction in new[] { true, false } )
+		var masks = Borealis.Shadows.ShadowReceiverMasks.Enabled;
+		// Isolate CPU receiver projection from the additional identity requirement for GPU depth masks.
+		Borealis.Shadows.ShadowReceiverMasks.Enabled = false;
+		try
 		{
 			Borealis.Shadows.ShadowMapper.ResetCache();
 			var world = new RenderWorld();
@@ -924,17 +945,16 @@ public class ShadowCacheTests
 				world.Add( new MeshObject( TestMesh( false ), new Transform( new Vector3( 300 + i % 20, i / 20 - 5, -20 ) ) ) );
 
 			using var target = ViewTarget.Create( new Vector2Int( 320, 240 ) );
-			using var childTarget = ViewTarget.Create( new Vector2Int( 160, 120 ) );
+			using var childTarget = ViewTarget.Create( target.Size );
 			using var parent = new RenderSystem { ParallelRecording = true };
 			using var child = new RenderSystem { ParallelRecording = true };
 
 			var childView = LookingDownX();
-			childView.Viewport = new Rect( 0, 0, 500, 500 );
-			childView.ExcludeTags = [new StringToken( "water-surface" ).Value];
-			if ( refraction )
+			if ( excludes ) childView.ExcludeTags = [new StringToken( "water-surface" ).Value];
+			if ( oblique )
 			{
 				var plane = new Plane( new Vector3( 0, 0, -10 ), Vector3.Down );
-				var projection = Matrix.CreateProjection( childView.ZNear, childView.ZFar, childView.FieldOfView, 1 );
+				var projection = Matrix.CreateProjection( childView.ZNear, childView.ZFar, childView.FieldOfView, 320f / 240f );
 				childView.Projection = Matrix.CreateObliqueProjection( new Transform( childView.Position, childView.Rotation ), plane, projection );
 				childView.ClipPlane = plane;
 			}
@@ -947,15 +967,14 @@ public class ShadowCacheTests
 
 			Assert.AreEqual( 1, custom.Rendered );
 			Assert.IsTrue( parent.ShadowMaps.Directional.CascadeCount > 0, "the parent draws cascades" );
-			if ( refraction )
-			{
-				Assert.AreEqual( 0, child.ShadowMaps.Passes.Length, "the refraction draws none" );
-				Assert.AreEqual( parent.ShadowMaps.Directional.CascadeCount, child.ShadowMaps.Directional.CascadeCount, "it takes the parent's" );
-			}
-			else
-			{
-				Assert.IsTrue( child.ShadowMaps.Passes.Length > 0, "a view leaving out what the parent drew draws its own" );
-			}
+			Assert.IsTrue( child.ShadowMaps.Directional.CascadeCount > 0, "the child is shadowed whether it shares or draws its own" );
+			Assert.AreEqual( shares, child.ShadowMaps.Passes.Length == 0, "only matching projections and caster domains share" );
+			if ( shares )
+				Assert.AreEqual( parent.ShadowMaps.Directional.WorldToShadowMatrices0, child.ShadowMaps.Directional.WorldToShadowMatrices0 );
+		}
+		finally
+		{
+			Borealis.Shadows.ShadowReceiverMasks.Enabled = masks;
 		}
 	}
 
@@ -1195,6 +1214,7 @@ public class ShadowCacheTests
 
 		var firstPerson = LookingDownX();
 		firstPerson.ExcludeTags = [viewer];
+		var unfiltered = LookingDownX();
 
 		using var first = new RenderSystem();
 		using var second = new RenderSystem();
@@ -1205,12 +1225,13 @@ public class ShadowCacheTests
 		Prepare( first, world, firstPerson );
 		Assert.AreNotEqual( 0, first.ShadowMaps.Passes.Length );
 
-		Prepare( second, world, LookingDownX() );
+		Prepare( second, world, unfiltered );
 		Assert.AreEqual( first.ShadowMaps.Passes.Length, second.ShadowMaps.Passes.Length, "its own cascades" );
 		CollectionAssert.Contains( second.ShadowMaps.Passes.ToArray().SelectMany( p => p.Visible( mesh ) ).ToArray(), body.Index );
 
-		Prepare( third, world, LookingDownX() );
-		Assert.AreEqual( 0, third.ShadowMaps.Passes.Length, "the same tags share the last cascades" );
+		Prepare( third, world, unfiltered );
+		Assert.AreEqual( 0, third.ShadowMaps.Passes.Length, "the same receiver view and tags share the last cascades" );
+		Assert.AreEqual( second.ShadowMaps.Directional.WorldToShadowMatrices0, third.ShadowMaps.Directional.WorldToShadowMatrices0 );
 	}
 
 	/// <summary>
@@ -1295,11 +1316,11 @@ public class ShadowCacheTests
 		CollectionAssert.Contains( Drawn( second, mesh ), gizmo.Index, "its own cube, or cascades" );
 		CollectionAssert.Contains( Drawn( second, mesh ), statue.Index, "and its own static cache" );
 
-		// The same sub-worlds share the light's maps and the frame's cascades
-		var again = LookingDownX();
-		again.SubWorlds = 1;
-		Prepare( third, world, again );
+		// Matching the sub-worlds and the actual receiver view allows both local maps and sun cascades to be shared.
+		Prepare( third, world, editor );
 		Assert.AreEqual( 0, third.ShadowMaps.Passes.Length );
+		Assert.AreEqual( second.ShadowMaps.Directional.WorldToShadowMatrices0, third.ShadowMaps.Directional.WorldToShadowMatrices0 );
+		Assert.AreEqual( 1, third.ShadowMaps.CubeShadows.Length, "the point light still publishes its map" );
 	} );
 
 	/// <summary>

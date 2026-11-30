@@ -44,13 +44,18 @@ public class TemporalUpscalerTests : GpuTest
 		context.SetTarget( default, depth );
 		context.ClearDepth();
 
-		// A few frames, the jitter moving on as a camera's does: under FidelityFX's limit of dispatches whose image views it
-		// keeps (FFX_MAX_QUEUED_FRAMES, 4), as one list holds them all
+		// A few real device frames with advancing jitter, keeping submissions in flight as a camera does.
 		for ( var i = 0; i < 3; i++ )
 		{
 			var (x, y) = upscaler.Jitter( i );
 			var frame = new TemporalUpscaler.Frame { JitterX = x, JitterY = y, Sharpness = 0.5f, FrameTimeDeltaMs = 16.6f, CameraNear = 1, CameraFovVertical = 1.2f, Reset = i == 0 };
 			Assert.IsTrue( upscaler.Dispatch( context, color, depth, motion, reactive, output, frame ), $"frame {i}" );
+			Assert.IsFalse( upscaler.Dispatch( context, color, depth, motion, reactive, output, frame ), "one FSR3 dispatch per device frame" );
+			if ( i == 2 ) break;
+			context.Finish();
+			Device.Submit( context.List );
+			Device.BeginFrame();
+			context.Begin( Device.BeginCommandList( QueueType.Graphics, "FSR3" ) );
 		}
 
 		var readback = Device.CreateBuffer( new BufferInfo { Size = DisplaySize * DisplaySize * 8, Memory = MemoryLocation.Readback, Name = "Readback" } );

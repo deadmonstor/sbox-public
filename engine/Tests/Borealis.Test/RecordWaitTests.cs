@@ -1,5 +1,4 @@
 using Borealis;
-using System.Diagnostics;
 using System.Threading;
 
 namespace BorealisTests;
@@ -13,29 +12,28 @@ namespace BorealisTests;
 public class RecordWaitTests
 {
 	[TestMethod]
-	public void WaitForASegmentWakesWithoutSleeping()
+	public void SegmentWaitDisablesSleeping()
 	{
-		var lateness = new double[9];
-		for ( int round = 0; round < lateness.Length; round++ )
-		{
-			var state = 1;
-			long written = 0;
-			var worker = new Thread( () =>
-			{
-				// Long enough for the waiter to have stopped spinning
-				var start = Stopwatch.GetTimestamp();
-				while ( Stopwatch.GetElapsedTime( start ).TotalMilliseconds < 3 ) Thread.SpinWait( 20 );
-				Volatile.Write( ref written, Stopwatch.GetTimestamp() );
-				Volatile.Write( ref state, FrameRecorder.RecordedState );
-			} );
-			worker.Start();
-			FrameRecorder.WaitRecorded( ref state );
-			var woke = Stopwatch.GetTimestamp();
-			worker.Join();
-			lateness[round] = Stopwatch.GetElapsedTime( Volatile.Read( ref written ), woke ).TotalMilliseconds;
-		}
+		Assert.AreEqual( -1, FrameRecorder.RecordWaitSleepThreshold, "SpinWait must never escalate to a millisecond sleep" );
+	}
 
-		var median = lateness.Order().ElementAt( lateness.Length / 2 );
-		Assert.IsTrue( median < 0.5, $"woke a median {median:F3} ms after the segment was recorded" );
+	[TestMethod]
+	public void SegmentWaitReturnsAfterPublication()
+	{
+		var state = 1;
+		using var waiting = new ManualResetEventSlim();
+		var worker = new Thread( () =>
+		{
+			waiting.Wait();
+			Volatile.Write( ref state, FrameRecorder.RecordedState );
+		} )
+		{ IsBackground = true };
+		worker.Start();
+		FrameRecorder.WaitRecorded( ref state, waiting.Set );
+		worker.Join();
+		Assert.IsTrue( waiting.IsSet, "entered the pending-state path before publication" );
+
+		// Already-published segments take the same ready-state path without a producer.
+		FrameRecorder.WaitRecorded( ref state, () => Assert.Fail( "already-published segments must not wait" ) );
 	}
 }

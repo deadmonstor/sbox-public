@@ -233,7 +233,7 @@ public class StagePlanTests
 		Assert.AreEqual( StageInputs.None, list.Inputs, "a reset list reads nothing" );
 
 		list.Blit( null );
-		Assert.AreEqual( StageInputs.Depth, list.Inputs, "a blit whose material hasn't drawn yet may test depth" );
+		Assert.AreEqual( StageInputs.Depth | StageInputs.Shading, list.Inputs, "a blit may test depth and sample pipeline textures" );
 
 		list.Reset();
 		list.InsertList( new CommandList( "other" ) );
@@ -244,12 +244,12 @@ public class StagePlanTests
 	}
 
 	/// <summary>
-	/// A colour-only effect doesn't make the frame resolve depth: the frame block's inputs (which decide a multisampled frame's
-	/// depth resolve) leave it out once its blit's material is known not to use depth; an effect that draws geometry keeps it.
+	/// A blit without depth testing doesn't make the frame resolve depth. It can still sample pipeline textures, including
+	/// the depth chain. An effect that draws arbitrary geometry keeps both.
 	/// AfterTransparent and AfterViewmodel run inside the scene, not in the frame block.
 	/// </summary>
 	[TestMethod]
-	public void AColourOnlyEffectReadsNoDepth()
+	public void ABlitWithoutDepthTestingNeedsNoDepthResolve()
 	{
 		var material = Fake();
 		MaterialDepthUse.Observe( material, false );
@@ -261,8 +261,8 @@ public class StagePlanTests
 
 		var plan = new StagePlan();
 		Resolve( plan, default, contents );
-		Assert.AreEqual( StageInputs.Color, plan.FrameInputs );
-		Assert.AreEqual( StageInputs.Color, Step( plan, Stage.BeforePostProcess ).Inputs );
+		Assert.AreEqual( StageInputs.Color | StageInputs.Shading, plan.FrameInputs );
+		Assert.AreEqual( StageInputs.Color | StageInputs.Shading, Step( plan, Stage.BeforePostProcess ).Inputs );
 
 		// In the frame block (AfterTransparent draws inside the scene, which has its depth)
 		var outline = contents.Layers.CreateLayer( Stage.BeforePostProcess );
@@ -298,16 +298,16 @@ public class StagePlanTests
 		var list = new CommandList( "persistent blit" );
 		list.Attributes.GrabFrameTexture( "ColorBuffer" );
 		list.Blit( material );
-		Assert.AreEqual( StageInputs.Color | StageInputs.Depth, list.Inputs, "not drawn yet: it may test depth" );
+		Assert.AreEqual( StageInputs.Color | StageInputs.Depth | StageInputs.Shading, list.Inputs, "not drawn yet: it may test depth" );
 
 		MaterialDepthUse.Observe( material, false );
-		Assert.AreEqual( StageInputs.Color, list.Inputs, "its draws don't use depth" );
+		Assert.AreEqual( StageInputs.Color | StageInputs.Shading, list.Inputs, "its shader may read the depth chain even without depth testing" );
 
 		ChangeShader( material );
-		Assert.AreEqual( StageInputs.Color | StageInputs.Depth, list.Inputs, "a new shader may test depth" );
+		Assert.AreEqual( StageInputs.Color | StageInputs.Depth | StageInputs.Shading, list.Inputs, "a new shader may test depth" );
 
 		MaterialDepthUse.Observe( material, true );
-		Assert.AreEqual( StageInputs.Color | StageInputs.Depth, list.Inputs );
+		Assert.AreEqual( StageInputs.Color | StageInputs.Depth | StageInputs.Shading, list.Inputs );
 	}
 
 	/// <summary>

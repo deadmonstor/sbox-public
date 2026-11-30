@@ -107,11 +107,11 @@ public class IdsViewTests : RenderGpuTest
 			// A warmed view, lit, then the triangles view: its first frame shows every call's ids, as the frames after do
 			for ( int i = 0; i < 6; i++ ) Frame( IdsView.None );
 			var first = Frame( IdsView.Triangles );
-			Assert.AreEqual( IdsViewResult.Drawn, IdsViewLayer.LastResult, "drawn on the first frame" );
+			Assert.AreEqual( IdsViewResult.Drawn, system.Frame.VisibilityIdsResult, "drawn on the first frame" );
 			Assert.IsNotNull( first, "the layer drew the ids" );
 			byte[] triangles = null;
 			for ( int i = 0; i < 3; i++ ) triangles = Frame( IdsView.Triangles );
-			Assert.AreEqual( IdsViewResult.Drawn, IdsViewLayer.LastResult );
+			Assert.AreEqual( IdsViewResult.Drawn, system.Frame.VisibilityIdsResult );
 			var (opaque, clear, colours) = Count( triangles );
 			var firstOpaque = Count( first ).Opaque;
 			Assert.IsTrue( firstOpaque >= opaque * 98 / 100, $"the first frame has both calls' ids ({firstOpaque} pixels against {opaque})" );
@@ -122,15 +122,15 @@ public class IdsViewTests : RenderGpuTest
 			Assert.AreEqual( twoWords ? Format.RG32Uint : Format.R32Uint, backend.IdsFormatOf( system.MainPass ), "the triangles view needs one word" );
 			// The instances view needs the second word: its ids target is made again for it, on a worker while loading
 			byte[] instances = null;
-			for ( int i = 0; i < 6 && IdsViewLayer.LastResult != IdsViewResult.Drawn || i == 0; i++ ) instances = Frame( IdsView.Instances );
-			Assert.AreEqual( IdsViewResult.Drawn, IdsViewLayer.LastResult );
+			for ( int i = 0; i == 0 || (i < 6 && system.Frame.VisibilityIdsResult != IdsViewResult.Drawn); i++ ) instances = Frame( IdsView.Instances );
+			Assert.AreEqual( IdsViewResult.Drawn, system.Frame.VisibilityIdsResult );
 			Assert.AreEqual( Format.RG32Uint, backend.IdsFormatOf( system.MainPass ), "two words for the instances view" );
 			var (boxes, _, boxColours) = Count( instances );
 			Assert.IsTrue( boxes > 2000 );
 			Assert.IsTrue( boxColours is >= 5 and <= 7, $"a colour per box ({boxColours} colours)" );
 
 			var draws = Frame( IdsView.Draws );
-			Assert.AreEqual( IdsViewResult.Drawn, IdsViewLayer.LastResult );
+			Assert.AreEqual( IdsViewResult.Drawn, system.Frame.VisibilityIdsResult );
 			var (drawn, _, drawColours) = Count( draws );
 			Assert.IsTrue( drawn > 2000 && drawColours is >= 1 and <= 5, $"a colour per draw record ({drawColours} colours over {drawn} pixels)" );
 

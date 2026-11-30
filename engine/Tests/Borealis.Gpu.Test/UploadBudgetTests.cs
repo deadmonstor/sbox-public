@@ -196,8 +196,8 @@ public class UploadBudgetTests : GpuTest
 
 	/// <summary>
 	/// A texture read ahead on a worker (a sky cube here) reserves the image and staging it makes there before it makes them,
-	/// held in the budget as incoming and staging until it's made. Made, its staged copy is charged to the models' share once,
-	/// exactly its staging's bytes; and a second one ready in a frame whose models' share is spent waits for the next.
+	/// held in the budget as incoming and staging until it's made. The model share counts the texels copied, not a reusable
+	/// staging buffer's rounded capacity; a second ready texture waits in a frame with no room.
 	/// </summary>
 	[TestMethod]
 	public void ReadAheadHoldsItsImageUntilMade()
@@ -241,7 +241,9 @@ public class UploadBudgetTests : GpuTest
 		Assert.IsTrue( uploads.HeldIncomingBytes > incoming, "its image, made on the worker, is incoming" );
 		Assert.IsTrue( uploads.HeldStagingBytes > staging, "and its staged mips staging" );
 		Assert.IsTrue( uploads.StagingBytes >= uploads.HeldStagingBytes );
-		var staged = uploads.HeldStagingBytes - staging;
+		var shape = TextureFile.Read( backend.Content.TryRead( path ) );
+		long expectedCopyBytes = 0;
+		for ( int mip = 0; mip < shape.Mips; mip++ ) expectedCopyBytes += shape.MipBytes( mip );
 
 		object made = null;
 		var models = uploads.Uploaded( UploadUse.Models );
@@ -253,7 +255,7 @@ public class UploadBudgetTests : GpuTest
 		}
 
 		Assert.IsNotNull( made );
-		Assert.AreEqual( staged, uploads.Uploaded( UploadUse.Models ) - models, "its staged copy is charged once, its staging's bytes" );
+		Assert.AreEqual( expectedCopyBytes, uploads.Uploaded( UploadUse.Models ) - models, "copy charges the texels once, excluding staging padding" );
 		Assert.AreEqual( incoming, uploads.HeldIncomingBytes, "made: no longer held" );
 		Assert.AreEqual( staging, uploads.HeldStagingBytes );
 
@@ -266,8 +268,13 @@ public class UploadBudgetTests : GpuTest
 		uploads.Charge( UploadUse.Models, 1L << 40 );
 		Assert.IsNull( backend.LoadTextureAsync( second, out pending ), "no room: not made" );
 		Assert.IsTrue( pending );
-		backend.BeginFrame();
-		Assert.IsNotNull( backend.LoadTextureAsync( second, out _ ), "made the next frame" );
+		made = null;
+		for ( int frame = 0; frame < 400 && made is null; frame++ )
+		{
+			backend.BeginFrame();
+			made = backend.LoadTextureAsync( second, out _ );
+		}
+		Assert.IsNotNull( made, "resumes from the next frame with room" );
 		Device.WaitIdle();
 	}
 

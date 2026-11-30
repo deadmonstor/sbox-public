@@ -16,7 +16,7 @@ internal static class PresetRun
 {
 	/// <summary>
 	/// The presets the command line names: <c>-presets "A;B"</c>, <c>-suite core</c>, or <c>-preset "Name"</c>, which
-	/// defaults to Sun Shadows. Names that aren't presets come back as nulls, so they fail the run.
+	/// defaults to Sun Shadows. Returns null for an invalid selection.
 	/// </summary>
 	public static (string Name, LabPreset Preset)[] Selected()
 	{
@@ -26,11 +26,23 @@ internal static class PresetRun
 				? list.Split( ';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries )
 				: [Args.String( "-preset" ) ?? "Sun Shadows"];
 
-		// -shard i/n: every nth from the ith, so n BorealisLabs can split them
-		if ( Args.String( "-shard" )?.Split( '/' ) is [var a, var b] && int.TryParse( a, out var shard ) && int.TryParse( b, out var shards ) && shard >= 1 && shard <= shards )
-			names = names.Where( ( _, i ) => i % shards == shard - 1 ).ToArray();
+		if ( names.Length == 0 )
+		{
+			Console.Error.WriteLine( "No presets named." );
+			return null;
+		}
+		var selected = names.Select( name => (Name: name, Preset: LabPresets.Find( name )) ).ToArray();
+		if ( selected.FirstOrDefault( x => x.Preset is null ) is { Name: { } unknown } )
+		{
+			Console.Error.WriteLine( $"No BorealisLab preset called '{unknown}'." );
+			return null;
+		}
 
-		return names.Select( x => (x, LabPresets.Find( x )) ).ToArray();
+		if ( !Args.Has( "-shard" ) ) return selected;
+		if ( Capturing && Args.String( "-shard" )?.Split( '/' ) is [var a, var b] && int.TryParse( a, out var shard ) && int.TryParse( b, out var shards ) && shard >= 1 && shard <= shards )
+			return selected.Where( ( _, i ) => i % shards == shard - 1 ).ToArray();
+		Console.Error.WriteLine( "-shard requires capture mode and a valid 1-based i/n." );
+		return null;
 	}
 
 	/// <summary>
@@ -40,97 +52,64 @@ internal static class PresetRun
 
 	public static int Run( Source2Backend backend, (string Name, LabPreset Preset)[] presets )
 	{
-		var width = Args.Int( "-width", 640 );
-		var height = Args.Int( "-height", 360 );
-
-		if ( !Capturing )
+		static int Positive( string flag, int fallback )
+			=> Args.Has( flag ) ? int.TryParse( Args.String( flag ), out var value ) && value > 0 ? value : 0 : fallback;
+		var width = Positive( "-width", 640 );
+		var height = Positive( "-height", 360 );
+		var captureFrame = Positive( "-capture-frame", 10 );
+		var samples = Positive( "-msaa", 1 );
+		if ( width == 0 || height == 0 || captureFrame == 0 || samples is not (1 or 2 or 4 or 8) )
 		{
-			if ( presets[0].Preset is not { } preset )
-			{
-				Log.Warning( $"Borealis Lab: no preset called {presets[0].Name}" );
-				return 1;
-			}
-
-			return Window( backend, preset, width, height );
+			Console.Error.WriteLine( "-width, -height and -capture-frame must be positive integers; -msaa must be 1, 2, 4 or 8." );
+			return 2;
 		}
 
-		// -msaa N: the capture's samples, 1, 2, 4 or 8
-		var samples = Args.Int( "-msaa", 1 ) is var msaa && msaa is 2 or 4 or 8 ? msaa : 1;
+		if ( !Capturing ) return Window( backend, presets[0].Preset, width, height );
 
 		// Lavapipe loses the blue of lit surfaces in single-sample targets; multisampled ones are right
 		if ( GoldenTruthRun.Device == "Lavapipe" && samples == 1 )
 			Log.Warning( "Borealis Lab: on Lavapipe, single-sample targets lose the blue of lit surfaces; capture with -msaa 4 (docs/reference/borealis-host.md)" );
 
-		var captureFrame = Math.Max( 1, Args.Int( "-capture-frame", 10 ) );
 		var single = Args.String( "-capture" );
 		var folder = System.IO.Path.GetFullPath( Args.String( "-out" ) ?? System.IO.Path.Combine( Environment.CurrentDirectory, "screenshots", "borealislab" ) );
-
-		// Validation with -vulkan_enable_validation, as the render tests ask for it, or -validation; synchronisation validation
-		// too with -sync-validation, as map runs take it
-		var validation = Args.Has( "-vulkan_enable_validation" ) || Args.Has( "-validation" ) || Args.Has( "-sync-validation" );
-		using var gpu = GpuDevice.Create( new DeviceOptions { ApplicationName = "Borealis Lab", Validation = validation, SynchronizationValidation = Args.Has( "-sync-validation" ), Presentation = false, Message = Message } );
-		using var device = new BackendDevice( gpu );
-		GoldenTruthRun.Adapter = gpu.Adapter.Name;
-
-		// Render tests check shading, not LOD: a golden truth run draws every model whole, without generated levels, whose
-		// subpixel silhouettes and interpolated shading the simplifier and the level pick would otherwise move
-		if ( GoldenTruthRun.Enabled ) device.GeneratedLods = false;
-
-		// A capture is the same frame on any machine, however fast: no draw is skipped for a pipeline workers are still making,
-		// and casters never move into the sun's cached far cascade, which they do after seconds of wall-clock time (a frame
-		// takes half a second on Lavapipe), as in the GPU tests
-		gpu.SkipDrawsUntilReady = false;
-		Borealis.Shadows.SettledCasters.Reset();
-		Borealis.Shadows.SettledCasters.Seconds = float.PositiveInfinity;
-		Borealis.Shadows.SettledCasters.RestlessSeconds = float.PositiveInfinity;
-		if ( validation ) GoldenTruthRun.ValidationLayer();
-		backend.Phase( $"Borealis.Gpu device ({gpu.Adapter.Name})" );
-		var previousHost = RenderHost.Current;
-		RenderHost.Current = new BackendRenderHost( device );
-		using var content = new BackendLabContent( device );
+		System.IO.Directory.CreateDirectory( folder );
+		if ( presets.Length == 0 )
+		{
+			System.IO.File.WriteAllText( System.IO.Path.Combine( folder, "results.txt" ), "\nEmpty shard: no presets assigned.\n" );
+			return 0;
+		}
 
 		var results = new List<(string Name, bool Passed, string Text)>();
-		foreach ( var (name, preset) in presets )
+		using ( var gpu = GpuDevice.Create( new DeviceOptions { ApplicationName = "Borealis Lab", Validation = GoldenTruthRun.ValidationRequested, SynchronizationValidation = Args.Has( "-sync-validation" ), Presentation = false, Message = Message } ) )
+		using ( var device = new BackendDevice( gpu ) )
 		{
-			if ( preset is null )
-			{
-				results.Add( (name, false, "no such preset") );
-				continue;
-			}
+			GoldenTruthRun.Adapter = gpu.Adapter.Name;
+			if ( gpu.ValidationEnabled ) GoldenTruthRun.ValidationLayer();
 
-			var path = single is not null && presets.Length == 1 ? System.IO.Path.GetFullPath( single ) : System.IO.Path.Combine( folder, GoldenTruthRun.ImageName( name ) );
-			System.IO.Directory.CreateDirectory( System.IO.Path.GetDirectoryName( path ) );
+			// Render tests check shading, not the subpixel changes caused by generated levels.
+			if ( GoldenTruthRun.Enabled ) device.GeneratedLods = false;
 
-			// A capture that couldn't render writes nothing, so an older file at the path mustn't stand in for it
-			if ( System.IO.File.Exists( path ) ) System.IO.File.Delete( path );
-
+			// Don't skip unfinished pipelines or move casters into the cached far cascade on a wall clock.
+			gpu.SkipDrawsUntilReady = false;
+			Borealis.Shadows.SettledCasters.Reset();
+			Borealis.Shadows.SettledCasters.Seconds = float.PositiveInfinity;
+			Borealis.Shadows.SettledCasters.RestlessSeconds = float.PositiveInfinity;
+			backend.Phase( $"Borealis.Gpu device ({gpu.Adapter.Name})" );
+			var previousHost = RenderHost.Current;
+			RenderHost.Current = new BackendRenderHost( device );
 			try
 			{
-				Capture( backend, device, content, preset, width, height, samples, captureFrame, path );
+				using var content = new BackendLabContent( device );
+				Results( backend, presets, width, height, samples, captureFrame, single, folder, results, device, content );
 			}
-			catch ( Exception e )
+			finally
 			{
-				Log.Warning( e, $"Borealis Lab: {name} failed: {e.Message}" );
-				results.Add( (name, false, $"threw {e.GetType().Name}: {e.Message}") );
-				continue;
-			}
-
-			if ( GoldenTruthRun.Enabled )
-			{
-				var golden = GoldenTruthRun.Check( preset.Name, path );
-				results.Add( (name, golden.Passed, golden.Text) );
-			}
-			else
-			{
-				results.Add( (name, true, $"captured to {path}") );
+				gpu.WaitIdle();
+				RenderHost.Current = previousHost;
 			}
 		}
 
-		gpu.WaitIdle();
-		RenderHost.Current = previousHost;
-
-		// Validation messages from the last preset's teardown
-		if ( GoldenTruthRun.Enabled && !GoldenTruthRun.Finish() ) results.Add( ("(teardown)", false, "validation messages after the last check") );
+		if ( !GoldenTruthRun.Finish() ) results.Add( ("(validation)", false, "validation was unavailable or reported errors") );
 
 		var table = string.Join( "\n", results.Select( x => $"{x.Name,-28} {x.Text}" ) );
 		var failed = results.Count( x => !x.Passed );
@@ -141,7 +120,29 @@ internal static class PresetRun
 		if ( presets.Length > 1 || single is null )
 			System.IO.File.WriteAllText( System.IO.Path.Combine( folder, "results.txt" ), summary + "\n" );
 
+		GoldenTruthRun.CompleteUpdates( failed == 0 );
 		return failed == 0 ? 0 : 1;
+	}
+
+	static void Results( Source2Backend backend, (string Name, LabPreset Preset)[] presets, int width, int height, int samples, int captureFrame, string single, string folder, List<(string Name, bool Passed, string Text)> results, BackendDevice device, BackendLabContent content )
+	{
+		foreach ( var (name, preset) in presets )
+		{
+			try
+			{
+				var path = single is not null && presets.Length == 1 ? System.IO.Path.GetFullPath( single ) : System.IO.Path.Combine( folder, GoldenTruthRun.ImageName( name ) );
+				System.IO.Directory.CreateDirectory( System.IO.Path.GetDirectoryName( path ) );
+				System.IO.File.Delete( path );
+				Capture( backend, device, content, preset, width, height, samples, captureFrame, path );
+				var result = GoldenTruthRun.Enabled ? GoldenTruthRun.Check( preset.Name, path ) : new GoldenTruthRun.Result( true, $"captured to {path}" );
+				results.Add( (name, result.Passed, result.Text) );
+			}
+			catch ( Exception e )
+			{
+				Log.Warning( e, $"Borealis Lab: {name} failed: {e.Message}" );
+				results.Add( (name, false, $"threw {e.GetType().Name}: {e.Message}") );
+			}
+		}
 	}
 
 	/// <summary>
@@ -176,6 +177,7 @@ internal static class PresetRun
 				backend.BeginFrame();
 				device.BeginFrame();
 				RenderHost.Current.NextFrame();
+				view.Time = (frame - 1) / 60f;
 				renderer.Render( lab.World, view, target );
 				backend.EndFrame();
 			}
@@ -214,13 +216,15 @@ internal static class PresetRun
 		RenderHost.Current = new BackendRenderHost( device );
 		using var content = new BackendLabContent( device );
 		var lab = LabWorld.Build( preset, content );
-		var view = NewView( lab, width, height );
+		var view = NewView( lab, clientWidth, clientHeight );
 		var renderer = new RenderSystem();
 		var target = ViewTarget.Create( new Vector2Int( clientWidth, clientHeight ), 1, TextureFormat.RGBA16161616F, renderer.DepthFormat, "Borealis Lab" );
 		backend.Phase( "Scene and window" );
 
 		var frames = Args.Int( "-frames", 0 );
-		var frameTimes = new List<double>();
+		var frameTimes = new double[frames > 1 ? frames - 1 : 4096];
+		var measured = 0;
+		Span<char> csvLine = stackalloc char[256];
 
 		// -cut-seconds S: a camera cut every S seconds, between the preset's view and one looking away from it, so shadows
 		// leave the view and come back new once they're evicted (2 s). -frame-log path: each frame's time and shadow work
@@ -240,6 +244,22 @@ internal static class PresetRun
 			{
 				var start = System.Diagnostics.Stopwatch.GetTimestamp();
 				Maps.MapRun.Pump( window );
+				if ( window.CloseRequested ) break;
+				var (w, h) = window.PixelSize;
+				if ( w <= 0 || h <= 0 )
+				{
+					System.Threading.Thread.Sleep( 16 );
+					frame--;
+					continue;
+				}
+				if ( w != target.Color.Width || h != target.Color.Height )
+				{
+					gpu.WaitIdle();
+					swapChain.Resize( w, h );
+					target.Dispose();
+					target = ViewTarget.Create( new Vector2Int( w, h ), 1, TextureFormat.RGBA16161616F, renderer.DepthFormat, "Borealis Lab" );
+					view.Viewport = new Rect( 0, 0, w, h );
+				}
 				backend.BeginFrame();
 				device.BeginFrame();
 				if ( !swapChain.Acquire( out var image ) ) image = default;
@@ -270,10 +290,11 @@ internal static class PresetRun
 
 				var ms = System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds;
 				if ( frame == 1 ) backend.Phase( "First frame" );
-				else frameTimes.Add( ms );
+				else frameTimes[measured++ % frameTimes.Length] = ms;
 
 				var stats = renderer.Stats;
-				frameLog?.WriteLine( $"{frame},{ms:F3},{(cut ? 1 : 0)},{(lookingAway ? 1 : 0)},{stats.ShadowViews},{stats.ShadowDraws},{stats.ShadowTexels},{stats.ShadowResidentBytes / (1024.0 * 1024.0):F1}" );
+				if ( frameLog is not null && csvLine.TryWrite( System.Globalization.CultureInfo.InvariantCulture, $"{frame},{ms:F3},{(cut ? 1 : 0)},{(lookingAway ? 1 : 0)},{stats.ShadowViews},{stats.ShadowDraws},{stats.ShadowTexels},{stats.ShadowResidentBytes / (1024.0 * 1024.0):F1}", out var written ) )
+					frameLog.WriteLine( csvLine[..written] );
 
 				if ( frames > 0 && frame >= frames ) break;
 			}
@@ -281,7 +302,12 @@ internal static class PresetRun
 			frameLog?.Dispose();
 			frameLog = null;
 			var summary = $"Borealis Lab: {string.Join( ", ", backend.Phases.Select( x => $"{x.Name} {x.Ms}ms" ) )}";
-			if ( frameTimes.Count > 0 ) summary += $"; {frameTimes.Count} more frames, median {frameTimes.Order().ElementAt( frameTimes.Count / 2 ):F2}ms";
+			if ( measured > 0 )
+			{
+				var count = Math.Min( measured, frameTimes.Length );
+				Array.Sort( frameTimes, 0, count );
+				summary += $"; {measured} more frames, median {frameTimes[count / 2]:F2}ms{(count < measured ? $" (last {count} frames)" : "")}";
+			}
 			if ( cuts > 0 ) summary += $"; {cuts} camera cuts";
 			Log.Info( summary );
 			Console.WriteLine( summary );

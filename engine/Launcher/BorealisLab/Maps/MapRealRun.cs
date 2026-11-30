@@ -86,10 +86,17 @@ internal static class MapRealRun
 		var gpuDriven = Args.Has( "-gpudriven" ) || (only?.Any( v => v.Contains( "-gpudriven", StringComparison.OrdinalIgnoreCase ) ) ?? false);
 		// In the order -variants names them, so runs can alternate which goes first
 		var variants = only is null ? Variants.Where( v => (gpuDriven || !v.GpuDriven) && !v.NoHiZ && !v.HiZAlways ).ToArray()
-			: only.Select( name => Variants.FirstOrDefault( v => v.Name.Equals( name, StringComparison.OrdinalIgnoreCase ) ) ).Where( v => v is not null ).ToArray();
-		if ( variants.Length == 0 )
+			: only.Select( name => Variants.FirstOrDefault( v => v.Name.Equals( name, StringComparison.OrdinalIgnoreCase ) ) ).ToArray();
+		if ( variants.Length == 0 || variants.Any( v => v is null ) )
 		{
-			Console.Error.WriteLine( $"-variants names none of {string.Join( ", ", Variants.Select( v => v.Name ) )}" );
+			Console.Error.WriteLine( $"Every -variants name must be one of {string.Join( ", ", Variants.Select( v => v.Name ) )}" );
+			return 2;
+		}
+
+		var figureFolder = Args.String( "-capture-visibility" );
+		if ( figureFolder is not null && options.Samples != 1 )
+		{
+			Console.Error.WriteLine( "-capture-visibility needs -msaa 1: the ids are read back as they are" );
 			return 2;
 		}
 
@@ -101,9 +108,7 @@ internal static class MapRealRun
 		if ( Args.Has( "-lod-ranges" ) && map.Backend.LodStore is { } labelled ) labelled.Labelled = true;
 
 		// -capture-visibility <dir>: the visibility pass's figure instead of timing (debug: needs -msaa 1)
-		var figureFolder = Args.String( "-capture-visibility" );
-		using var figure = figureFolder is not null && options.Samples == 1 ? new VisibilityFigure( gpu, options.Width, options.Height ) : null;
-		if ( figureFolder is not null && figure is null ) Console.Error.WriteLine( "-capture-visibility needs -msaa 1: the ids are read back as they are" );
+		using var figure = figureFolder is not null ? new VisibilityFigure( gpu, options.Width, options.Height ) : null;
 		map.Backend.Figure = figure;
 
 		if ( Args.Has( "-occlusion" ) && RenderHost.Current is BackendRenderHost host ) host.Occlusion = true;
@@ -156,19 +161,21 @@ internal static class MapRealRun
 		}
 		foreach ( var problem in map.Problems.Take( 10 ) ) Console.WriteLine( $"  {problem}" );
 
-		using var timestamps = gpu.CreateTimestamps( 2 * 4 );
-		var period = gpu.Capabilities.TimestampPeriod / 1e6;
-		var ticks = new ulong[2];
+		using var timestamps = new FrameGpuTimings( gpu );
 		long frameNumber = 0;
 
 		// -passes: GPU time per layer and list from timestamps around each; -pass-stats: and what each assembles and shades
 		// (which closes rendering at every layer, so the times aren't the frame's)
 		// -gpucounters [selection]: hardware counters per scope after each view's timed frames, which needs the pass timer
-		// -pass-ticks: keep absolute GPU timestamps (including warm-up) to join against an external GPU trace
-		var passTicks = Args.Has( "-pass-ticks" ) ? new List<(long Frame, PassTimer.TickTiming Timing)>() : null;
+		// -pass-ticks: stream absolute timestamps, including warm-up, to join against an external GPU trace.
+		var savePassTicks = timestamps.Supported && Args.Has( "-pass-ticks" );
+		if ( savePassTicks ) Directory.CreateDirectory( options.Output );
+		using var passTicks = savePassTicks ? File.CreateText( Path.Combine( options.Output, "map-pass-ticks.csv" ) ) : null;
+		passTicks?.WriteLine( "frame,scope,kind,start_tick,end_tick,draws" );
 		var frameTicks = passTicks is null ? null : new List<PassTimer.TickTiming>();
 		var counters = gpu.Counters;
-		using var passTimer = Args.Has( "-passes" ) || Args.Has( "-pass-stats" ) || passTicks is not null || counters is not null ? new PassTimer( gpu, statistics: Args.Has( "-pass-stats" ) ) : null;
+		using var passTimer = timestamps.Supported && (Args.Has( "-passes" ) || Args.Has( "-pass-stats" ) || passTicks is not null || counters is not null) ? new PassTimer( gpu, statistics: Args.Has( "-pass-stats" ) ) : null;
+		if ( !timestamps.Supported ) Console.WriteLine( "Graphics timestamps unavailable on this device." );
 		map.Backend.PassTimer = passTimer;
 		map.Backend.BatchSubmits = !Args.Has( "-no-batch" );
 		var counterReport = new StringBuilder();
@@ -192,6 +199,26 @@ internal static class MapRealRun
 		map.Backend.Shaders.ShareVariants = !Args.Has( "-no-share-variants" );
 		var passes = new PassTotals();
 		var timings = new List<PassTimer.Timing>();
+		long measuredFrom = long.MaxValue;
+		long nextPassRead = 0;
+		int passSamples = 0;
+		void ReadPasses( long through, bool release )
+		{
+			if ( passTimer is null ) return;
+			while ( nextPassRead <= through )
+			{
+				if ( !passTimer.TryRead( nextPassRead, timings, frameTicks ) && !release ) return;
+				if ( nextPassRead >= measuredFrom && timings.Count > 0 )
+				{
+					passes.Add( timings );
+					passSamples++;
+				}
+				if ( passTicks is not null )
+					foreach ( var timing in frameTicks )
+						passTicks.WriteLine( FormattableString.Invariant( $"{nextPassRead},\"{timing.Name.Replace( "\"", "\"\"" )}\",{timing.Kind},{timing.Start},{timing.End},{timing.Draws}" ) );
+				nextPassRead++;
+			}
+		}
 
 		// -orbit: the timed frames circle the view once around the point it looks at, so the camera moves every frame
 		var orbit = Args.Has( "-orbit" );
@@ -216,8 +243,8 @@ internal static class MapRealRun
 			var t1 = Stopwatch.GetTimestamp();
 
 			// GPU time: from the start of Borealis's frame list to after its last list, three frames back
-			var slot = (int)(frameNumber % 4);
-			map.Backend.FrameStartTimestamp = (timestamps, slot * 2);
+			map.Backend.FrameStartTimestamp = timestamps.Begin( frameNumber );
+			ReadPasses( frameNumber - PassTimer.Slots, release: true );
 			passTimer?.BeginFrame( frameNumber );
 
 			map.Render( view );
@@ -227,22 +254,13 @@ internal static class MapRealRun
 			var copyScope = passTimer?.Begin( copy, "Copy to window", PassTimer.ScopeKind.Own ) ?? -1;
 			if ( image.IsValid ) map.CopyTo( copy, image );
 			passTimer?.End( copy, copyScope );
-			copy.WriteTimestamp( timestamps, slot * 2 + 1 );
+			timestamps.End( copy, frameNumber );
 			gpu.Submit( copy, swapChain: image.IsValid ? swapChain : null );
 			if ( image.IsValid ) swapChain.Present();
 			var t3 = Stopwatch.GetTimestamp();
 
-			f.Gpu = double.NaN;
-			var old = (int)((frameNumber + 1) % 4);
-			if ( frameNumber >= 4 && timestamps.TryRead( old * 2, ticks ) ) f.Gpu = (ticks[1] - ticks[0]) * period;
-			if ( passTimer is not null && frameNumber >= 3 && passTimer.TryRead( frameNumber - 3, timings, frameTicks ) )
-			{
-				passes.Add( timings );
-				if ( passTicks is not null )
-				{
-					foreach ( var timing in frameTicks ) passTicks.Add( (frameNumber - 3, timing) );
-				}
-			}
+			f.Gpu = timestamps.Read( frameNumber - 3 );
+			ReadPasses( frameNumber - 3, release: false );
 			frameNumber++;
 
 			var s = map.System.Stats;
@@ -293,10 +311,7 @@ internal static class MapRealRun
 		if ( Args.Has( "-lod-ranges" ) && map.Backend.LodStore is { } lodStore ) LodRanges.Write( lodStore, map.Backend.LodPixels, options.Width, options.Views, options.Output );
 
 		if ( figure is not null )
-		{
-			VisibilityFigureCapture.Save( gpu, map, figure, options.Views[0], view => RenderFrame( view ), figureFolder );
-			return 0;
-		}
+			return VisibilityFigureCapture.Save( gpu, map, figure, options.Views[0], view => RenderFrame( view ), figureFolder ) ? 0 : 1;
 
 		var lines = new List<string>();
 		var csv = new StringBuilder( "view,variant,parallel,material_objects,shadows,frames,wait_ms,render_ms,collect_ms,prepare_ms,setup_ms,record_ms,worker_record_ms,stages_ms,submit_ms,copy_ms,cpu_ms,frame_ms,frame_p95_ms,gpu_ms,draws,depth_draws,shadow_draws,translucent_draws,instances,objects_visible,triangles,model_draws,binds,fragment_draws,ns_per_bind,ns_per_repeat,sets_written_per_frame,gcs,object_changes,ns_per_object_change,failed_draws,cpu_mean_ms,frame_mean_ms,gpu_mean_ms,prepass_record_ms,gpudriven,gpudriven_batches,gpudriven_buckets,gpudriven_multidraws,lists,scopes,resumed_scopes,barriers,full_barriers,layout_fixup_lists,scope_pairings\n" );
@@ -332,12 +347,25 @@ internal static class MapRealRun
 				global::Borealis.Shadows.ShadowMapper.FarCascadeCache = variant.FarCache ?? farCache;
 				global::Borealis.Shadows.ShadowMapper.CascadeTiles = cascadeTiles && !variant.NoTiles;
 				var farDraws = global::Borealis.Shadows.ShadowMapper.FarCaches.Sum( f => f.Draws );
+				MapView WorkloadView( int i ) => orbit ? Orbit( view, (i % options.Frames) / (float)options.Frames ) : view;
+				var warmupFrames = orbit ? Math.Max( options.Warmup, options.Frames ) : options.Warmup;
 
 				var warm = Stopwatch.StartNew();
-				for ( int i = 0; (i < options.Warmup || warm.Elapsed.TotalSeconds < 2) && !window.CloseRequested; i++ )
+				var quietForVariant = Stopwatch.StartNew();
+				var requestedBuilds = map.Backend.BuildsRequested;
+				int warmed = 0;
+				while ( !window.CloseRequested && warm.Elapsed.TotalSeconds < 180 && (warmed < warmupFrames || quietForVariant.Elapsed.TotalSeconds < 2) )
 				{
 					MapRun.Pump( window );
-					RenderFrame( view );
+					RenderFrame( WorkloadView( warmed ) );
+					warmed++;
+					if ( map.Backend.BuildsPending > 0 || map.Backend.BuildsRequested != requestedBuilds || gpu.PipelineLibraryCreation.Pending > 0 || gpu.DeferredPipelines.Pending > 0 ) quietForVariant.Restart();
+					requestedBuilds = map.Backend.BuildsRequested;
+				}
+				if ( window.CloseRequested || warmed < warmupFrames || quietForVariant.Elapsed.TotalSeconds < 2 )
+				{
+					Console.Error.WriteLine( $"{view.Name} {variant.Name} canceled or did not settle within 180 seconds; no benchmark report written." );
+					return 1;
 				}
 
 				var frames = new List<Frame>( options.Frames );
@@ -345,17 +373,42 @@ internal static class MapRealRun
 				var sets = map.Backend.MaterialObjectStats.SetsWritten;
 				var gcs = GC.CollectionCount( 0 );
 				passes.Clear();
+				passSamples = 0;
+				measuredFrom = frameNumber;
+				timestamps.Start( frameNumber );
 				var recordedBefore = gpu.Recorded;
 				var (fixUpsBefore, pairingsBefore) = (BackendContext.LayoutFixUps, gpu.ScopePairings);
 				var last = Stopwatch.GetTimestamp();
+				long draws = 0, depthDraws = 0, shadowDraws = 0, translucentDraws = 0, instances = 0, visible = 0, triangles = 0;
 				for ( int i = 0; i < options.Frames && !window.CloseRequested; i++ )
 				{
 					MapRun.Pump( window );
-					frames.Add( RenderFrame( orbit ? Orbit( view, i / (float)options.Frames ) : view ) );
+					frames.Add( RenderFrame( WorkloadView( i ) ) );
 					var now = Stopwatch.GetTimestamp();
 					frameTimes.Add( Stopwatch.GetElapsedTime( last, now ).TotalMilliseconds );
+					var frameStats = map.System.Stats;
+					draws += frameStats.Draws;
+					depthDraws += frameStats.DepthDraws;
+					shadowDraws += frameStats.ShadowDraws;
+					translucentDraws += frameStats.TranslucentDraws;
+					instances += frameStats.Instances;
+					visible += frameStats.ObjectsVisible;
+					triangles += frameStats.Triangles;
 					last = now;
 				}
+				if ( frames.Count != options.Frames )
+				{
+					Console.Error.WriteLine( $"Canceled during {view.Name} {variant.Name}: {frames.Count}/{options.Frames} frames; no benchmark report written." );
+					return 1;
+				}
+				gcs = GC.CollectionCount( 0 ) - gcs;
+				var setsPerFrame = (map.Backend.MaterialObjectStats.SetsWritten - sets) / (double)frames.Count;
+				var stats = (Draws: draws / (double)frames.Count, DepthDraws: depthDraws / (double)frames.Count, ShadowDraws: shadowDraws / (double)frames.Count,
+					TranslucentDraws: translucentDraws / (double)frames.Count, Instances: instances / (double)frames.Count, ObjectsVisible: visible / (double)frames.Count, Triangles: triangles / (double)frames.Count);
+				timestamps.Finish( frameNumber );
+				ReadPasses( frameNumber - 1, release: true );
+				measuredFrom = long.MaxValue;
+				Console.WriteLine( $"{view.Name} {variant.Name}: GPU samples {timestamps.Samples.Count}/{frames.Count}; pass samples {passSamples}/{frames.Count}" );
 
 				// What the timed frames recorded, per frame: lists, rendering scopes (and of them resumed), barrier calls (and of them
 				// ones waiting for every stage), layout fix-up lists and lists pairing suspended scopes
@@ -380,20 +433,18 @@ internal static class MapRealRun
 
 				if ( counters is not null )
 				{
+					measuredFrom = frameNumber;
 					var report = GpuCounterRun.Run( counters, passes, $"{view.Name} {variant.Name}", () =>
 					{
 						MapRun.Pump( window );
 						RenderFrame( view );
 					}, counterCsv );
+					measuredFrom = long.MaxValue;
 					Console.WriteLine( report );
 					counterReport.AppendLine( report );
 				}
 
 				if ( censusFolder is not null ) censusReport.AppendLine( Census( gpu, map, $"{options.Ident.Split( '.' ).Last()}-{view.Name}-{variant.Name}", censusFolder, () => RenderFrame( view ) ) );
-
-				gcs = GC.CollectionCount( 0 ) - gcs;
-				var setsPerFrame = (map.Backend.MaterialObjectStats.SetsWritten - sets) / (double)Math.Max( frames.Count, 1 );
-				var stats = map.System.Stats;
 
 				// Counted on warm frames after the timed ones, with the draw timer on (it costs a little)
 				map.Backend.TimeDraws = true;
@@ -438,13 +489,33 @@ internal static class MapRealRun
 					failed = t.Failed.Count == 0 ? "none" : $"{failedDraws} a frame: {string.Join( ", ", t.Failed.OrderByDescending( x => x.Value ).Take( 8 ).Select( x => $"{x.Key} {x.Value / Counted}" ) )}";
 				}
 
-				double M( Func<Frame, double> f ) => Percentile( frames.Select( f ).Where( x => !double.IsNaN( x ) ), 0.5 );
-
-				// Means too, as SceneLab's benchmark reports them
-				double Mean( Func<Frame, double> f ) => frames.Select( f ).Where( x => !double.IsNaN( x ) ).DefaultIfEmpty( double.NaN ).Average();
-				var cpu = M( f => f.Render + f.Copy );
-				var line = $"{view.Name,-9} {variant.Name,-22} collect {M( f => f.Collect ),6:0.000} prepare {M( f => f.Prepare ),6:0.000} setup {M( f => f.Setup ),6:0.000} record {M( f => f.Record ),6:0.000} (workers {M( f => f.WorkerRecord ):0.000}, prepass {M( f => f.Prepass ):0.000}) submit {M( f => f.Submit ),6:0.000} render {M( f => f.Render ),6:0.000} copy {M( f => f.Copy ),5:0.000} wait {M( f => f.Wait ),6:0.000} frame {Percentile( frameTimes, 0.5 ),6:0.000} gpu {M( f => f.Gpu ),6:0.000}  "
-					+ $"{stats.Draws}+{stats.DepthDraws} depth+{stats.ShadowDraws} shadow draws ({stats.TranslucentDraws} translucent, {stats.Instances} instances), {stats.ObjectsVisible} objects visible, {stats.Triangles / 1e6:0.00}M tris; {modelDraws} model draws, {binds} binds, {objectChanges} object changes, {fragmentDraws} fragment draws ({nsBind:0} ns a bind, {nsObjectChange:0} ns an object change, {nsRepeat:0} ns a repeat draw, timed), {setsPerFrame:0.0} sets written/frame, {gcs} GCs; {countsLine}; {gpuDrivenLine}{(map.System.SkyboxStats is { } sky ? $"3D skybox {sky.Draws}+{sky.DepthDraws} depth draws of {sky.ObjectsVisible} visible objects of {sky.Objects} ({sky.ObjectsFrustumCulled} frustum culled, {sky.ObjectsSizeCulled} size culled, {sky.ObjectsTagCulled} tag culled, {sky.ObjectsOcclusionCulled} occlusion culled)" : "no 3D skybox drawn")}; draws that recorded nothing: {failed}";
+				var scratch = new double[frames.Count];
+				(double Median, double Mean) Measure( Func<Frame, double> value )
+				{
+					double total = 0;
+					for ( int i = 0; i < scratch.Length; i++ ) total += scratch[i] = value( frames[i] );
+					Array.Sort( scratch );
+					return (scratch[scratch.Length / 2], total / scratch.Length);
+				}
+				var (cpu, cpuMean) = Measure( static f => f.Render + f.Copy );
+				var wait = Measure( static f => f.Wait ).Median;
+				var render = Measure( static f => f.Render ).Median;
+				var collect = Measure( static f => f.Collect ).Median;
+				var prepare = Measure( static f => f.Prepare ).Median;
+				var setup = Measure( static f => f.Setup ).Median;
+				var record = Measure( static f => f.Record ).Median;
+				var worker = Measure( static f => f.WorkerRecord ).Median;
+				var prepass = Measure( static f => f.Prepass ).Median;
+				var submit = Measure( static f => f.Submit ).Median;
+				var stages = Measure( static f => f.Stages ).Median;
+				var copy = Measure( static f => f.Copy ).Median;
+				frameTimes.Sort();
+				var frameMedian = frameTimes[frameTimes.Count / 2];
+				var frameP95 = frameTimes[(int)(0.95 * (frameTimes.Count - 1) + 0.5)];
+				var gpuMedian = timestamps.Samples.Count == 0 ? double.NaN : Percentile( timestamps.Samples, 0.5 );
+				var gpuMean = timestamps.Samples.Count == 0 ? double.NaN : timestamps.Samples.Average();
+				var line = $"{view.Name,-9} {variant.Name,-22} collect {collect,6:0.000} prepare {prepare,6:0.000} setup {setup,6:0.000} record {record,6:0.000} (workers {worker:0.000}, prepass {prepass:0.000}) submit {submit,6:0.000} render {render,6:0.000} copy {copy,5:0.000} wait {wait,6:0.000} frame {frameMedian,6:0.000} gpu {gpuMedian,6:0.000} ({timestamps.Samples.Count}/{frames.Count} samples)  "
+					+ $"{stats.Draws:0.0}+{stats.DepthDraws:0.0} depth+{stats.ShadowDraws:0.0} shadow draws, {stats.ObjectsVisible:0.0} objects visible, {stats.Triangles / 1e6:0.00}M tris per timed frame; {setsPerFrame:0.0} sets/frame, {gcs} GCs; {countsLine}; stationary diagnostics: {modelDraws} model draws, {binds} binds, {fragmentDraws} fragment draws; {gpuDrivenLine}; draws that recorded nothing: {failed}";
 				line += hizLine.Length > 0 ? $"; {hizLine.TrimEnd( ' ', ';' )}" : "";
 				Console.WriteLine( line );
 				Console.WriteLine( map.Backend.MeshletReport );
@@ -460,7 +531,7 @@ internal static class MapRealRun
 					File.AppendAllText( Path.Combine( options.Output, "lod-shimmer.md" ), $"## {view.Name} {variant.Name}\n\n{shimmer}\n\n" );
 				}
 
-				csv.AppendLine( FormattableString.Invariant( $"{view.Name},{variant.Name},{variant.Parallel},{variant.MaterialObjects},{variant.Shadows},{frames.Count},{M( f => f.Wait ):0.0000},{M( f => f.Render ):0.0000},{M( f => f.Collect ):0.0000},{M( f => f.Prepare ):0.0000},{M( f => f.Setup ):0.0000},{M( f => f.Record ):0.0000},{M( f => f.WorkerRecord ):0.0000},{M( f => f.Stages ):0.0000},{M( f => f.Submit ):0.0000},{M( f => f.Copy ):0.0000},{cpu:0.0000},{Percentile( frameTimes, 0.5 ):0.0000},{Percentile( frameTimes, 0.95 ):0.0000},{M( f => f.Gpu ):0.0000},{stats.Draws},{stats.DepthDraws},{stats.ShadowDraws},{stats.TranslucentDraws},{stats.Instances},{stats.ObjectsVisible},{stats.Triangles},{modelDraws},{binds},{fragmentDraws},{nsBind:0},{nsRepeat:0},{setsPerFrame:0.0},{gcs},{objectChanges},{nsObjectChange:0},{failedDraws},{Mean( f => f.Render + f.Copy ):0.0000},{frameTimes.DefaultIfEmpty( double.NaN ).Average():0.0000},{Mean( f => f.Gpu ):0.0000},{M( f => f.Prepass ):0.0000},{(variant.GpuDriven ? (variant.MaterialBuckets ? "materials" : "onebucket") : "classic")},{t.GpuDrivenBatches / Counted},{t.GpuDrivenBuckets / Counted},{t.GpuDrivenMultiDraws / Counted},{counts.Lists:0.00},{counts.Scopes:0.00},{counts.Resumed:0.00},{counts.Barriers:0.00},{counts.Full:0.00},{counts.FixUps:0.00},{counts.Pairings:0.00}" ) );
+				csv.AppendLine( FormattableString.Invariant( $"{view.Name},{variant.Name},{variant.Parallel},{variant.MaterialObjects},{variant.Shadows},{frames.Count},{wait:0.0000},{render:0.0000},{collect:0.0000},{prepare:0.0000},{setup:0.0000},{record:0.0000},{worker:0.0000},{stages:0.0000},{submit:0.0000},{copy:0.0000},{cpu:0.0000},{frameMedian:0.0000},{frameP95:0.0000},{gpuMedian:0.0000},{stats.Draws},{stats.DepthDraws},{stats.ShadowDraws},{stats.TranslucentDraws},{stats.Instances},{stats.ObjectsVisible},{stats.Triangles},{modelDraws},{binds},{fragmentDraws},{nsBind:0},{nsRepeat:0},{setsPerFrame:0.0},{gcs},{objectChanges},{nsObjectChange:0},{failedDraws},{cpuMean:0.0000},{frameTimes.Average():0.0000},{gpuMean:0.0000},{prepass:0.0000},{(variant.GpuDriven ? (variant.MaterialBuckets ? "materials" : "onebucket") : "classic")},{t.GpuDrivenBatches / Counted},{t.GpuDrivenBuckets / Counted},{t.GpuDrivenMultiDraws / Counted},{counts.Lists:0.00},{counts.Scopes:0.00},{counts.Resumed:0.00},{counts.Barriers:0.00},{counts.Full:0.00},{counts.FixUps:0.00},{counts.Pairings:0.00}" ) );
 			}
 
 			if ( bindingReport.Length == 0 ) bindingReport = DescribeBindings( map.Backend );
@@ -699,17 +770,11 @@ internal static class MapRealRun
 		if ( gpu.Capabilities.PipelineLibraries ) Console.WriteLine( $"Pipeline libraries in the whole run: {gpu.PipelineLibraryCreation}; guessed parts {gpu.PartGuesses.Made}, {gpu.PartGuesses.Used} linked, {gpu.PartGuesses.Wasted} wasted" );
 		Console.WriteLine( $"Pipelines made while their draws were skipped: {gpu.DeferredPipelines}" );
 		gpu.WaitIdle();
+		if ( passTicks is not null ) ReadPasses( frameNumber - 1, release: true );
 		if ( censusFolder is not null ) File.WriteAllText( Path.Combine( censusFolder, "census.md" ), censusReport.ToString() );
 		Directory.CreateDirectory( options.Output );
-		if ( passTicks is not null )
-		{
-			using var writer = File.CreateText( Path.Combine( options.Output, "map-pass-ticks.csv" ) );
-			writer.WriteLine( "frame,scope,kind,start_tick,end_tick,draws" );
-			foreach ( var (frame, timing) in passTicks )
-				writer.WriteLine( FormattableString.Invariant( $"{frame},\"{timing.Name.Replace( "\"", "\"\"" )}\",{timing.Kind},{timing.Start},{timing.End},{timing.Draws}" ) );
-		}
 		var md = new StringBuilder();
-		md.AppendLine( $"Borealis Lab -map {options.Ident} -real, {DateTime.Now:yyyy-MM-dd HH:mm}, {gpu.Adapter.Name}, {options.Width}x{options.Height} {options.Samples}x MSAA, vsync off, {options.Frames} measured frames per run (medians, ms)" );
+		md.AppendLine( $"Borealis Lab -map {options.Ident} -real, {DateTime.Now:yyyy-MM-dd HH:mm}, {gpu.Adapter.Name}, target {options.Width}x{options.Height} {options.Samples}x MSAA, swap chain {swapChain.Width}x{swapChain.Height} {swapChain.PresentMode}, {options.Frames} measured frames per run (medians, ms)" );
 		md.AppendLine();
 		md.AppendLine( $"Baked lighting: {map.LightmapTextures} lightmaps for {map.LightmappedObjects} objects and aggregates, {map.ProbeVolumes} probe volumes for {map.ProbeObjects} objects; {map.EnvMapProbesCaptured} of {map.EnvMapProbes} envmap probes captured; {map.Lights} lights ({map.BakedLights} baked); 3D skybox {(map.SkyWorld is null ? "none" : "loaded")}; occlusion culling {(RenderHost.Current.OcclusionCulling ? "on" : "off")}" );
 		md.AppendLine();

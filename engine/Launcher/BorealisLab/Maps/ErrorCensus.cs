@@ -48,6 +48,7 @@ internal static class ErrorCensus
 		if ( core.Roots.Count == 0 ) core = ContentFiles.FindGame( Environment.CurrentDirectory );
 
 		var md = new StringBuilder( $"# Error census, {DateTime.Now:yyyy-MM-dd HH:mm}, {gpu.Adapter.Name}, validation {(gpu.ValidationEnabled ? "on" : "off")}\n\n" );
+		var processed = 0;
 		foreach ( var ident in idents )
 		{
 			// A package ident, or a workshop item's id (a game package with its maps)
@@ -60,13 +61,16 @@ internal static class ErrorCensus
 
 			Console.WriteLine( $"{ident}: {folder}" );
 			md.Append( Map( gpu, ident, folder, core, output ) );
+			processed++;
 			File.WriteAllText( Path.Combine( output, "census.md" ), md.ToString() );
 		}
 
+		md.Append( $"Processed {processed} of {idents.Length} requested maps.\n\n" );
 		md.Append( $"## Device messages\n\n{(messages.IsEmpty ? "None.\n" : string.Concat( messages.OrderByDescending( m => m.Value ).Select( m => $"- {m.Value} {m.Key}\n" ) ))}" );
 		File.WriteAllText( Path.Combine( output, "census.md" ), md.ToString() );
 		Console.WriteLine( $"Written {Path.Combine( output, "census.md" )}" );
-		return errors > 0 ? 1 : 0;
+		if ( processed == 0 ) Console.Error.WriteLine( "No requested maps were available for the census." );
+		return processed == 0 || errors > 0 ? 1 : 0;
 	}
 
 	static string Map( GpuDevice gpu, string ident, string folder, ContentFiles core, string output )

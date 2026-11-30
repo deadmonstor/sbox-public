@@ -255,7 +255,7 @@ public class RelocationTests : GpuTest
 	}
 
 	/// <summary>
-	/// A move whose copy Vulkan has taken, when what follows the submit throws (a profiler's zone, here): the copy may still
+	/// A move whose copy Vulkan has taken, when what follows the submit throws: the copy may still
 	/// run, so the copy's memory isn't freed before the GPU is past it, and nothing moves. Once the GPU finishes, the next
 	/// frames free it and the buffer is as it was.
 	/// </summary>
@@ -270,24 +270,27 @@ public class RelocationTests : GpuTest
 		var memory = Device.Get( kept ).Buffer;
 		if ( Device.QueueFor( QueueType.Compute ) == Device.QueueFor( QueueType.Graphics ) ) Assert.Inconclusive( "No separate compute queue" );
 
-		var profiler = new ThrowingProfiler();
+		SyncPoint submitted = default;
 		ulong? never = null;
 		var finished = false;
 		try
 		{
-			// The copy waits for what only the host signals, and the zone after its submit throws
-			Device.Profiler = profiler;
+			// Arm the fault only for the copy, after earlier work has been flushed.
 			Device.RelocationWaitsForTests = () =>
 			{
-				profiler.Armed = true;
+				Device.AfterNativeSubmitForTests = point =>
+				{
+					submitted = point;
+					throw new InvalidOperationException( "Thrown on purpose" );
+				};
 				return new SyncPoint( QueueType.Compute, (never = DeviceLostTests.Never( Device )).Value );
 			};
 
 			Device.Allocator.Drain( block );
 			Assert.ThrowsException<InvalidOperationException>( Device.BeginFrame );
-			profiler.Armed = false;
-
-			Assert.IsFalse( Device.IsComplete( Device.LastSubmitted( QueueType.Graphics ) ), "the copy is waiting" );
+			Assert.IsTrue( submitted.IsValid, "the native submit accepted the copy before the fault" );
+			Assert.AreEqual( submitted, Device.LastSubmitted( QueueType.Graphics ), "the completion point was published" );
+			Assert.IsFalse( Device.IsComplete( submitted ), "the copy is waiting" );
 			Assert.AreEqual( memory, Device.Get( kept ).Buffer, "nothing moved" );
 			Assert.AreSame( block, Device.Get( kept ).Memory.Block );
 			Assert.AreEqual( 0, Device.RelocatedBuffers );
@@ -296,8 +299,7 @@ public class RelocationTests : GpuTest
 		}
 		finally
 		{
-			profiler.Armed = false;
-			Device.Profiler = null;
+			Device.AfterNativeSubmitForTests = null;
 			Device.RelocationWaitsForTests = null;
 			finished = never is { } value && DeviceLostTests.Signal( Device, value, Device.LastSubmitted( QueueType.Graphics ) );
 		}
@@ -313,21 +315,6 @@ public class RelocationTests : GpuTest
 		foreach ( var buffer in rest ) Device.Destroy( buffer );
 		var errors = TakeValidationErrors();
 		CollectionAssert.AreEqual( Array.Empty<string>(), errors, string.Join( ", ", errors ) );
-	}
-
-	/// <summary>Throws as the zone around a submitted list's layouts begins, while armed.</summary>
-	sealed class ThrowingProfiler : IDeviceProfiler
-	{
-		public volatile bool Armed;
-
-		public void BeginZone( nint name, uint color )
-		{
-			if ( Armed && name == Device.ApplyLayoutsZoneName ) throw new InvalidOperationException( "Thrown on purpose" );
-		}
-
-		public void EndZone()
-		{
-		}
 	}
 
 	/// <summary>
