@@ -386,6 +386,10 @@ static class StartupLoadProject
 	{
 		var projectDir = Path.GetFullPath( Project.Current.RootDirectory.FullName );
 
+		// As GameSlangShaders compiles them after: with other roots, the two disagree on the sources a compile embeds and
+		// each rewrote the other's compiled file on every launch
+		GameSlangShaders.UseProjectContentRoots();
+
 		var sw = Stopwatch.StartNew();
 
 		// Ask for the source path now rather than using AbsoluteSourcePath, which is cached from the asset's last update

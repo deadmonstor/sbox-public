@@ -24,6 +24,13 @@ internal static class GameSlangShaders
 	static IEnumerable<string> Folders() => Project.All.Where( p => p.Active && p.HasAssetsPath() ).Select( p => Path.GetFullPath( p.GetAssetsPath() ) ).Distinct( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>
+	/// The game's and its libraries' content as the Slang compiler's content roots: where their shaders' includes are found, as a
+	/// shader includes a header by its content path, and what a compile names the sources it embeds by. Every compile of a
+	/// project's shaders must see the same roots, or each rewrites the other's compiled file.
+	/// </summary>
+	internal static void UseProjectContentRoots() => SlangCompiler.ContentRoots = Folders().ToList();
+
+	/// <summary>
 	/// Whether the file at <paramref name="file"/> is shader source (<c>.slang</c>, <c>.slangh</c>, any <c>.shader</c>, or the
 	/// <c>.hlsl</c> and <c>.fxc</c> files VFX shaders include), not an offline compile.
 	/// </summary>
@@ -85,8 +92,7 @@ internal static class GameSlangShaders
 	/// <summary>Compile every active project's Slang shaders whose offline compile is missing or out of date; how many failed.</summary>
 	internal static async Task<int> CompileAsync( CancellationToken cancel = default )
 	{
-		// The game's and its libraries' content: where their shaders' includes are found, as a shader includes a header by its content path
-		SlangCompiler.ContentRoots = Folders().ToList();
+		UseProjectContentRoots();
 		var failed = 0;
 		do
 		{

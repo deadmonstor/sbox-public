@@ -37,7 +37,9 @@ public sealed partial class SlangCompiler
 	public async Task<OfflineResult> CompileOfflineAsync( string source, string output = null, Action<string> log = null, IReadOnlyList<string> vertexDefines = null )
 	{
 		vertexDefines ??= [];
-		source = Path.GetFullPath( source );
+		// As it's spelled on disk: the sources it embeds are named from it, and the asset system's lowercase path named them
+		// apart from the project scan's, so the two rewrote each other's compiled file on every launch
+		source = OnDiskCasing( Path.GetFullPath( source ) );
 		output ??= SlangOutput.PathOf( source );
 		// A VFX .shader compiles as the module it converts to; one the converter refuses fails with its reason
 		string text;
@@ -148,6 +150,21 @@ public sealed partial class SlangCompiler
 				log?.Invoke( $"{what}: {e.Errors}" );
 			}
 		}
+	}
+
+	/// <summary><paramref name="path"/> with each part spelled as it is on disk, as far as it exists; as given past that.</summary>
+	internal static string OnDiskCasing( string path )
+	{
+		var root = Path.GetPathRoot( path );
+		if ( string.IsNullOrEmpty( root ) ) return path;
+		var resolved = root;
+		foreach ( var part in path[root.Length..].Split( Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries ) )
+		{
+			var found = Directory.Exists( resolved ) ? Directory.EnumerateFileSystemEntries( resolved, part ).FirstOrDefault() : null;
+			resolved = found ?? Path.Combine( resolved, part );
+		}
+
+		return resolved;
 	}
 
 	/// <summary>
