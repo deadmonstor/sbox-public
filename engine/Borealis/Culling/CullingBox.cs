@@ -21,9 +21,13 @@ public readonly struct CullingBox
 		_forward = transform.Rotation.Forward;
 		_left = transform.Rotation.Left;
 		_up = transform.Rotation.Up;
-		_half = size * transform.Scale * 0.5f;
+		_half = (size * transform.Scale).Abs() * 0.5f;
 		CullsInside = cullsInside;
 	}
+
+	internal bool SameBounds( in CullingBox other )
+		=> CullsInside == other.CullsInside && _origin.Equals( other._origin ) && _forward.Equals( other._forward )
+			&& _left.Equals( other._left ) && _up.Equals( other._up ) && _half.Equals( other._half );
 
 	// How far the bounds' centre is along an axis from the box's, and how far the bounds reach along it
 	static void Along( Vector3 axis, Vector3 offset, Vector3 extents, out float distance, out float reach )

@@ -41,10 +41,13 @@ internal sealed partial class SpatialTree
 	/// <summary>
 	/// As <see cref="QueryClassified{T}(ref T, List{int}, out int)"/>, leaving out the subtrees <paramref name="kept"/> (from
 	/// <see cref="Mark"/>, at this <see cref="Version"/>) says have no leaf to keep; null leaves out none.
+	/// <paramref name="unsettled"/> additionally drops subtrees containing only cached casters when stamps are tracked.
 	/// </summary>
-	public void QueryClassified<T>( ref T query, List<int> results, out int rejected, bool[] kept ) where T : struct, ISpatialQuery => Query( ref query, results, true, out rejected, kept );
+	public void QueryClassified<T>( ref T query, List<int> results, out int rejected, bool[] kept, (ulong Settled, ulong Restless)? unsettled = null )
+		where T : struct, ISpatialQuery => Query( ref query, results, true, out rejected, kept, unsettled );
 
-	void Query<T>( ref T query, List<int> results, bool classified, out int rejected, bool[] kept = null ) where T : struct, ISpatialQuery
+	void Query<T>( ref T query, List<int> results, bool classified, out int rejected, bool[] kept = null, (ulong Settled, ulong Restless)? unsettled = null )
+		where T : struct, ISpatialQuery
 	{
 		rejected = 0;
 		if ( root == Null ) return;
@@ -57,12 +60,19 @@ internal sealed partial class SpatialTree
 
 		var count = 1;
 		stack[0] = root << 1;
+		var filterCasters = unsettled.HasValue && casterStates is not null;
+		var stamps = unsettled.GetValueOrDefault();
 
 		while ( count > 0 )
 		{
 			var entry = stack[--count];
 			var index = entry >> 1;
 			if ( kept is not null && !kept[index] ) continue;
+			if ( filterCasters )
+			{
+				ref readonly var state = ref casterStates[index];
+				if ( !state.Animated && state.Moved <= stamps.Settled && state.Restless <= stamps.Restless ) continue;
+			}
 			ref var node = ref nodes[index];
 
 			var inside = (entry & 1) != 0;

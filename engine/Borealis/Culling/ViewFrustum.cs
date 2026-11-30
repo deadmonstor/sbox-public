@@ -47,6 +47,16 @@ internal readonly struct ViewFrustum
 	/// <summary>Left, right, bottom, top, near and far, for culling on the GPU with the same test.</summary>
 	public Vector4 Plane( int index ) => index switch { 0 => _left, 1 => _right, 2 => _bottom, 3 => _top, 4 => _near, _ => _far };
 
+	/// <summary>The same planes in the engine's public world-space representation.</summary>
+	internal Frustum ToFrustum() => new( ToPlane( _right ), ToPlane( _left ), ToPlane( _top ), ToPlane( _bottom ), ToPlane( _near ), ToPlane( _far ) );
+
+	static Sandbox.Plane ToPlane( in Vector4 plane )
+	{
+		var normal = new Vector3( plane.x, plane.y, plane.z );
+		var length = normal.Length;
+		return length > 0 ? new Sandbox.Plane( normal / length, -plane.w / length ) : new Sandbox.Plane( normal, -plane.w );
+	}
+
 	/// <summary>
 	/// Conservative world-space box test; frustum corners can produce false positives.
 	/// </summary>

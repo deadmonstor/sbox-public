@@ -106,16 +106,51 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 	uint keptCascades;
 
 	/// <summary>
-	/// A local light's map that holds only a copy of its cache, as <see cref="Source"/> was at <see cref="SourceVersion"/>,
-	/// while the map is at <see cref="Version"/>.
+	/// Which faces hold the source's static depth alone, and the caster environment when they were last checked.
 	/// </summary>
-	readonly record struct CopiedCache( ShadowMap Source, ulong SourceVersion, ulong Version );
+	readonly record struct CopiedCache( ShadowMap Source, ulong SourceVersion, ShadowMap.FaceVersions SourceFaces, ulong Version, uint PlainFaces,
+		StaticCasterChanges World, long LocalRevision, int Structure, bool Animate, float SizeThreshold );
 
 	readonly Dictionary<ShadowMap, CopiedCache> copiedCaches = new();
 
-	/// <summary>
-	/// The sun's constants, cascades and all, for <c>DirectionalLightCB</c>.
-	/// </summary>
+	public bool KeepsLocalStaticMap( ShadowMap map, ShadowMap source, in ShadowLight light )
+	{
+		if ( !copiedCaches.TryGetValue( map, out var held ) || held.Source != source
+			|| held.Version != map.Version || held.SourceVersion != source.Version || held.PlainFaces != (map.IsCube ? 63u : 1u)
+			|| !ReferenceEquals( held.World, world.LocalCasterChanges ) || held.Structure != world.Structure
+			|| held.Animate != system.Host.Shadows.AnimatedCasters || held.SizeThreshold != SizeCull.LocalTexels )
+			return false;
+
+		var changes = world.LocalCasterChanges;
+		Rotation? spot = map.IsCube ? null : light.Rotation;
+		var range = StaticCasterChanges.CornerDistance( light.Radius, map.IsCube ? 45f : light.ConeOuter );
+		if ( changes.Faces( held.LocalRevision, light.Position, range, spot, light.ConeOuter ).Dirty != 0 ) return false;
+		copiedCaches[map] = held with { LocalRevision = changes.Revision };
+		return true;
+	}
+
+	static BBox? CasterBounds( RenderWorld world )
+	{
+		var bounds = world.Tree.Bounds;
+		var centers = world.BoundsCenter;
+		var extents = world.BoundsExtents;
+		foreach ( var candidate in world.UnculledCandidates( shadow: true ) )
+		{
+			var index = candidate >> 1;
+			if ( world.Objects[index] is CustomObject { CastShadows: false } ) continue;
+			var center = centers[index];
+			var half = extents[index];
+			var min = center - half;
+			var max = center + half;
+			// When authored bounds are absent, the candidate's stored center still participates in the cascade fit.
+			bounds = bounds is { } held
+				? new BBox( Vector3.Min( held.Mins, min ), Vector3.Max( held.Maxs, max ) )
+				: new BBox( min, max );
+		}
+		return bounds;
+	}
+
+	/// <summary>The sun's constants, cascades and all, for <c>DirectionalLightCB</c>.</summary>
 	public ref readonly GPUDirectionalLight Directional => ref mapper.DirectionalLightData;
 
 	/// <summary>The spot lights' and extra suns' shadows, as <c>ProjectedShadows</c> holds them - for the tests.</summary>
@@ -128,9 +163,10 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 	/// Choose this frame's shadow views after main-view light packing, on the main thread, as the shadow mapper makes
 	/// shadow maps. Then <see cref="BeginCull"/> and <see cref="PreparePasses"/>. Skybox suns have no cascades.
 	/// </summary>
-	public void Select( RenderWorld world, ViewPass main, LightBinnerFeature lightBinner, int featureCount, bool enabled, bool skybox = false )
+	public void Select( RenderWorld world, ViewPass main, LightBinnerFeature lightBinner, int featureCount, bool enabled, bool skybox = false, bool readsShadowsOffSurfaces = false )
 	{
 		this.world = world;
+		world.UpdateCullingBoxesRevision();
 		this.main = main;
 		this.featureCount = featureCount;
 		passes.Clear();
@@ -143,12 +179,20 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 
 		var view = main.View;
 		mapper.View = InfoOf( view, skybox );
+		mapper.View.ReadsShadowsOffSurfaces = readsShadowsOffSurfaces || receiverMasks is { EffectsReadSunShadows: true };
+		mapper.View.CullingBoxesRevision = world.CullingBoxesRevision;
+		mapper.View.CasterBounds = enabled && !skybox && world.Lighting.SunEnabled && world.Lighting.SunShadows ? CasterBounds( world ) : null;
 
 		// A view drawn before its frame's lead draws the sun's cascades for the lead, which then takes them
 		var lead = skybox ? null : view.CascadesFor;
 		mapper.HasLead = LeadCascades && lead is not null && lead != view && !lead.Reflection && !lead.Orthographic;
 		mapper.Lead = mapper.HasLead ? InfoOf( lead, false ) : default;
-		if ( mapper.HasLead ) mapper.Lead.Root = lead;
+		if ( mapper.HasLead )
+		{
+			mapper.Lead.Root = lead;
+			mapper.Lead.CullingBoxesRevision = world.CullingBoxesRevision;
+			mapper.Lead.CasterBounds = mapper.View.CasterBounds;
+		}
 		mapper.InitForView();
 
 		PrepareSun( world.Lighting, enabled || skybox );
@@ -181,13 +225,13 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 	{
 		// Cascades fit the view from its near plane, which an oblique projection leans along its clip plane
 		ProjectionToView = view.SquareViewToProjection.Inverted,
+		ReceiverProjection = view.UnjitteredViewToProjection,
 		ViewToWorldRotation = view.WorldToViewRotation.Transpose(),
 		CameraPosition = view.Position,
 		Camera = view,
 		ViewportSize = new Vector2( view.Viewport.Width, view.Viewport.Height ),
 		RenderTags = view.RenderTags,
 		ExcludeTags = view.ExcludeTags,
-		SharesCascades = view.ClipPlane is not null,
 		SubWorlds = view.SubWorlds,
 		IsSkybox = skybox,
 		IsReflection = view.Reflection,
@@ -297,46 +341,57 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 				continue;
 			}
 
-			pass.TargetMap.Version++;
+			pass.TargetMap.MarkDrawn( pass.TargetSlice );
 			if ( cascade >= 0 ) cascadeContents[cascade].MapVersion = pass.TargetMap.Version;
 			drawn.Add( pass );
 		}
 	}
 
 	/// <summary>
-	/// Draw a local light's map from <paramref name="faces"/>, unless none draws a caster and the map holds the copy of their
-	/// cache, unchanged since, that they'd leave in it. Drawn, the first face copies the cache into all of them, so the others
-	/// are drawn only if they draw casters on top.
+	/// Keep faces that already contain an unchanged cache without live casters. Restore or redraw only the others.
+	/// Backends without individual face copies retain the whole-cube copy path.
 	/// </summary>
 	void KeepOrDraw( ReadOnlySpan<ViewPass> faces )
 	{
 		var map = faces[0].TargetMap;
 		var source = faces[0].CachedStatic;
-		var plain = true;
-		foreach ( var face in faces )
-			plain &= !DrawsOnTop( face );
+		var allBits = (1u << faces.Length) - 1;
+		uint live = 0;
+		for ( int i = 0; i < faces.Length; ++i )
+			if ( DrawsOnTop( faces[i] ) ) live |= 1u << i;
 
-		// Faces left out weren't drawn after all: what the mapper counted for them goes back to the frame's budget
-		if ( plain && copiedCaches.TryGetValue( map, out var held ) && held == new CopiedCache( source, source.Version, map.Version ) )
+		uint priorPlain = 0;
+		if ( copiedCaches.TryGetValue( map, out var held ) && held.Source == source && held.Version == map.Version )
 		{
-			mapper.Refund( map, faces.Length );
-			return;
+			if ( held.SourceVersion == source.Version ) priorPlain = held.PlainFaces;
+			else if ( map.IsCube )
+			{
+				var before = held.SourceFaces;
+				for ( int i = 0; i < faces.Length; ++i )
+					if ( before[i] == source.Faces[i] ) priorPlain |= held.PlainFaces & (1u << i);
+			}
 		}
 
-		for ( int i = 0; i < faces.Length; i++ )
+		var dirty = allBits & (~priorPlain | live);
+		bool partial = map.IsCube && dirty != allBits && system.Device.SupportsShadowCubeFaceCopies;
+		for ( int i = 0; i < faces.Length; ++i )
 		{
-			if ( i > 0 && !DrawsOnTop( faces[i] ) )
+			uint bit = 1u << i;
+			bool draws = partial ? (dirty & bit) != 0 : dirty != 0 && (i == 0 || (live & bit) != 0);
+			if ( !draws )
 			{
 				mapper.Refund( map, 1 );
 				continue;
 			}
 
-			map.Version++;
-			drawn.Add( faces[i] );
+			var face = faces[i];
+			face.CopyStaticCubeFace = partial;
+			map.MarkDrawn( face.TargetSlice );
+			drawn.Add( face );
 		}
 
-		if ( plain ) copiedCaches[map] = new CopiedCache( source, source.Version, map.Version );
-		else copiedCaches.Remove( map );
+		copiedCaches[map] = new CopiedCache( source, source.Version, source.Faces, map.Version, allBits & ~live,
+			world.LocalCasterChanges, world.LocalCasterChanges.Revision, world.Structure, system.Host.Shadows.AnimatedCasters, SizeCull.LocalTexels );
 	}
 
 	/// <summary>
@@ -538,7 +593,8 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 		pass.SlopeScaledDepthBias = desc.SlopeScaledDepthBias;
 		pass.StaticFilter = desc.StaticFilter;
 		pass.TexelSized = desc.Orthographic && desc.TexelSized;
-		pass.LodTexelsPerUnit = desc.Orthographic && desc.TexelLods ? viewport.Width * pass.Root.LodScale / MathF.Max( desc.Width, 1 ) : 0;
+		var lodScale = desc.CacheTexelLods ? 1.0f : pass.Root.LodScale;
+		pass.LodTexelsPerUnit = desc.Orthographic && desc.TexelLods ? viewport.Width * lodScale / MathF.Max( desc.Width, 1 ) : 0;
 		pass.SplitsLods = desc.SplitsLods && pass.LodTexelsPerUnit > 0;
 		pass.SettledStamp = desc.SettledStamp;
 		pass.RestlessStamp = desc.RestlessStamp;
@@ -594,8 +650,6 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 		var count = passes.Count;
 		if ( count == 0 ) return;
 
-		MarkUnsettled();
-
 		groupStarts.Clear();
 		for ( int i = 0; i < count; i++ )
 		{
@@ -637,116 +691,16 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 		}, itemsPerBatch: 1 );
 	}
 
-	readonly List<UnsettledMarks> unsettledMarks = new();
-
-	/// <summary>
-	/// Whether <see cref="StaticFilter.Unsettled"/> views query only casters their cache doesn't hold (<see cref="MarkUnsettled"/>).
-	/// </summary>
+	/// <summary>Whether cached shadow overlays skip subtrees entirely held by their static maps.</summary>
 	internal static bool MarksUnsettled { get; set; } = true;
-
-	/// <summary>
-	/// Give the far cascade's <see cref="StaticFilter.Unsettled"/> view tree marks that leave out the casters its cache holds:
-	/// its filter takes none of them, and its query would otherwise visit every caster that isn't static. A light's views
-	/// query only the casters in its reach, which their own marks wouldn't make fewer than a scan of the world costs.
-	/// </summary>
-	void MarkUnsettled()
-	{
-		if ( !MarksUnsettled ) return;
-		var n = 0;
-		foreach ( var pass in passes )
-		{
-			// A local light's sphere query visits only the casters in its reach anyway
-			if ( pass.StaticFilter != StaticFilter.Unsettled || pass.LightSphere is not null || pass.TreeKept is not null || pass.CullReasons is not null ) continue;
-			if ( n == unsettledMarks.Count ) unsettledMarks.Add( new UnsettledMarks() );
-			pass.TreeKept = unsettledMarks[n++].For( world, pass );
-		}
-	}
-
-	/// <summary>
-	/// An <see cref="StaticFilter.Unsettled"/> view's tree marks, made again only when the tree or which casters count as
-	/// cached have changed since. Which casters count only changes when the world's stamps or animation do
-	/// (<see cref="RenderWorld.MovedVersion"/>, <see cref="RenderWorld.Structure"/>), the view's stamps move, or time settles one:
-	/// the world is scanned again only then, not every frame.
-	/// </summary>
-	sealed class UnsettledMarks
-	{
-		Culling.SpatialTree tree;
-		int treeVersion;
-		byte[] cached = [];
-		byte[] scratch = [];
-		int count = -1;
-		bool[] kept = [];
-
-		// What the last scan was made from
-		RenderWorld scanned;
-		long scannedMoves;
-		int scannedStructure;
-		ulong scannedSettled, scannedRestless;
-
-		// The earliest stamps of casters the scan left out that settle with time (the view's stamps reaching them), by kind
-		ulong nextSettles, nextRestlessSettles;
-
-		public bool[] For( RenderWorld world, ViewPass pass )
-		{
-			var stamps = world.MovedStamps;
-			var dynamic = world.DynamicTree;
-			var changed = false;
-
-			// Stamps that only rise can only settle more, and none of those left out is reached yet
-			var current = ReferenceEquals( scanned, world ) && scannedMoves == world.MovedVersion && scannedStructure == world.Structure
-				&& pass.SettledStamp >= scannedSettled && pass.RestlessStamp >= scannedRestless
-				&& pass.SettledStamp < nextSettles && pass.RestlessStamp < nextRestlessSettles;
-
-			if ( !current )
-			{
-				if ( scratch.Length < stamps.Length ) scratch = new byte[Math.Max( stamps.Length, scratch.Length * 2 )];
-
-				// What the cache holds, by world index: the same test the view's filter rejects them by, which keeps casters whose
-				// vertices animate at any LOD (CullRange draws them in this view however settled they are, at the LODs that animate)
-				var objects = world.Objects;
-				var now = scratch.AsSpan( 0, stamps.Length );
-				ulong plain = ulong.MaxValue, restless = ulong.MaxValue;
-				for ( int i = 0; i < stamps.Length; i++ )
-				{
-					var moved = stamps[i];
-					if ( objects[i].AnimatesVertices )
-					{
-						now[i] = 0;
-					}
-					else if ( SettledCasters.SettledBy( moved, pass.SettledStamp, pass.RestlessStamp ) )
-					{
-						now[i] = 1;
-					}
-					else
-					{
-						now[i] = 0;
-						if ( (moved & SettledCasters.Restless) != 0 ) restless = Math.Min( restless, moved & ~SettledCasters.Restless );
-						else plain = Math.Min( plain, moved );
-					}
-				}
-
-				(scanned, scannedMoves, scannedStructure, scannedSettled, scannedRestless) = (world, world.MovedVersion, world.Structure, pass.SettledStamp, pass.RestlessStamp);
-				(nextSettles, nextRestlessSettles) = (plain, restless);
-
-				changed = count != stamps.Length || !now.SequenceEqual( cached.AsSpan( 0, count ) );
-				if ( changed ) (cached, scratch) = (scratch, cached);
-			}
-
-			if ( !changed && ReferenceEquals( tree, dynamic ) && treeVersion == dynamic.Version ) return kept;
-
-			dynamic.Mark( cached.AsSpan( 0, stamps.Length ), ref kept );
-			tree = dynamic;
-			treeVersion = dynamic.Version;
-			count = stamps.Length;
-			return kept;
-		}
-	}
 
 	/// <summary>
 	/// Whether views share a map and light sphere. Frustum queries are never shared.
 	/// </summary>
 	static bool SharesQuery( ViewPass a, ViewPass b )
-		=> a.LightSphere is { } sphere && sphere == b.LightSphere && a.TargetMap == b.TargetMap;
+		=> a.LightSphere is { } sphere && sphere == b.LightSphere && a.TargetMap == b.TargetMap
+			&& a.StaticFilter == b.StaticFilter && a.TreeKept == b.TreeKept
+			&& a.SettledStamp == b.SettledStamp && a.RestlessStamp == b.RestlessStamp;
 
 	/// <summary>
 	/// Whether views sharing a light-sphere query are culled together (<see cref="RenderSystem.CullGroup"/>). Off: each on its own.
@@ -787,6 +741,22 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 	public ShadowMap GetExtraSunTarget( int sun, int resolution ) => SharedNow() is { } shared
 		? KeepTarget( ref shared.ExtraSuns[sun], resolution, system.Host.FrameCount )
 		: KeepTarget( ref extraSunTargets[sun], resolution, setups );
+
+	/// <summary>Account for this whole set before choosing any directional projection.</summary>
+	public int BudgetSunResolution( int first, int count, int resolution, bool extraSun = false )
+	{
+		var shared = SharedNow();
+		var targets = extraSun ? shared?.ExtraSuns ?? extraSunTargets : shared?.Cascades ?? cascadeTargets;
+		var targetBytes = ShadowMap.BytesFor( 1, false, TextureFormat.D32 );
+		for ( ; resolution >= 32; resolution = resolution / 2 / 32 * 32 )
+		{
+			var replacements = 0;
+			for ( int i = first; i < first + count; ++i )
+				if ( targets[i]?.Resolution != resolution ) ++replacements;
+			if ( mapper.Cache.TryFitBytes( replacements * targetBytes * resolution * resolution ) ) return resolution;
+		}
+		return 0;
+	}
 
 	/// <summary>
 	/// Sun cascade and extra sun targets this system draws into in turn with others (a cube capture's six faces, each a system of
@@ -961,6 +931,7 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 		if ( !ShadowMapper.CascadeTiles )
 		{
 			sun.SetCascadeFlags( empty, 0 );
+			mapper.PublishCascadeFlags();
 			return;
 		}
 
@@ -988,6 +959,7 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 
 		if ( tileCascades != 0 ) WarmUp();
 		sun.SetCascadeFlags( empty, lit != 0 ? tiles.BindlessIndex : 0 );
+		mapper.PublishCascadeFlags();
 	}
 
 	static bool HasCasters( ViewPass pass )
@@ -1182,18 +1154,15 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 		var view = pass.View;
 		var size = new Vector2( pass.Target.Width, pass.Target.Height );
 
-		// Copy static depth once before drawing dynamic casters. A cache held wrapped around is unwrapped. A 2D cache is drawn
-		// in (DrawCache), which costs less than a transfer copy into the depth target
+		// Restore static depth before drawing live casters. The fast 2D path can draw or unwrap cached depth.
 		var cached = pass.CachedStatic;
-		if ( clear && cached is not null && pass.TargetSlice == 0 )
+		if ( clear && cached is not null && (pass.CopyStaticCubeFace || pass.TargetSlice == 0) )
 		{
 			var scope = context.BeginGpuScope( "Shadow cache copy" );
-			var whole = !cached.IsCube && cached.Texture.Width == pass.Target.Width && cached.Texture.Height == pass.Target.Height;
-			var tiles = whole && cacheTilesForCopy == cached ? cacheTiles : null;
-			if ( tiles is not null && buildCacheTiles ) BuildCacheTiles( context, cached.Texture, tiles );
-			var drawn = whole && DrawCache( context, cached.Texture, pass.Target, pass.CacheOffset, tiles );
-			if ( !drawn && pass.CacheOffset == default ) context.CopyTexture( cached.Texture, pass.Target, cached.IsCube ? 6 : 1 );
-			else if ( !drawn ) CopyWrapped( context, cached.Texture, pass.Target, pass.CacheOffset );
+			if ( pass.CopyStaticCubeFace )
+				context.CopyShadowCubeFace( cached.Texture, pass.Target, pass.TargetSlice );
+			else
+				CopyStaticMap( context, pass, cached );
 			context.EndGpuScope( scope );
 		}
 
@@ -1228,6 +1197,15 @@ internal sealed class ShadowSystem : IShadowRenderer, IDisposable
 		context.SetViewConstants( constants, null );
 	}
 
+	void CopyStaticMap( GpuContext context, ViewPass pass, ShadowMap cached )
+	{
+		var whole = !cached.IsCube && cached.Texture.Width == pass.Target.Width && cached.Texture.Height == pass.Target.Height;
+		var tiles = whole && cacheTilesForCopy == cached ? cacheTiles : null;
+		if ( tiles is not null && buildCacheTiles ) BuildCacheTiles( context, cached.Texture, tiles );
+		if ( whole && DrawCache( context, cached.Texture, pass.Target, pass.CacheOffset, tiles ) ) return;
+		if ( pass.CacheOffset == default ) context.CopyTexture( cached.Texture, pass.Target, cached.IsCube ? 6 : 1 );
+		else CopyWrapped( context, cached.Texture, pass.Target, pass.CacheOffset );
+	}
 
 	static GpuMaterial CacheCopy => RenderHost.Current.Device.PassMaterial( GpuPassMaterial.ShadowCacheCopy );
 

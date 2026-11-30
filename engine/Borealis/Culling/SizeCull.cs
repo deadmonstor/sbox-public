@@ -1,18 +1,19 @@
 namespace Borealis.Culling;
 
 /// <summary>
-/// Screen-size culling using <c>CFrustum::ComputeScreenSize</c>, compared squared to avoid per-object square roots. A sun
-/// cascade culls by its own texel size instead (<see cref="ForPass"/>), which doesn't depend on where the camera is.
+/// Conservative projected-size culling. A sun cascade can cull by its own texel size instead (<see cref="ForPass"/>).
 /// </summary>
 internal readonly struct SizeCull
 {
-	readonly Vector3 _cameraPosition;
-	readonly float _thresholdSquared;
+	readonly Vector3 _sizePlane, _absSizePlane;
+	readonly float _sizeOffset;
 
 	// Orthographic or texel-sized: the squared bounding-sphere radius below which an object is culled, wherever it is
 	readonly float _minRadiusSquared;
 
-	public SizeCull( RenderView view )
+	public SizeCull( RenderView view ) : this( view, view.SizeCullThreshold ) { }
+
+	SizeCull( RenderView view, float threshold )
 	{
 		// Projected size doesn't depend on depth in an orthographic view: a fixed radius, a fraction of half its width as the
 		// projection that draws it has it (a custom one's, not OrthoSize's). A width or threshold that isn't positive and
@@ -20,14 +21,28 @@ internal readonly struct SizeCull
 		if ( view.Orthographic )
 		{
 			var width = OrthographicWidth( view.UnjitteredViewToProjection );
-			var minRadius = width * view.SizeCullThreshold * 0.5f;
-			if ( width > 0 && view.SizeCullThreshold > 0 && float.IsFinite( minRadius ) ) _minRadiusSquared = minRadius * minRadius;
+			var minRadius = width * threshold * 0.5f;
+			if ( width > 0 && threshold > 0 && float.IsFinite( minRadius ) ) _minRadiusSquared = minRadius * minRadius;
 			return;
 		}
 
-		_cameraPosition = view.Position;
-		var threshold = view.SizeCullThreshold * MathF.Tan( view.FieldOfView.DegreeToRadian() * 0.5f );
-		_thresholdSquared = threshold * threshold;
+		if ( !(threshold > 0) || !float.IsFinite( threshold ) ) return;
+
+		var matrix = view.UnjitteredWorldToProjection;
+		var x = new Vector3( matrix.M11, matrix.M21, matrix.M31 );
+		var y = new Vector3( matrix.M12, matrix.M22, matrix.M32 );
+		var w = new Vector3( matrix.M14, matrix.M24, matrix.M34 );
+		if ( w.LengthSquared == 0.0f ) return;
+		// The NDC gradients are (x - ndc.x * w) / clipW and the corresponding expression for y.
+		// A convex norm reaches its maximum at an endpoint, so use ±1 for the visible part of the frustum.
+		var gradient = MathF.Sqrt( MathF.Max( MathF.Max( (x - w).LengthSquared, (x + w).LengthSquared ),
+			MathF.Max( (y - w).LengthSquared, (y + w).LengthSquared ) ) );
+		if ( gradient <= 0 || !float.IsFinite( gradient ) ) return;
+
+		var scale = threshold / gradient;
+		_sizePlane = w * scale;
+		_absSizePlane = _sizePlane.Abs();
+		_sizeOffset = matrix.M44 * scale;
 	}
 
 	/// <summary>
@@ -44,12 +59,6 @@ internal readonly struct SizeCull
 	SizeCull( float minRadius )
 	{
 		_minRadiusSquared = minRadius * minRadius;
-	}
-
-	SizeCull( Vector3 position, float threshold )
-	{
-		_cameraPosition = position;
-		_thresholdSquared = threshold * threshold;
 	}
 
 	/// <summary>
@@ -76,7 +85,7 @@ internal readonly struct SizeCull
 		{
 			var light = pass.View;
 			var texels = LocalTexels / MathF.Max( light.Viewport.Width, 1 );
-			return new SizeCull( light.Position, texels * MathF.Tan( light.FieldOfView.DegreeToRadian() * 0.5f ) );
+			return new SizeCull( light, texels );
 		}
 
 		if ( !pass.TexelSized ) return new SizeCull( pass.Root );
@@ -86,14 +95,14 @@ internal readonly struct SizeCull
 		return new SizeCull( texel * CascadeTexels * 0.5f );
 	}
 
-	public bool Enabled => _thresholdSquared > 0 || _minRadiusSquared > 0;
+	public bool Enabled => _sizePlane.LengthSquared > 0 || _minRadiusSquared > 0;
 
 	/// <summary>
-	/// The camera and squared threshold, for culling on the GPU with the same test. A fixed-size cull sends its squared
-	/// minimum radius negated, and no camera.
+	/// The scaled clip-W plane, or a negated square radius with a zero normal for orthographic culling.
+	/// Zero disables culling. GPU culls apply the same test.
 	/// </summary>
 	public Vector4 CameraAndThreshold => _minRadiusSquared > 0 ? new( 0, 0, 0, -_minRadiusSquared )
-		: new( _cameraPosition.x, _cameraPosition.y, _cameraPosition.z, _thresholdSquared );
+		: new( _sizePlane, _sizeOffset );
 
 	/// <summary>
 	/// Whether an object with these world bounds is too small to draw.
@@ -101,25 +110,15 @@ internal readonly struct SizeCull
 	public bool Culls( in Vector3 center, in Vector3 extents )
 	{
 		if ( _minRadiusSquared > 0 ) return extents.LengthSquared < _minRadiusSquared;
-		if ( _thresholdSquared <= 0 ) return false;
-
-		var radiusSquared = extents.LengthSquared;
-		var distanceSquared = center.DistanceSquared( _cameraPosition );
-
-		// Inside the bounding sphere counts as full screen.
-		return distanceSquared > radiusSquared && radiusSquared < _thresholdSquared * distanceSquared;
+		var limit = Vector3.Dot( _sizePlane, center ) + _sizeOffset - Vector3.Dot( _absSizePlane, extents );
+		return limit > 0 && extents.LengthSquared < limit * limit;
 	}
 
 	/// <summary>
-	/// Conservatively reject a whole box using its maximum radius and nearest camera distance.
+	/// Conservatively reject a whole box using its maximum radius and nearest supported clip W.
 	/// </summary>
 	public bool CullsAll( in Vector3 min, in Vector3 max )
 	{
-		if ( _minRadiusSquared > 0 ) return ((max - min) * 0.5f).LengthSquared < _minRadiusSquared;
-		if ( _thresholdSquared <= 0 ) return false;
-
-		var radiusSquared = ((max - min) * 0.5f).LengthSquared;
-		var distanceSquared = _cameraPosition.Clamp( min, max ).DistanceSquared( _cameraPosition );
-		return distanceSquared > radiusSquared && radiusSquared < _thresholdSquared * distanceSquared;
+		return Culls( (max + min) * 0.5f, (max - min) * 0.5f );
 	}
 }

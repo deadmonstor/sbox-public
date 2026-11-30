@@ -121,7 +121,7 @@ float ShadowNoise( float2 vScreenPos )
 // noise-free: 2, 3 and 4 taps per axis give 4, 9 and 16 fetches. Soft lights (hardness below 1) spread
 // the tent over a coarser grid; hard ones (above 1) sharpen it around 0.5.
 //--------------------------------------------------------------------------------------------------
-float SampleShadowTent( ShadowPCFInput i, uint nAxisTaps )
+float SampleShadowTent( ShadowPCFInput i, uint nAxisTaps, bool reuseCentre = false, float weightedCentre = 0.0 )
 {
     const float flSpread = max( rcp( i.Hardness ), 1.0 );
     const float flSharpen = max( i.Hardness, 1.0 );
@@ -137,7 +137,7 @@ float SampleShadowTent( ShadowPCFInput i, uint nAxisTaps )
     // rounding as unrolled: a tap's whole-texel offsets come from integers, as the constants they were, so the compiler
     // can't regroup the sums that round
     float2 vFloor = floor( vGridPosition );
-    float flVisibility = 0.0;
+    float flVisibility = weightedCentre;
     [loop]
     for ( uint y = 0; y < nAxisTaps; y++ )
     {
@@ -150,6 +150,8 @@ float SampleShadowTent( ShadowPCFInput i, uint nAxisTaps )
                 uint x = x0 + dx;
                 if ( x >= nAxisTaps )
                     break;
+                if ( reuseCentre && x > 0 && x < 3 && y > 0 && y < 3 )
+                    continue;
 
                 // k - ( taps - 1 ) and k - ( taps - 2 ), k twice the tap's index
                 int2 c0 = 2 * int2( x, y ) + 1 - int( nAxisTaps );
@@ -172,7 +174,7 @@ float SampleShadowTent( ShadowPCFInput i, uint nAxisTaps )
 // the same but where a caster edge lies only in its outer ring, at a penumbra's faint end. A cascade takes these first and
 // the other twelve only where they don't agree: most receivers are lit or shadowed through and through
 //--------------------------------------------------------------------------------------------------
-float SampleShadowTentCentre( ShadowPCFInput i )
+float SampleShadowTentCentre( ShadowPCFInput i, out float weightedCentre )
 {
     const float flGrid = i.InvShadowMapRes * max( rcp( i.Hardness ), 1.0 );
     const float flCompareDepth = saturate( i.ShadowPos.z + i.Bias );
@@ -182,6 +184,7 @@ float SampleShadowTentCentre( ShadowPCFInput i )
     float2 vFloor = floor( vGridPosition );
     float flMin = 1.0;
     float flMax = 0.0;
+    weightedCentre = 0.0;
     [unroll]
     for ( uint y = 1; y <= 2; y++ )
     {
@@ -193,6 +196,7 @@ float SampleShadowTentCentre( ShadowPCFInput i )
             float2 w1 = 4.0 - abs( float2( c0 + 1 ) - vPhase );
             float2 vUV = ( ( vFloor + float2( 2 * c0 + 1 ) * 0.5 ) + w1 / ( w0 + w1 ) ) * flGrid;
             float flTap = i.ShadowMap.SampleCmpLevelZero( ShadowDepthPCFSampler, vUV, flCompareDepth );
+            weightedCentre += ( w0.x + w1.x ) * ( w0.y + w1.y ) * flTap;
             flMin = min( flMin, flTap );
             flMax = max( flMax, flTap );
         }

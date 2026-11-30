@@ -87,7 +87,10 @@ struct ProjectedShadowCube
 
 		ProjectedShadowCubeStruct shadow = ProjectedCubeShadows[shadowCubeIndex];
 		float3 toLight = shadow.LightPosition - fragPos;
-		float3 lightDir = normalize( toLight );
+		float distanceSq = dot( toLight, toLight );
+		if ( distanceSq <= 1e-12f )
+			return fragPos;
+		float3 lightDir = toLight * rsqrt( distanceSq );
 
 		// Determine cube face and project fragment into shadow clip space
 		int cubeFaceIndex = GetCubemapFace( lightDir );
@@ -117,18 +120,10 @@ struct ProjectedShadowCube
 
 		float3 worldToLight = shadow.LightPosition - worldPosition;
 		float distance = length( worldToLight );
+		if ( distance <= 1e-6f )
+			return 1.0f;
 
 		float3 lightDirectionN = worldToLight / distance;
-
-		float3 upReference = ( abs( lightDirectionN.z ) < 0.999f ) ? float3( 0.0f, 0.0f, 1.0f ) : float3( 0.0f, 1.0f, 0.0f );
-		float3 sideVector = normalize( cross( lightDirectionN, upReference ) );
-		float3 upVector = cross( sideVector, lightDirectionN );
-		float hardness = shadow.ShadowHardness > 0.0f ? shadow.ShadowHardness : 1.0f;
-		float filterScale = rcp( hardness );
-
-		// bigger radius gives more blur
-		sideVector *= shadow.InvShadowMapRes * filterScale;
-		upVector *= shadow.InvShadowMapRes * filterScale;
 
 		// Transform the Light-relative position into shadow space (The light shadow view is pre-translated wrt the main view).
 		// The wave's faces one at a time, each wave-uniform, so the face's matrix is scalar: read per lane, its sixteen
@@ -152,12 +147,22 @@ struct ProjectedShadowCube
 
 		float shadowVisibility = 0.0f;
 
+	#ifdef FORCE_BILINEAR_PCF_SHADOWS_ONLY
+		shadowVisibility = shadowMapTextureCube.SampleCmpLevelZero( ShadowDepthPCFSampler, lightDirectionN, compareDistance );
+	#else
 		if ( UserShadowFilterQuality == 0 )
 		{
 			shadowVisibility = shadowMapTextureCube.SampleCmpLevelZero( ShadowDepthPCFSampler, lightDirectionN, compareDistance );
 		}
 		else
 		{
+			float3 upReference = abs( lightDirectionN.z ) < 0.999f ? float3( 0, 0, 1 ) : float3( 0, 1, 0 );
+			float3 sideVector = normalize( cross( lightDirectionN, upReference ) );
+			float3 upVector = cross( sideVector, lightDirectionN );
+			float scale = shadow.InvShadowMapRes * rcp( shadow.ShadowHardness > 0.0f ? shadow.ShadowHardness : 1.0f );
+			sideVector *= scale;
+			upVector *= scale;
+
 			// 4, 6 or 8 taps on one disk (Bevy filters cubes with 8; ShadowCubeDiskTap). Every tap is a hardware 2x2
 			// compare, so few are needed
 			uint nTaps = UserShadowFilterQuality == 1 ? 4 : UserShadowFilterQuality == 2 ? 6 : 8;
@@ -180,6 +185,7 @@ struct ProjectedShadowCube
 			}
 			shadowVisibility /= nTaps;
 		}
+	#endif
 
 		// PCF is overly blurry, squaring gets us a tighter shadow
 		shadowVisibility = shadowVisibility * shadowVisibility;

@@ -40,10 +40,15 @@ internal partial class ShadowMapper
 		}
 
 		var cacheEntry = GetOrCreateCacheEntry( light, isCube: false, flScreenSize );
+		if ( cacheEntry is null )
+		{
+			Denied = ShadowDenial.Budget;
+			return InvalidShadowIndex;
+		}
 		if ( Waits( light, cacheEntry ) )
 			return InvalidShadowIndex;
 
-		if ( ReusesLocalMap( cacheEntry, out var inFlight ) )
+		if ( ReusesLocalMap( light, cacheEntry, out var inFlight ) )
 			return AddProjectedShadow( cacheEntry );
 
 		Matrix ScaleBias = Matrix.Identity;
@@ -57,11 +62,11 @@ internal partial class ShadowMapper
 		// Static lights, and ones that have kept still, draw their static and settled casters once into a cache that's copied in
 		// each update, and only the casters that move are drawn on top
 		var faces = 1;
-		if ( DrawsCache( light, cacheEntry, inFlight ) )
+		var staticView = shadowView;
+		var staticFaces = StaticFacesThisUpdate( cacheEntry, inFlight );
+		if ( staticFaces != 0 && TryToCache( light, cacheEntry, ref staticView, staticFaces ) )
 		{
 			faces = 2;
-			var staticView = shadowView;
-			ToCache( light, cacheEntry, ref staticView );
 			Renderer.RenderShadowView( staticView );
 		}
 
@@ -72,7 +77,7 @@ internal partial class ShadowMapper
 		GPUProjectedShadow shadow;
 		shadow.WorldToShadowMatrix = ScaleBias * viewProjection.Transpose();
 		shadow.ShadowMapTextureIndex = 0; // filled in by ResolveTextureIndices
-		shadow.ShadowHardness = 1.0f + light.Hardness * 4.0f;
+		shadow.ShadowHardness = cacheEntry.Hardness;
 		shadow.InvShadowMapRes = 1.0f / (float)cacheEntry.ShadowMap.Resolution;
 
 		cacheEntry.Projected = shadow;
@@ -86,6 +91,7 @@ internal partial class ShadowMapper
 		// The bias as the light has it now, on a map drawn now or kept
 		var shadow = cacheEntry.Projected;
 		shadow.WorldToShadowMatrix = WithCompareBias( shadow.WorldToShadowMatrix, cacheEntry.Bias );
+		shadow.ShadowHardness = cacheEntry.Hardness;
 		GPUProjectedShadows.Add( shadow );
 		ProjectedShadowMaps.Add( cacheEntry.ShadowMap );
 		SpotEntries.Add( cacheEntry );

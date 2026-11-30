@@ -90,6 +90,9 @@ internal struct ShadowViewInfo
 	/// </summary>
 	public System.Numerics.Matrix4x4 ProjectionToView;
 
+	/// <summary>Actual unjittered projection including oblique receiver clipping.</summary>
+	public Matrix ReceiverProjection;
+
 	/// <summary>
 	/// Turns view space directions into world space directions, row-vector convention. Rotation only.
 	/// </summary>
@@ -123,12 +126,14 @@ internal struct ShadowViewInfo
 	/// </summary>
 	public bool IgnoreLocalExcludeTags;
 
-	/// <summary>
-	/// A planar refraction's view (<see cref="RenderView.ClipPlane"/>): it takes the cascades another view drew this frame
-	/// whatever tags it leaves out and with fewer sub-worlds (the debug ones), as native's views do; what it leaves out is the
-	/// surface it looks through.
-	/// </summary>
-	public bool SharesCascades;
+	/// <summary>Whether a declared reader can sample directional shadows outside the camera's receiver volume.</summary>
+	public bool ReadsShadowsOffSurfaces;
+
+	/// <summary>A world-local revision incremented when the caster culling boxes change.</summary>
+	public int CullingBoxesRevision;
+
+	/// <summary>Conservative world geometry bounds for fitting the upstream end of the cascade.</summary>
+	public BBox? CasterBounds;
 
 	/// <summary>
 	/// The sub-worlds the view draws (<see cref="RenderView.SubWorlds"/>), whose casters its shadow views draw too.
@@ -228,6 +233,9 @@ internal struct ShadowViewDesc
 	/// </summary>
 	public bool TexelLods;
 
+	/// <summary>Pick orthographic LODs independently of the camera when drawing a cache and its overlays.</summary>
+	public bool CacheTexelLods;
+
 	/// <summary>
 	/// With <see cref="TexelLods"/> in the far cascade's cache and the view over it: a static caster that animates only some of
 	/// its LODs is cached at the others (<see cref="ViewPass.SplitsLods"/>).
@@ -291,6 +299,12 @@ internal interface IShadowRenderer
 	/// </summary>
 	System.Numerics.Matrix4x4 RenderShadowView( in ShadowViewDesc view );
 
+	/// <summary>Admit a group of directional targets at a common resolution, or return 0 if the budget can't hold them.</summary>
+	int BudgetSunResolution( int first, int count, int resolution, bool extraSun = false ) => resolution;
+
+	/// <summary>Whether a local map is already the plain static copy this unchanged world would produce.</summary>
+	bool KeepsLocalStaticMap( ShadowMap map, ShadowMap source, in ShadowLight light ) => false;
+
 	/// <summary>
 	/// The depth target a sun cascade renders into this frame.
 	/// </summary>
@@ -322,18 +336,36 @@ internal sealed class ShadowMap : IDisposable
 		Resolution = resolution;
 		IsCube = isCube;
 		Format = format;
+		System.Threading.Interlocked.Add( ref device.ShadowMapReservedBytes, BytesFor( resolution, isCube, format ) );
 	}
 
 	public bool HasTexture => texture is not null;
 
 	/// <summary>Its texture's bytes once it exists, before the driver's own overhead; 0 before.</summary>
-	public long Bytes => texture is null ? 0 : (long)Resolution * Resolution * (IsCube ? 6 : 1) * (Format == TextureFormat.D16 ? 2 : 4);
+	public long Bytes => texture is null ? 0 : BytesFor( Resolution, IsCube, Format );
+
+	internal static long BytesFor( int resolution, bool cube, TextureFormat format )
+		=> (long)resolution * resolution * (cube ? 6 : 1) * (format == TextureFormat.D16 ? 2 : 4);
 	public bool IsDisposed { get; private set; }
 
 	/// <summary>
 	/// Moves on each time a shadow view draws into it, so a copy of it can tell whether it changed.
 	/// </summary>
 	public ulong Version { get; set; }
+
+	[System.Runtime.CompilerServices.InlineArray( 6 )]
+	internal struct FaceVersions
+	{
+		ulong first;
+	}
+
+	internal FaceVersions Faces;
+
+	internal void MarkDrawn( int slice )
+	{
+		++Version;
+		if ( IsCube ) Faces[slice] = Version;
+	}
 
 	/// <summary>
 	/// The frame a sun's cascade or extra sun last asked for it as its target: the host's (<see cref="RenderHost.FrameCount"/>)
@@ -354,8 +386,19 @@ internal sealed class ShadowMap : IDisposable
 
 	public void Dispose()
 	{
-		if ( texture is not null ) System.Threading.Interlocked.Add( ref device.ShadowMapBytes, -Bytes );
-		texture?.Dispose();
+		if ( IsDisposed ) return;
+		var bytes = BytesFor( Resolution, IsCube, Format );
+		if ( texture is { } allocated )
+		{
+			System.Threading.Interlocked.Add( ref device.ShadowMapRetiringBytes, bytes );
+			allocated.DisposeAfterRetirement( () =>
+			{
+				System.Threading.Interlocked.Add( ref device.ShadowMapBytes, -bytes );
+				System.Threading.Interlocked.Add( ref device.ShadowMapRetiringBytes, -bytes );
+				System.Threading.Interlocked.Add( ref device.ShadowMapReservedBytes, -bytes );
+			} );
+		}
+		else System.Threading.Interlocked.Add( ref device.ShadowMapReservedBytes, -bytes );
 		texture = null;
 		IsDisposed = true;
 	}

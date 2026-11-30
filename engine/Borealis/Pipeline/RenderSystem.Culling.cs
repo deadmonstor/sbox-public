@@ -8,20 +8,23 @@ public sealed partial class RenderSystem
 	readonly List<int> candidates = new();
 	bool occlusionWanted;
 
+	// A child view must not mutate a world an earlier recording still reads.
+	static void ResolveCollectAnimation( RenderWorld world )
+	{
+		if ( world.Rendering > 1 ) return;
+		using var animation = Zones.CollectAnimation.Start();
+		world.ResolveAnimation();
+	}
+
 	/// <summary>
 	/// Collect visible objects for the main view.
 	/// </summary>
-	internal void Collect( RenderWorld world, RenderView view, ref RenderStats stats )
+	internal void Collect( RenderWorld world, RenderView view, ref RenderStats stats, bool resolveAnimation = true )
 	{
 		frame.World = world;
 		frame.View = view;
 		frame.Settings = FrameSettings.Of( Host );
-		// Not in a view rendered while another render of the world is under way (a child view's): its frame reads them
-		if ( world.Rendering <= 1 )
-		{
-			using var animation = Zones.CollectAnimation.Start();
-			world.ResolveAnimation();
-		}
+		if ( resolveAnimation ) ResolveCollectAnimation( world );
 
 		mainPass.Reset( features.Count );
 		mainPass.View = view;
@@ -55,7 +58,16 @@ public sealed partial class RenderSystem
 
 		var inFrustum = FindCandidates( world, mainPass, candidates, out var inTree, out var rejected, sizeCull: !reasons );
 		stats.ObjectsSizeCulled += rejected;
-		if ( reasons ) stats.ObjectsFrustumCulled += world.Count - candidates.Count;
+		if ( reasons )
+		{
+			var subWorlds = world.SubWorlds;
+			var eligible = 0;
+			foreach ( var subWorld in subWorlds )
+				if ( view.ShowsSubWorld( subWorld ) ) eligible++;
+			foreach ( var candidate in candidates )
+				if ( view.ShowsSubWorld( subWorlds[candidate >> 1] ) ) eligible--;
+			stats.ObjectsFrustumCulled += eligible;
+		}
 
 		using var cull = Zones.CollectCull.Start();
 		var typeFeatures = PrepareCullFeatures( world );
@@ -123,6 +135,7 @@ public sealed partial class RenderSystem
 		JobDispatcher.For( chunks, this, static ( system, c ) =>
 		{
 			using var rendering = RenderHost.Rendering( system.Host );
+			using var allocations = RendererAllocations.Measure();
 			var (world, pass, candidates, inTree, inFrustum, typeFeatures) = system.chunkCull;
 			var start = c * CullChunkCandidates;
 			var end = Math.Min( start + CullChunkCandidates, candidates.Count );
@@ -161,23 +174,26 @@ public sealed partial class RenderSystem
 			return true;
 		}
 
-		var size = sizeCull && !pass.KeepsSmallCasters ? SizeCull.ForPass( pass ) : default;
+		// Cube faces share a light-sphere query, but each has its own perspective size plane.
+		var size = sizeCull && !pass.KeepsSmallCasters && pass.TargetMap is not { IsCube: true } ? SizeCull.ForPass( pass ) : default;
 
 		// Avoid traversing static objects for dynamic-only shadows.
 		var tree = pass.StaticFilter is StaticFilter.NoStatic or StaticFilter.SettledNoStatic or StaticFilter.Unsettled ? world.DynamicTree : world.Tree;
+		(ulong, ulong)? unsettled = ShadowSystem.MarksUnsettled && pass.StaticFilter == StaticFilter.Unsettled
+			? (pass.SettledStamp, pass.RestlessStamp) : null;
 
 		using var zone = Zones.TreeQuery.Start();
 		bool inFrustum;
 		if ( pass.LightSphere is { } sphere )
 		{
 			var query = new SpatialTree.SphereQuery { Center = sphere.Center, Radius = sphere.Radius, Size = size };
-			tree.QueryClassified( ref query, candidates, out rejected, pass.TreeKept );
+			tree.QueryClassified( ref query, candidates, out rejected, pass.TreeKept, unsettled );
 			inFrustum = false;
 		}
 		else
 		{
 			var query = new SpatialTree.FrustumQuery { Frustum = pass.View.Frustum, Size = size };
-			tree.QueryClassified( ref query, candidates, out rejected, pass.TreeKept );
+			tree.QueryClassified( ref query, candidates, out rejected, pass.TreeKept, unsettled );
 			inFrustum = true;
 		}
 
@@ -208,6 +224,7 @@ public sealed partial class RenderSystem
 		var full = !ReferenceEquals( excludedWorld, world ) || excludedStructure != world.Structure || excludedFeatureCount != features.Count
 			|| excludedSubWorlds != view.SubWorlds || !excludedTags.AsSpan().SequenceEqual( view.ExcludeTags ) || !excludedRenderTags.AsSpan().SequenceEqual( view.RenderTags );
 		if ( !full && excludedChanges == world.Changes ) return excludedCasterCount > 0;
+		if ( !world.TryGetShadowChangedSlots( excludedChanges, out var first, out var second ) ) full = true;
 
 		var objects = world.Objects;
 		if ( full )
@@ -222,24 +239,29 @@ public sealed partial class RenderSystem
 
 		var subWorlds = world.SubWorlds;
 		var types = world.ObjectTypeIndices;
-		var changedAt = world.ChangedAt;
-		var typeFeatures = PrepareCullFeatures( world );
-		for ( int i = 0; i < objects.Length; i++ )
+		var featuresByType = PrepareCullFeatures( world );
+		if ( full )
+			for ( int i = 0; i < objects.Length; ++i ) UpdateExcludedCaster( view, i, objects, subWorlds, types, featuresByType );
+		else
 		{
-			if ( !full && changedAt[i] <= excludedChanges ) continue;
-
-			var obj = objects[i];
-			var feature = typeFeatures[types[i]];
-			var excluded = view.ShowsSubWorld( subWorlds[i] ) && view.ExcludesTags( obj.Tags, obj.IsWorld ) && view.IncludesTags( obj.Tags, obj.IsWorld )
-				&& feature >= 0 && features[feature].DrawsShadows && features[feature].CastsShadow( obj );
-			if ( excluded == excludedCasters[i] ) continue;
-
-			excludedCasters[i] = excluded;
-			excludedCasterCount += excluded ? 1 : -1;
+			foreach ( var i in first ) UpdateExcludedCaster( view, i, objects, subWorlds, types, featuresByType );
+			foreach ( var i in second ) UpdateExcludedCaster( view, i, objects, subWorlds, types, featuresByType );
 		}
 
 		excludedChanges = world.Changes;
 		return excludedCasterCount > 0;
+	}
+
+	void UpdateExcludedCaster( RenderView view, int i, ReadOnlySpan<RenderObject> objects, ReadOnlySpan<byte> subWorlds,
+		ReadOnlySpan<int> types, int[] featuresByType )
+	{
+		var obj = objects[i];
+		var feature = featuresByType[types[i]];
+		var excluded = view.ShowsSubWorld( subWorlds[i] ) && view.ExcludesTags( obj.TagData, obj.IsWorld ) && view.IncludesTags( obj.TagData, obj.IsWorld )
+			&& feature >= 0 && features[feature].DrawsShadows && features[feature].CastsShadow( obj );
+		if ( excluded == excludedCasters[i] ) return;
+		excludedCasters[i] = excluded;
+		excludedCasterCount += excluded ? 1 : -1;
 	}
 
 	/// <summary>
@@ -272,7 +294,6 @@ public sealed partial class RenderSystem
 		var extents = world.BoundsExtents;
 		var subWorlds = world.SubWorlds;
 		var reasons = pass.CullReasons;
-		var members = pass.ResidentMembers;
 		var holds = pass.ResidentHolds;
 		var boxes = System.Runtime.InteropServices.CollectionsMarshal.AsSpan( world.CullingBoxes );
 		var receivers = shadow && pass.HasReceivers;
@@ -284,11 +305,11 @@ public sealed partial class RenderSystem
 			var entry = entries[k];
 			var i = entry >> 1;
 
-			// Drawn from the main view's resident list
+			// Drawn from this view's resident list.
 			if ( holds is not null && i < holds.Length && holds[i] ) continue;
 
-			// Drawn from the view's resident list (its query leaves most of these out already)
-			if ( members is not null && i < members.Length && members[i] != 0 ) continue;
+			// A hidden sub-world is outside the view, not a frustum-, size- or tag-culled object.
+			if ( !root.ShowsSubWorld( subWorlds[i] ) ) continue;
 
 			if ( !(inFrustum && (entry & 1) != 0) && !frustum.Intersects( centers[i], extents[i] ) )
 			{
@@ -308,8 +329,6 @@ public sealed partial class RenderSystem
 				reason = CullReason.Size;
 			}
 
-			// Another world's objects that this view doesn't draw aren't culled: they aren't in its view at all
-			if ( !root.ShowsSubWorld( subWorlds[i] ) ) continue;
 			var obj = objects[i];
 			if ( reason == CullReason.None && !root.ShowsShown( obj ) )
 			{
@@ -365,20 +384,21 @@ public sealed partial class RenderSystem
 		for ( int p = first + 1; p < end; p++ )
 		{
 			var other = passes[p];
-			if ( !other.IsShadow || other.Root != pass.Root || other.StaticFilter != pass.StaticFilter || other.ResidentMembers != pass.ResidentMembers
+			if ( !other.IsShadow || other.Root != pass.Root || other.StaticFilter != pass.StaticFilter
 				|| other.ResidentHolds != pass.ResidentHolds || other.TexelSized != pass.TexelSized || other.CullReasons is not null
 				|| other.LightSphere != pass.LightSphere || other.SplitsLods != pass.SplitsLods || other.SettledStamp != pass.SettledStamp
 				|| other.RestlessStamp != pass.RestlessStamp || other.NewlySettled != pass.NewlySettled ) return false;
 		}
 
 		var root = pass.Root;
-		var sizeCull = pass.KeepsSmallCasters ? default : SizeCull.ForPass( pass );
+		Span<SizeCull> faceSizes = stackalloc SizeCull[end - first];
+		for ( int p = first; p < end; ++p )
+			faceSizes[p - first] = passes[p].KeepsSmallCasters ? default : SizeCull.ForPass( passes[p] );
 		var filter = pass.StaticFilter;
 		var objects = world.Objects;
 		var centers = world.BoundsCenter;
 		var extents = world.BoundsExtents;
 		var subWorlds = world.SubWorlds;
-		var members = pass.ResidentMembers;
 		var holds = pass.ResidentHolds;
 		var boxes = System.Runtime.InteropServices.CollectionsMarshal.AsSpan( world.CullingBoxes );
 		var types = world.ObjectTypeIndices;
@@ -388,8 +408,6 @@ public sealed partial class RenderSystem
 		{
 			var i = entries[k] >> 1;
 			if ( holds is not null && i < holds.Length && holds[i] ) continue;
-			if ( members is not null && i < members.Length && members[i] != 0 ) continue;
-			if ( k < inTree && sizeCull.Culls( centers[i], extents[i] ) ) continue;
 			if ( !root.ShowsSubWorld( subWorlds[i] ) ) continue;
 			var obj = objects[i];
 			if ( !root.ShowsShown( obj ) ) continue;
@@ -405,7 +423,8 @@ public sealed partial class RenderSystem
 			var faces = 0u;
 			for ( int p = first; p < end; p++ )
 			{
-				if ( passes[p].View.Frustum.Intersects( centers[i], extents[i] ) ) faces |= 1u << (p - first);
+				if ( (k >= inTree || !faceSizes[p - first].Culls( centers[i], extents[i] ))
+					&& passes[p].View.Frustum.Intersects( centers[i], extents[i] ) ) faces |= 1u << (p - first);
 			}
 
 			if ( faces == 0 ) continue;

@@ -50,10 +50,15 @@ internal partial class ShadowMapper
 		}
 
 		var cacheEntry = GetOrCreateCacheEntry( light, isCube: true, flScreenSize );
+		if ( cacheEntry is null )
+		{
+			Denied = ShadowDenial.Budget;
+			return InvalidShadowIndex;
+		}
 		if ( Waits( light, cacheEntry ) )
 			return InvalidShadowIndex;
 
-		if ( ReusesLocalMap( cacheEntry, out var inFlight ) )
+		if ( ReusesLocalMap( light, cacheEntry, out var inFlight ) )
 			return AddProjectedCubeShadow( cacheEntry );
 
 		// The entry may keep a bigger map than this view asked for
@@ -66,13 +71,14 @@ internal partial class ShadowMapper
 		// Static lights, and ones that have kept still, draw their static and settled casters once into a cache that's copied in
 		// each update, and only the casters that move are drawn on top
 		var faces = 6;
-		if ( DrawsCache( light, cacheEntry, inFlight ) )
+		var staticView = shadowView;
+		var staticFaces = StaticFacesThisUpdate( cacheEntry, inFlight );
+		if ( staticFaces != 0 && TryToCache( light, cacheEntry, ref staticView, staticFaces ) )
 		{
-			faces = 12;
-			var staticView = shadowView;
-			ToCache( light, cacheEntry, ref staticView );
+			faces += BitOperations.PopCount( staticFaces );
 			for ( int i = 0; i < 6; i++ )
 			{
+				if ( (staticFaces & (1u << i)) == 0 ) continue;
 				staticView.Rotation = CubeRotations[i];
 				staticView.Slice = i;
 				Renderer.RenderShadowView( staticView );
@@ -95,7 +101,7 @@ internal partial class ShadowMapper
 		shadow.ShadowMapTextureCubeIndex = 0; // filled in by ResolveTextureIndices
 		shadow.LightPosition = light.Position;
 		shadow.InvShadowMapRes = 1.0f / resolution;
-		shadow.ShadowHardness = 1.0f + light.Hardness * 4.0f;
+		shadow.ShadowHardness = cacheEntry.Hardness;
 
 		cacheEntry.Cube = shadow;
 		MarkLocalMapDrawn( cacheEntry, faces );
@@ -108,6 +114,7 @@ internal partial class ShadowMapper
 		// The bias as the light has it now, on a map drawn now or kept
 		var shadow = cacheEntry.Cube;
 		for ( int i = 0; i < 6; i++ ) ((Matrix*)&shadow)[i] = WithCompareBias( ((Matrix*)&shadow)[i], cacheEntry.Bias );
+		shadow.ShadowHardness = cacheEntry.Hardness;
 		GPUProjectedCubeShadows.Add( shadow );
 		ProjectedCubeShadowMaps.Add( cacheEntry.ShadowMap );
 		PointEntries.Add( cacheEntry );

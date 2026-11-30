@@ -71,10 +71,10 @@ float CascadeBlendWeight( int cascadeIndex, float3 positionWithOffsetWs )
 struct DirectionalLightShadow
 {
 	// Camera-relative position (vPositionWithOffsetWs).
-	static float SampleCascadeWithOffset( int cascadeIndex, float3 positionWithOffsetWs, float3 normalWs, float2 screenPos )
-    {
-		// A cascade that drew nothing is lit
-		if ( ( ( g_DirectionalLightFlags >> ( 1 + cascadeIndex ) ) & 1 ) != 0 )
+	static float SampleCascadeWithOffset( int cascadeIndex, float3 positionWithOffsetWs, float3 normalWs, float2 screenPos, bool requireCoverage = false )
+	{
+		bool empty = ( ( ( g_DirectionalLightFlags >> ( 1 + cascadeIndex ) ) & 1 ) != 0 );
+		if ( empty && !requireCoverage )
 			return 1.0;
 
 		float4x4 worldToShadow = g_DirectionalLightWorldToShadowViewMatrices[cascadeIndex];
@@ -88,6 +88,21 @@ struct DirectionalLightShadow
         pcfInput.Bias = g_DirectionalLightShadowBias[cascadeIndex];
 		pcfInput.Hardness = g_DirectionalLightCascadeHardness[cascadeIndex];
         pcfInput.ScreenPos = screenPos;
+
+		if ( requireCoverage )
+		{
+		#ifdef FORCE_BILINEAR_PCF_SHADOWS_ONLY
+			const float kernel = 0.5;
+		#else
+			const float kernel = UserShadowFilterQuality > 0 ? min( UserShadowFilterQuality, 3 ) + 1.5 : 0.5;
+		#endif
+			float margin = kernel * pcfInput.InvShadowMapRes * max( rcp( pcfInput.Hardness ), 1.0 );
+			if ( any( pcfInput.ShadowPos.xy < margin ) || any( pcfInput.ShadowPos.xy > 1.0 - margin )
+				|| pcfInput.ShadowPos.z < 0.0 || pcfInput.ShadowPos.z > 1.0 )
+				return -1.0; // No reliable sample from this overlap.
+			if ( empty )
+				return 1.0;
+		}
 
 		// Nearer the sun than every caster the filter could reach is lit, behind every one of them shadowed: the filter
 		// would return exactly that, so skip it. The tiles hold each 32x32 texel tile's farthest and nearest caster depth
@@ -111,9 +126,9 @@ struct DirectionalLightShadow
 	#ifndef FORCE_BILINEAR_PCF_SHADOWS_ONLY
 		if ( UserShadowFilterQuality >= 3 )
 		{
-			float flCentre = SampleShadowTentCentre( pcfInput );
-			if ( flCentre >= 0.0 )
-				return flCentre;
+			float weightedCentre;
+			float flCentre = SampleShadowTentCentre( pcfInput, weightedCentre );
+			return flCentre >= 0.0 ? flCentre : SampleShadowTent( pcfInput, 4, true, weightedCentre );
 		}
 	#endif
 
@@ -204,11 +219,12 @@ struct DirectionalLightShadow
 
 			float sampled = 1.0;
 			if ( cascade < (int)g_DirectionalLightCascadeCount )
-				sampled = SampleCascadeWithOffset( cascade, positionWithOffsetWs, normalWs, vPositionSs.xy );
+				sampled = SampleCascadeWithOffset( cascade, positionWithOffsetWs, normalWs, vPositionSs.xy, !primary );
 
 			if ( !primary )
 			{
-				visibility = lerp( sampled, visibility, weight );
+				if ( sampled >= 0.0 )
+					visibility = lerp( sampled, visibility, weight );
 				break;
 			}
 

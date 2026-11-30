@@ -29,11 +29,17 @@ internal sealed class ShadowCache
 		public float ReturnedAt;
 	}
 
-	record struct PoolKey( int Resolution, bool IsCube );
+	record struct PoolKey( int Resolution, bool IsCube, TextureFormat Format );
 
 	readonly Dictionary<PoolKey, Queue<PooledTexture>> texturePool = new();
 	readonly List<object> users = new();
-	static readonly Comparison<ShadowMapper.LightEntry> byPriority = ( a, b ) => b.Priority.CompareTo( a.Priority );
+	static readonly Comparison<ShadowMapper.LightEntry> byPriority = ( a, b ) =>
+	{
+		bool aStale = a.Age >= StaleFrames, bStale = b.Age >= StaleFrames;
+		if ( aStale != bStale ) return aStale ? -1 : 1;
+		var order = aStale ? b.Age.CompareTo( a.Age ) : b.Priority.CompareTo( a.Priority );
+		return order != 0 ? order : a.ScheduleOrder.CompareTo( b.ScheduleOrder );
+	};
 
 	/// <summary>
 	/// Count the update budget in lights, as it was, rather than faces and texels, and draw new lights' maps at once: for
@@ -64,11 +70,25 @@ internal sealed class ShadowCache
 	/// </summary>
 	internal long ResidentBytes => System.Threading.Interlocked.Read( ref Device.ShadowMapBytes );
 
-	/// <summary>The most bytes the shadow maps hold before pooled maps are freed and maps stop growing; 0 for no cap.</summary>
+	/// <summary>The budget for allocated and selected shadow depth maps, including lazy targets. Zero is unlimited.</summary>
 	internal long MaxResidentBytes { get; private set; }
 
-	/// <summary>Whether the maps would hold more than <see cref="MaxResidentBytes"/> with <paramref name="more"/> bytes more.</summary>
-	internal bool OverBytes( long more ) => MaxResidentBytes > 0 && ResidentBytes + more > MaxResidentBytes;
+	internal bool OverBytes( long more ) => MaxResidentBytes > 0
+		&& System.Threading.Interlocked.Read( ref Device.ShadowMapReservedBytes ) + more > MaxResidentBytes;
+
+	bool OverBytesAfterRetirement( long more )
+		=> OverBytes( more - System.Threading.Interlocked.Read( ref Device.ShadowMapRetiringBytes ) );
+
+	/// <summary>Release idle maps before admitting an allocation. Existing targets can always be reused.</summary>
+	internal bool TryFitBytes( long more )
+	{
+		if ( more <= 0 ) return true;
+		foreach ( var queue in texturePool.Values )
+			while ( queue.Count > 0 && OverBytesAfterRetirement( more ) )
+				queue.Dequeue().Texture.Dispose();
+
+		return !OverBytes( more );
+	}
 
 	/// <summary>Count local faces drawn this frame against the budget; negative for faces counted that weren't drawn after all.</summary>
 	internal void Spend( int faces, long texels ) => Spent = (Spent.Faces + faces, Spent.Texels + texels);
@@ -85,11 +105,13 @@ internal sealed class ShadowCache
 	/// and what scheduled updates hold back. The first of a frame with nothing held back always does, so after a camera cut or
 	/// a load new lights come in a few a frame, in the order views ask for them (biggest on screen first).
 	/// </summary>
-	internal bool HasRoomFor( int faces, long texels )
+	internal bool HasRoomFor( int faces, long texels, ShadowMapper.LightEntry scheduled = null )
 	{
 		// No budget (none waits its turn for an update) holds back no new light either
-		if ( CountsLights || Budget.Faces == 0 || (Spent.Faces == 0 && Reserved.Faces == 0) ) return true;
-		return Spent.Faces + Reserved.Faces + faces <= Budget.Faces - Debt.Faces && Spent.Texels + Reserved.Texels + texels <= Budget.Texels - Debt.Texels;
+		var held = scheduled?.Reserved ?? default;
+		if ( CountsLights || Budget.Faces == 0 || (Spent.Faces == 0 && Reserved.Faces == held.Faces) ) return true;
+		return Spent.Faces + Reserved.Faces - held.Faces + faces <= Budget.Faces - Debt.Faces
+			&& Spent.Texels + Reserved.Texels - held.Texels + texels <= Budget.Texels - Debt.Texels;
 	}
 
 	/// <summary>
@@ -150,18 +172,7 @@ internal sealed class ShadowCache
 	/// </summary>
 	internal int Users => users.Count;
 
-	/// <summary>
-	/// Higher refreshes sooner. Screen size enters exponentially, so a light near enough to fill part of the
-	/// view outranks a distant one by orders of magnitude instead of by their size ratio.
-	/// </summary>
-	float Priority( ShadowMapper.LightEntry e )
-	{
-		// A map this stale goes before any other, stalest first, however big the others are on screen: every map gets a turn
-		var age = FrameStamp - e.RenderedFrame;
-		return age >= StaleFrames ? 1e30f + age : age * MathF.Exp( 6f * e.ScreenSize );
-	}
-
-	/// <summary>Frames a map waits before it goes first (<see cref="Priority"/>).</summary>
+	/// <summary>Frames a map waits before it goes first, ordered by exact integer age.</summary>
 	internal const ulong StaleFrames = 30;
 
 	/// <summary>
@@ -223,10 +234,10 @@ internal sealed class ShadowCache
 	/// </summary>
 	internal ShadowMap Acquire( int resolution, bool isCube, TextureFormat format )
 	{
-		if ( texturePool.TryGetValue( new PoolKey( resolution, isCube ), out var queue ) && queue.Count > 0 )
+		if ( texturePool.TryGetValue( new PoolKey( resolution, isCube, format ), out var queue ) && queue.Count > 0 )
 			return queue.Dequeue().Texture;
 
-		return new ShadowMap( Device, resolution, isCube, format );
+		return TryFitBytes( ShadowMap.BytesFor( resolution, isCube, format ) ) ? new ShadowMap( Device, resolution, isCube, format ) : null;
 	}
 
 	/// <summary>
@@ -237,7 +248,7 @@ internal sealed class ShadowCache
 		if ( texture is null )
 			return;
 
-		var key = new PoolKey( resolution, isCube );
+		var key = new PoolKey( resolution, isCube, texture.Format );
 		if ( !texturePool.TryGetValue( key, out var queue ) )
 		{
 			queue = new Queue<PooledTexture>();
@@ -315,7 +326,7 @@ internal sealed class ShadowCache
 		foreach ( var kvp in texturePool )
 		{
 			var queue = kvp.Value;
-			while ( queue.Count > 0 && (now - queue.Peek().ReturnedAt >= PoolDisposeTime || OverBytes( 0 )) )
+			while ( queue.Count > 0 && (now - queue.Peek().ReturnedAt >= PoolDisposeTime || OverBytesAfterRetirement( 0 )) )
 			{
 				queue.Dequeue().Texture?.Dispose();
 			}
@@ -332,7 +343,10 @@ internal sealed class ShadowCache
 			entry.Scheduled = false;
 			entry.Reserved = default;
 			if ( entry.UsedFrame != FrameStamp - 1 ) continue;
-			entry.Priority = Priority( entry );
+			ShadowMapper.RefreshCasterChanges( entry );
+			entry.Age = FrameStamp - entry.RenderedFrame;
+			entry.Priority = entry.Age >= StaleFrames ? 0.0f : entry.Age * MathF.Exp( 6f * entry.ScreenSize );
+			entry.ScheduleOrder = schedule.Count;
 			schedule.Add( entry );
 		}
 

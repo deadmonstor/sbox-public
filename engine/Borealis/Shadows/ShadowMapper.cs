@@ -255,19 +255,25 @@ internal partial class ShadowMapper
 		internal int UndersizedFrames;
 		public bool IsCube;
 		public string DebugName;
+		internal string StaticCacheName;
 		public int CachedTransformVersion;
 
 		/// <summary>
 		/// The <see cref="SettledCasters"/> stamp the light last moved or changed shape at, or was first seen: once it's old
-		/// enough to count as settled, the light keeps a static cache like a static one (<see cref="CachesStatic"/>).
+		/// enough to count as settled, the light keeps a static cache like a static one (<see cref="WantsCache"/>).
 		/// </summary>
 		public ulong MovedStamp;
 
 		// The light as it was last seen, for the debug overlay
 		public ShadowLightType Type;
 		public Vector3 Position;
+		internal Rotation Rotation;
 		public float Radius;
 		public float Bias;
+		internal float Hardness;
+		internal bool Baked;
+		internal int CullingBoxesRevision;
+		internal (int Depth, float Slope) RasterBias;
 		public float ConeOuter;
 
 		// Shadow maps don't depend on the camera: rendered at most once per engine frame, shared by every view that
@@ -284,12 +290,6 @@ internal partial class ShadowMapper
 		/// When <see cref="StaticCache"/> was drawn.
 		/// </summary>
 		public float StaticDrawnAt;
-
-		/// <summary>
-		/// Whether the light was baked when <see cref="StaticCache"/> was drawn: a cache drawn before it was baked holds the
-		/// static casters its lightmap holds too, and would shadow them twice.
-		/// </summary>
-		public bool StaticCacheBaked;
 
 		/// <summary>
 		/// The <see cref="SettledCasters"/> stamps <see cref="StaticCache"/> was drawn at: casters that moved after them are drawn
@@ -310,9 +310,11 @@ internal partial class ShadowMapper
 
 		/// <summary>Whether the light was static when last asked for (<see cref="ShadowLight.Static"/>).</summary>
 		internal bool StaticLight;
+		internal StaticCasterChanges SettledChanges;
+		internal uint DirtyCacheFaces, StaleCacheFaces;
 
 		/// <summary>
-		/// Whether the light keeps a cache now (<see cref="CachesStatic"/>): an update without one draws it too, which the update
+		/// Whether the light keeps a cache now: an update without one draws it too, which the update
 		/// budget counts (<see cref="ShadowCache.Update"/>).
 		/// </summary>
 		internal bool WantsCache => StaticLight || SettledCasters.Settled( MovedStamp );
@@ -320,11 +322,13 @@ internal partial class ShadowMapper
 		/// <summary>Whether its map was ever drawn: a new light's first draw waits for room in the budget, unless it fills the screen.</summary>
 		internal bool EverDrawn;
 
-		/// <summary>Its rank for an update this frame (<see cref="ShadowCache.Update"/>): higher goes first.</summary>
+		/// <summary>Its age and rank within that tier for this frame's update budget.</summary>
+		internal ulong Age;
 		internal float Priority;
+		internal int ScheduleOrder;
 
-		/// <summary>The faces an update draws: 6 for a point light's cube, else 1, twice over while its cache is due.</summary>
-		internal int UpdateFaces => (IsCube ? 6 : 1) * (WantsCache && StaticCache is null ? 2 : 1);
+		internal uint AllFaces => IsCube ? 63u : 1u;
+		internal int UpdateFaces => (IsCube ? 6 : 1) + BitOperations.PopCount( CacheFaces( this, inFlight: false ) );
 
 		/// <summary>The texels <see cref="UpdateFaces"/> cover.</summary>
 		internal long UpdateTexels => (long)UpdateFaces * CurrentResolution * CurrentResolution;
@@ -394,8 +398,8 @@ internal partial class ShadowMapper
 			&& SameTags( entry.RenderTags, renderTags ) && SameTags( entry.ExcludeTags, excludeTags ) && entry.SubWorlds == View.SubWorlds) )
 			entry = entry.NextFilter;
 
-		// ComputeScreenSize returns an area fraction; take its square root to get a fraction of the viewport edge.
-		float linearSize = MathF.Sqrt( flScreenSize ) * (int)Math.Max( View.ViewportSize.x, View.ViewportSize.y );
+		// Screen size already measures a linear fraction of the viewport edge.
+		float linearSize = flScreenSize * Math.Max( View.ViewportSize.x, View.ViewportSize.y );
 		var frame = FrameCount;
 		float previousSize = 0;
 		if ( entry is not null )
@@ -422,10 +426,17 @@ internal partial class ShadowMapper
 
 		if ( entry is null )
 		{
+			ShadowMap map;
+			while ( (map = cache.Acquire( desiredResolution, isCube, LocalShadowDepthFormat )) is null )
+			{
+				if ( desiredResolution <= 128 ) return null;
+				desiredResolution = Math.Max( desiredResolution / 2, 128 );
+			}
+
 			entry = new()
 			{
 				Light = new WeakReference<object>( light.Key ),
-				ShadowMap = cache.Acquire( desiredResolution, isCube, LocalShadowDepthFormat ),
+				ShadowMap = map,
 				CurrentResolution = desiredResolution,
 				IsCube = isCube,
 				DebugName = $"{light.Key}_Shadow",
@@ -436,6 +447,7 @@ internal partial class ShadowMapper
 				Capture = ForCapture,
 				MovedStamp = SettledCasters.Now,
 			};
+			entry.StaticCacheName = $"{entry.DebugName}_StaticCache";
 
 			if ( first is null )
 			{
@@ -451,16 +463,23 @@ internal partial class ShadowMapper
 		}
 		else if ( entry.Type != light.Type || entry.Radius != light.Radius || (light.Type == ShadowLightType.Spot && entry.ConeOuter != light.ConeOuter) )
 		{
+			ShadowMap replacement = null;
+			if ( entry.IsCube != isCube )
+			{
+				replacement = cache.Acquire( entry.CurrentResolution, isCube, LocalShadowDepthFormat );
+				if ( replacement is null ) return null;
+			}
+
 			// A new kind, radius or cone is a new projection, which neither the map nor its static cache hold yet
 			entry.MovedStamp = SettledCasters.Now;
 			cache.Release( entry.StaticCache, entry.CurrentResolution, entry.IsCube );
 			entry.StaticCache = null;
 			entry.RenderedFrame = 0;
 
-			if ( entry.IsCube != isCube )
+			if ( replacement is not null )
 			{
 				cache.Release( entry.ShadowMap, entry.CurrentResolution, entry.IsCube );
-				entry.ShadowMap = cache.Acquire( entry.CurrentResolution, isCube, LocalShadowDepthFormat );
+				entry.ShadowMap = replacement;
 				entry.IsCube = isCube;
 			}
 		}
@@ -468,11 +487,14 @@ internal partial class ShadowMapper
 		if ( !entry.Users.Contains( Owner ) ) entry.Users.Add( Owner );
 		entry.Type = light.Type;
 		entry.Position = light.Position;
+		entry.Rotation = light.Rotation;
+		entry.SettledChanges = light.SettledChanges;
 		entry.Radius = light.Radius;
 		entry.Bias = light.Bias;
+		entry.Hardness = 1.0f + light.Hardness * 4.0f;
 		entry.ConeOuter = light.ConeOuter;
 
-		entry.ScreenSize = flScreenSize;
+		entry.ScreenSize = entry.UsedFrame == frame ? Math.Max( entry.ScreenSize, flScreenSize ) : flScreenSize;
 		entry.RequestedSize = linearSize;
 
 		if ( desiredResolution < entry.CurrentResolution )
@@ -484,22 +506,22 @@ internal partial class ShadowMapper
 
 		// A map it has keeps serving at its size until this frame's budget has room to draw the new one (a camera cut changes
 		// many lights' sizes at once), priced as it'll be: a resize drops the cache, which is drawn again with it. Nor does it
-		// grow while the maps hold more than their cap. Unless it's over the largest allowed now
+		// grow without room for its new map. The old map stays reserved while it is pooled.
 		if ( entry.CurrentResolution != desiredResolution && entry.EverDrawn && entry.RenderedFrame != 0 && entry.CurrentResolution <= MaxResolution )
 		{
 			// Its turn in the schedule held its share back already; otherwise it needs room left this frame
 			entry.StaticLight = light.Static;
 			var faces = (entry.IsCube ? 6 : 1) * (entry.WantsCache ? 2 : 1);
-			var grows = (long)(desiredResolution * desiredResolution - entry.CurrentResolution * entry.CurrentResolution) * (entry.IsCube ? 6 : 1) * 2;
-			if ( (!entry.Scheduled && !cache.HasRoomFor( faces, (long)faces * desiredResolution * desiredResolution )) || (grows > 0 && cache.OverBytes( grows )) )
+			if ( !entry.Scheduled && !cache.HasRoomFor( faces, (long)faces * desiredResolution * desiredResolution ) )
 				desiredResolution = entry.CurrentResolution;
 		}
 
-		if ( entry.CurrentResolution != desiredResolution && !DrawnInFlight( entry ) )
+		if ( entry.CurrentResolution != desiredResolution && !DrawnInFlight( entry )
+			&& cache.Acquire( desiredResolution, isCube, LocalShadowDepthFormat ) is { } resized )
 		{
 			cache.Release( entry.ShadowMap, entry.CurrentResolution, entry.IsCube );
 			cache.Release( entry.StaticCache, entry.CurrentResolution, entry.IsCube );
-			entry.ShadowMap = cache.Acquire( desiredResolution, isCube, LocalShadowDepthFormat );
+			entry.ShadowMap = resized;
 			entry.StaticCache = null;
 			entry.CurrentResolution = desiredResolution;
 			entry.UndersizedFrames = 0;
@@ -516,21 +538,45 @@ internal partial class ShadowMapper
 			entry.RenderedFrame = 0;
 		}
 
-		// The cache holds the static and settled casters as they were drawn: a change within the light's reach redraws it, and
-		// so does a settled caster in it moving, where it was and is
-		if ( entry.StaticCache is not null && light.StaticChanges is { } changes && entry.StaticRevision != changes.Revision )
+		var rasterBias = (ShadowDepthBias, ShadowSlopeScale);
+		if ( entry.Baked != light.Baked || entry.CullingBoxesRevision != View.CullingBoxesRevision || entry.RasterBias != rasterBias )
 		{
-			if ( changes.Touches( entry.StaticRevision, light.Position, light.Radius ) ) DropCache( entry );
+			DropCache( entry );
+			entry.Baked = light.Baked;
+			entry.CullingBoxesRevision = View.CullingBoxesRevision;
+			entry.RasterBias = rasterBias;
+		}
+
+		RefreshCasterChanges( entry );
+
+		return entry;
+	}
+
+	internal static void RefreshCasterChanges( LightEntry entry )
+	{
+		if ( entry.StaticCache is null ) return;
+		var changes = entry.WorldChanges;
+		var settled = entry.SettledChanges;
+		var staticChanged = !entry.Baked && changes is not null && entry.StaticRevision != changes.Revision;
+		var settledChanged = settled is not null && entry.SettledRevision != settled.Revision;
+		if ( !staticChanged && !settledChanged ) return;
+		Rotation? spot = entry.IsCube ? null : entry.Rotation;
+		var range = StaticCasterChanges.CornerDistance( entry.Radius, entry.IsCube ? 45f : entry.ConeOuter );
+		if ( staticChanged )
+		{
+			var (dirty, stale) = changes.Faces( entry.StaticRevision, entry.Position, range, spot, entry.ConeOuter, entry.IsCube );
+			entry.DirtyCacheFaces |= dirty;
+			entry.StaleCacheFaces |= stale;
 			entry.StaticRevision = changes.Revision;
 		}
 
-		if ( entry.StaticCache is not null && light.SettledChanges is { } settled && entry.SettledRevision != settled.Revision )
+		if ( settledChanged )
 		{
-			if ( settled.Touches( entry.SettledRevision, light.Position, light.Radius ) ) DropCache( entry );
+			var (dirty, stale) = settled.Faces( entry.SettledRevision, entry.Position, range, spot, entry.ConeOuter, entry.IsCube );
+			entry.DirtyCacheFaces |= dirty;
+			entry.StaleCacheFaces |= stale;
 			entry.SettledRevision = settled.Revision;
 		}
-
-		return entry;
 	}
 
 	/// <summary>
@@ -543,41 +589,54 @@ internal partial class ShadowMapper
 		entry.RenderedFrame = 0;
 	}
 
-	/// <summary>
-	/// Whether the light keeps a cache, drawn once and copied in each time it updates: a static light, and one that hasn't
-	/// moved or changed shape for as long as a caster takes to settle (<see cref="SettledCasters.Seconds"/>). Nothing flags a
-	/// scene's lights static, so without the second most would redraw every caster each update. The cache is dropped when the
-	/// light moves, so a moving light draws everything, as before.
-	/// </summary>
-	static bool CachesStatic( in ShadowLight light, LightEntry entry ) => light.Static || SettledCasters.Settled( entry.MovedStamp );
+	/// <summary>The static depth faces to redraw. Only full fills can advance the shared settling stamps.</summary>
+	static uint CacheFaces( LightEntry entry, bool inFlight, ulong frame = 0 )
+	{
+		if ( inFlight && entry.StaticCache is not null && entry.StaticRenderedFrame == frame ) return entry.AllFaces;
+		if ( entry.StaticCache is not null && entry.StaleCacheFaces != 0 ) return entry.DirtyCacheFaces;
+		if ( !entry.WantsCache ) return 0;
+		return entry.StaticCache is null || HasNewlySettled( entry ) ? entry.AllFaces : entry.DirtyCacheFaces;
+	}
 
-	/// <summary>
-	/// Whether the light's cache is drawn this update: it has none yet, it was drawn before the light was baked or unbaked
-	/// (<see cref="LightEntry.StaticCacheBaked"/>), a frame in flight drew it this frame (it's drawn again for this one,
-	/// submitted first), or casters drawn on top of it have settled, and it was drawn as long ago as they take to, so it
-	/// isn't drawn more often than they settle.
-	/// </summary>
-	bool DrawsCache( in ShadowLight light, LightEntry entry, bool inFlight ) => CachesStatic( light, entry )
-		&& (entry.StaticCache is null || entry.StaticCacheBaked != light.Baked || (inFlight && entry.StaticRenderedFrame == FrameCount)
-			|| (entry.NewlySettled.Value > 0 && RealTime.Now - entry.StaticDrawnAt >= SettledCasters.Seconds));
+	uint StaticFacesThisUpdate( LightEntry entry, bool inFlight )
+	{
+		var faces = CacheFaces( entry, inFlight, FrameCount );
+		if ( faces == 0 || inFlight || !entry.EverDrawn || entry.StaticCache is null ) return faces;
+		// An unpriced addition may wait, but a stale silhouette must stop being sampled immediately.
+		var total = (entry.IsCube ? 6 : 1) + BitOperations.PopCount( faces );
+		var texels = (long)total * entry.CurrentResolution * entry.CurrentResolution;
+		if ( entry.Reserved.Faces >= total && entry.Reserved.Texels >= texels ) return faces;
+		return cache.HasRoomFor( total, texels, entry ) ? faces : entry.StaleCacheFaces;
+	}
+
+	static bool HasNewlySettled( LightEntry entry )
+		=> entry.NewlySettled.Value > 0 && RealTime.Now - entry.StaticDrawnAt >= SettledCasters.Seconds;
 
 	/// <summary>
 	/// Make <paramref name="view"/> draw the light's cache, made if it has none: its static casters, but a baked light's,
 	/// whose lightmaps hold them, and the casters settled now.
 	/// </summary>
-	void ToCache( in ShadowLight light, LightEntry entry, ref ShadowViewDesc view )
+	bool TryToCache( in ShadowLight light, LightEntry entry, ref ShadowViewDesc view, uint faces )
 	{
 		entry.StaticCache ??= cache.Acquire( entry.CurrentResolution, entry.IsCube, LocalShadowDepthFormat );
-		view.Name = entry.DebugName + "_StaticCache";
+		if ( entry.StaticCache is null ) return false;
+		view.Name = entry.StaticCacheName;
 		view.Target = entry.StaticCache;
 		view.StaticFilter = light.Baked ? StaticFilter.SettledNoStatic : StaticFilter.Settled;
-		view.SettledStamp = entry.SettledStamp = SettledCasters.Stamp;
-		view.RestlessStamp = entry.RestlessStamp = SettledCasters.RestlessStamp;
+		if ( faces == entry.AllFaces )
+		{
+			entry.SettledStamp = SettledCasters.Stamp;
+			entry.RestlessStamp = SettledCasters.RestlessStamp;
+			entry.StaticDrawnAt = RealTime.Now;
+		}
+		view.SettledStamp = entry.SettledStamp;
+		view.RestlessStamp = entry.RestlessStamp;
 		entry.StaticRenderedFrame = FrameCount;
-		entry.StaticDrawnAt = RealTime.Now;
-		entry.StaticCacheBaked = light.Baked;
 		entry.StaticRevision = light.StaticChanges?.Revision ?? 0;
 		entry.SettledRevision = light.SettledChanges?.Revision ?? 0;
+		entry.DirtyCacheFaces &= ~faces;
+		entry.StaleCacheFaces &= ~faces;
+		return true;
 	}
 
 	/// <summary>
@@ -670,12 +729,19 @@ internal partial class ShadowMapper
 	// A map still in flight must be drawn again for the view submitting first, and one without contents (new, moved,
 	// resized) now. Otherwise it updates when it's scheduled, which reserved its share of the budget: a light filling the
 	// screen ranks high there, but waits its turn like any other, so it can't hold every other map back
-	bool ReusesLocalMap( LightEntry entry, out bool inFlight )
+	bool ReusesLocalMap( in ShadowLight light, LightEntry entry, out bool inFlight )
 	{
 		inFlight = DrawnInFlight( entry );
-		if ( inFlight ) return false;
+		if ( inFlight || entry.StaleCacheFaces != 0 ) return false;
 		if ( entry.RenderedFrame == FrameCount ) return true;
 		if ( entry.RenderedFrame == 0 ) return false;
+		if ( entry.Scheduled && entry.StaticCache is { } source && entry.DirtyCacheFaces == 0 && !HasNewlySettled( entry )
+			&& Renderer.KeepsLocalStaticMap( entry.ShadowMap, source, light ) )
+		{
+			cache.Unreserve( entry );
+			entry.RenderedFrame = FrameCount;
+			return true;
+		}
 		return !entry.Scheduled;
 	}
 

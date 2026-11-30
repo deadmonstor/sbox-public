@@ -74,6 +74,8 @@ StructuredBuffer<CullRun> OcclusionRuns < Attribute( "OcclusionRuns" ); >;
 RWStructuredBuffer<DrawArgs> OcclusionArgs < Attribute( "OcclusionArgs" ); >;
 RWStructuredBuffer<uint> OcclusionCulledIds < Attribute( "OcclusionCulledIds" ); >;
 RWStructuredBuffer<uint> OcclusionStats < Attribute( "OcclusionStats" ); >;
+RWStructuredBuffer<uint> OcclusionEarlyVisibility < Attribute( "OcclusionEarlyVisibility" ); >;
+int OcclusionTracksEarly < Attribute( "OcclusionTracksEarly" ); >;
 
 int OcclusionInstanceCount < Attribute( "OcclusionInstanceCount" ); >;
 
@@ -437,13 +439,21 @@ void DebugLate( CullInstance inst, bool missedEarly, bool finalPhase, bool fragm
 	bool fragment = ( run.Phases & RUN_FRAGMENTS ) != 0;
 	int grid = fragment ? FRAGMENT_GRID : INSTANCE_GRID;
 
-	// Recompute the early result identically in both passes so late only emits prepass misses.
+	// A managed late cull reads the bit its early phase produced; other callers retain the prior-depth test.
 	bool cullable = inst.Extents.x >= 0;
-	bool early = !cullable || OcclusionPreviousViewport.z == 0 || ( phases & ( PHASE_EARLY | PHASE_LATE ) ) == 0
-		|| ( OcclusionRejectEarly == 0 && !Occluded( OcclusionPreviousChain, OcclusionPreviousViewport, OcclusionPreviousDepthRange, OcclusionPreviousWorldToProjection, inst.Center, inst.Extents, grid ) );
+	bool early = true;
+	if ( cullable && OcclusionPreviousViewport.z != 0 && ( phases & ( PHASE_EARLY | PHASE_LATE ) ) != 0 )
+	{
+		if ( OcclusionPass != 0 && OcclusionTracksEarly != 0 && ( run.Phases & PHASE_EARLY ) != 0 )
+			early = OcclusionEarlyVisibility[id.x] != 0;
+		else
+			early = OcclusionRejectEarly == 0 && !Occluded( OcclusionPreviousChain, OcclusionPreviousViewport, OcclusionPreviousDepthRange, OcclusionPreviousWorldToProjection, inst.Center, inst.Extents, grid );
+	}
 
 	if ( OcclusionPass == 0 )
 	{
+		if ( OcclusionTracksEarly != 0 )
+			OcclusionEarlyVisibility[id.x] = early ? 1u : 0u;
 		if ( early )
 			Emit( run, 0, inst );
 

@@ -18,6 +18,8 @@ Mode( Default );
 #include "sbox/view.slangh"
 #include "sbox/record_offsets.slangh"
 #include "sbox/hiz.slangh"
+#include "sbox/lod_fade.slangh"
+#include "sbox/gpu_driven_cull.slangh"
 
 // 1: the Hi-Z from the depth (D_MSAA: multisampled); 0: the second phase's cull
 DynamicCombo( D_HIZ_DEPTH, 0..1, Sys( ALL ) );
@@ -38,9 +40,7 @@ DynamicCombo( D_MSAA, 0..1, Sys( ALL ) );
 	RWByteAddressBuffer g_HiZ < Attribute( "BorealisHiZ" ); >;
 #endif
 
-// The second phase: the call's region (candidates in; instance records, commands, multi-draw counts, fragment words and
-// listed fragments out), the view's fragment stamps and meshlet stamps
-RWByteAddressBuffer g_Frame < Attribute( "BorealisCullFrame" ); >;
+// The second phase writes the call's outputs in g_Frame and the view's fragment and meshlet stamps.
 RWByteAddressBuffer g_Stamps < Attribute( "BorealisCullStamps" ); >;
 RWByteAddressBuffer g_MeshletStamps < Attribute( "BorealisMeshletStamps" ); >;
 
@@ -51,7 +51,7 @@ cbuffer BorealisHiZ_t
 	uint g_nHiZWidth;			// level 0's size: a texel per 4x4 pixels
 	uint g_nHiZHeight;
 	uint g_nHiZLevels;
-	uint g_nHiZSource;			// unused
+	uint g_nHiZView;			// byte offset of the view whose stats the second phase contributes to
 	uint g_nHiZDepthWidth;		// pass 0: the depth target's size and samples
 	uint g_nHiZDepthHeight;
 	uint g_nHiZSamples;
@@ -64,7 +64,7 @@ cbuffer BorealisHiZ_t
 	uint g_nHiZFirstInstance;	// the first instance record's index in g_Frame
 	uint g_nHiZFragmentWords;	// g_Frame byte offset of instance 0's fragment word for the ids (wraps)
 	uint g_nHiZFrame;			// this frame's stamp
-	uint g_nHiZFlags;			// 1: test against the Hi-Z (else every candidate draws), 2: write meshlet stamps
+	uint g_nHiZFlags;			// 1: test against the Hi-Z (else every candidate draws), 2: write meshlet stamps, 4: accumulate stats
 	uint g_nHiZGroups;			// pass 0: its groups
 	uint g_nHiZCounter;			// pass 0: byte offset in g_HiZ of its count of groups done
 	float4 g_nHiZViewport;		// width and height in pixels, and the depth range the view draws into (its minimum and maximum)
@@ -74,7 +74,6 @@ cbuffer BorealisHiZ_t
 	float4 g_nHiZClipW;
 };
 
-static const uint None = 0xffffffffu;
 
 // A level's size and its first texel in g_HiZ
 uint2 LevelSize( uint nLevel )
@@ -237,7 +236,7 @@ uint TakeSlot( uint nRun )
 // A candidate (HiZCandidate): centre and transform slot; extents and draw record; first index, index count, base vertex and
 // the vertices' first bit; visibility fragment, multi-draw, compacted multi-draw and flags (1: the meshlet pass culls it).
 // Whether it was occluded, and its indices
-bool Cull( uint nCandidate, out uint nIndices )
+bool Cull( uint nCandidate, out uint nIndices, out uint nSeenAt )
 {
 	uint nAt = g_nHiZCandidates + HiZCandidates_Size + nCandidate * HiZCandidate_Size;
 	uint4 c0 = uint4( g_Frame.Load3( nAt + HiZCandidate_Center ), g_Frame.Load( nAt + HiZCandidate_Transform ) );
@@ -246,6 +245,7 @@ bool Cull( uint nCandidate, out uint nIndices )
 	uint4 c3 = uint4( g_Frame.Load( nAt + HiZCandidate_Fragment ), g_Frame.Load( nAt + HiZCandidate_Run ), g_Frame.Load( nAt + HiZCandidate_CompactRun ), g_Frame.Load( nAt + HiZCandidate_Meshlets ) );
 	uint nFragment = c3.x;
 	nIndices = c2.y;
+	nSeenAt = c3.w & ~3u;
 
 	// Occluded: stamped all the same, so forward lists it and its compaction finds nothing (and, where the view's prepass
 	// culls meshlets, no kept triangles to scan)
@@ -263,7 +263,8 @@ bool Cull( uint nCandidate, out uint nIndices )
 		uint nFirst = g_Frame.Load( g_nHiZListed + ListedArguments_GroupsX );
 		uint nIndex;
 		g_Frame.InterlockedAdd( g_nHiZListed2 + ListedArguments_GroupsX, 1, nIndex );
-		g_Frame.Store( g_nHiZListed2 + ListedArguments_Entries, ( g_nHiZListed + ListedArguments_Size + nFirst * ListedFragment_Size ) - ( g_nHiZListed2 + ListedArguments_Size ) );
+		if ( nIndex == 0 )
+			g_Frame.Store( g_nHiZListed2 + ListedArguments_Entries, ( g_nHiZListed + ListedArguments_Size + nFirst * ListedFragment_Size ) - ( g_nHiZListed2 + ListedArguments_Size ) );
 		uint nEntry = g_nHiZListed + ListedArguments_Size + ( nFirst + nIndex ) * ListedFragment_Size;
 		g_Frame.Store( nEntry + ListedFragment_Transform, c0.w );
 		g_Frame.Store( nEntry + ListedFragment_Draw, c1.w );
@@ -290,9 +291,10 @@ bool Cull( uint nCandidate, out uint nIndices )
 void CullAndCount( uint nCandidate )
 {
 	uint nIndices = 0;
+	uint nSeenAt = 0;
 	bool bOccluded = false;
 	if ( nCandidate < g_Frame.Load( g_nHiZCandidates + HiZCandidates_Count ) )
-		bOccluded = Cull( nCandidate, nIndices );
+		bOccluded = Cull( nCandidate, nIndices, nSeenAt );
 
 	uint nOccluded = WaveActiveCountBits( bOccluded );
 	uint nOccludedIndices = WaveActiveSum( bOccluded ? nIndices : 0 );
@@ -304,6 +306,20 @@ void CullAndCount( uint nCandidate )
 		g_Frame.InterlockedAdd( g_nHiZCandidates + HiZCandidates_OccludedIndices, nOccludedIndices, nBefore );
 		g_Frame.InterlockedAdd( g_nHiZCandidates + HiZCandidates_CandidateIndices, nCandidateIndices, nBefore );
 	}
+	if ( ( g_nHiZFlags & 4 ) == 0 ) return;
+	bool bCounted = nSeenAt != 0 && !bOccluded;
+	uint nNewBatch = 0;
+	if ( bCounted )
+	{
+		uint nSeen;
+		g_Frame.InterlockedOr( nSeenAt, 1, nSeen );
+		nNewBatch = nSeen == 0 ? 1u : 0u;
+	}
+	uint nSurvivors = WaveActiveCountBits( bCounted );
+	uint nBatches = WaveActiveSum( nNewBatch );
+	uint nTriangles = WaveActiveSum( bCounted ? nIndices / 3 : 0u );
+	if ( nSurvivors != 0 && WaveIsFirstLane() )
+		CountSurvivors( g_Frame.Load( g_nHiZView + CullViewRecord_Flags ), nBatches, nSurvivors, nTriangles );
 }
 
 [numthreads( 16, 16, 1 )]

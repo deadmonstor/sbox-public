@@ -103,6 +103,16 @@ internal sealed class OcclusionHistory : IDisposable
 		frozen = depth;
 	}
 
+	/// <summary>Forget depths written by a frame that will not submit, without dropping the scratch textures.</summary>
+	internal void Invalidate()
+	{
+		kept = false;
+		EarlyDepth = default;
+		frozen = default;
+		IsFrozen = false;
+		RejectsEarly = false;
+	}
+
 	void Thaw()
 	{
 		frozenChain?.Dispose();

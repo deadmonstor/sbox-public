@@ -27,7 +27,12 @@ internal partial class ShadowMapper
 			return InvalidShadowIndex;
 		}
 
-		int size = MaxCascadeResolution;
+		int size = Renderer.BudgetSunResolution( sun, 1, MaxCascadeResolution, extraSun: true );
+		if ( size == 0 )
+		{
+			Denied = ShadowDenial.Budget;
+			return InvalidShadowIndex;
+		}
 		var rotation = light.Direction.EulerAngles.ToRotation();
 		Span<Cascade> fit = stackalloc Cascade[1];
 		if ( GetCascades( fit, View, rotation, 1, 1.0f, ExtraSunShadowDistance, 0.0f, size ) == 0 )
@@ -59,7 +64,7 @@ internal partial class ShadowMapper
 
 		// Drawn for this view's pixels alone, it leaves out casters whose shadows miss them. Pixels anywhere in its square
 		// read it, whatever their depth: the cylinder along the light around the square
-		if ( CullsByReceivers && !View.IsReflection )
+		if ( CullsByReceivers && !View.IsReflection && !View.ReadsShadowsOffSurfaces )
 		{
 			var radius = cascade.Width * 0.5f * MathF.Sqrt( 2.0f );
 			shadowView.Receivers = ShadowReceivers.For( View, rotation.Forward, cascade.SphereCenter, radius, cascade.SphereCenter, radius, ReceiverMarginTexels * cascade.Width / size, cylinders: true );

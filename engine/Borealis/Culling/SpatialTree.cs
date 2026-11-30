@@ -28,12 +28,21 @@ internal sealed partial class SpatialTree
 	}
 
 	Node[] nodes = new Node[64];
+	// Only the world's dynamic tree tracks shadow caster state.
+	CasterState[] casterStates;
+	readonly record struct CasterState( ulong Moved, ulong Restless, bool Animated )
+	{
+		public static CasterState Merge( CasterState a, CasterState b )
+			=> new( Math.Max( a.Moved, b.Moved ), Math.Max( a.Restless, b.Restless ), a.Animated || b.Animated );
+	}
+
 	int root = Null;
 	int freeList = Null;
 	int nodeCount;
 
-	public SpatialTree()
+	public SpatialTree( bool tracksCasters = false )
 	{
+		if ( tracksCasters ) casterStates = new CasterState[nodes.Length];
 		BuildFreeList( 0 );
 	}
 
@@ -52,6 +61,8 @@ internal sealed partial class SpatialTree
 	/// Longest path from the root to a leaf.
 	/// </summary>
 	public int Height => root == Null ? 0 : nodes[root].Height;
+
+	internal BBox? Bounds => root == Null ? null : new BBox( nodes[root].Min, nodes[root].Max );
 
 	void BuildFreeList( int from )
 	{
@@ -72,6 +83,7 @@ internal sealed partial class SpatialTree
 		{
 			var old = nodes.Length;
 			Array.Resize( ref nodes, old * 2 );
+			if ( casterStates is not null ) Array.Resize( ref casterStates, nodes.Length );
 			BuildFreeList( old );
 		}
 
@@ -84,6 +96,7 @@ internal sealed partial class SpatialTree
 		node.Height = 0;
 		node.LeafCount = 1;
 		node.Item = Null;
+		if ( casterStates is not null ) casterStates[id] = default;
 		nodeCount++;
 		return id;
 	}
@@ -150,9 +163,22 @@ internal sealed partial class SpatialTree
 		Version++;
 	}
 
+	/// <summary>Propagate only the updated leaf's maximum mover stamps and animation to its ancestors.</summary>
+	internal void SetCasterState( int leaf, ulong moved, bool animated )
+	{
+		var restless = (moved & Shadows.SettledCasters.Restless) != 0;
+		var state = new CasterState( restless ? 0 : moved, restless ? moved & ~Shadows.SettledCasters.Restless : 0, animated );
+		for ( var node = leaf; node != Null && casterStates[node] != state; )
+		{
+			casterStates[node] = state;
+			node = nodes[node].Parent;
+			if ( node != Null ) state = CasterState.Merge( casterStates[nodes[node].Child1], casterStates[nodes[node].Child2] );
+		}
+	}
+
 	/// <summary>
 	/// By node, whether its subtree has a leaf whose item <paramref name="leftOut"/> keeps (zero, or past its end), for a query
-	/// that leaves the rest out (<see cref="QueryClassified{T}(ref T, List{int}, out int, bool[])"/>).
+	/// that leaves the rest out.
 	/// </summary>
 	public void Mark( ReadOnlySpan<byte> leftOut, ref bool[] kept )
 	{
@@ -296,6 +322,7 @@ internal sealed partial class SpatialTree
 			node.LeafCount = child1.LeafCount + child2.LeafCount;
 			node.Min = Vector3.Min( child1.Min, child2.Min );
 			node.Max = Vector3.Max( child1.Max, child2.Max );
+			if ( casterStates is not null ) casterStates[index] = CasterState.Merge( casterStates[node.Child1], casterStates[node.Child2] );
 
 			index = node.Parent;
 		}
@@ -354,6 +381,7 @@ internal sealed partial class SpatialTree
 		a.Max = Vector3.Max( keep.Max, move.Max );
 		a.Height = 1 + Math.Max( keep.Height, move.Height );
 		a.LeafCount = keep.LeafCount + move.LeafCount;
+		if ( casterStates is not null ) casterStates[iA] = CasterState.Merge( casterStates[iKeep], casterStates[iMove] );
 
 		// Refit updates the rising node next.
 		return iUp;

@@ -60,8 +60,7 @@ Mode( Default );
 	#else
 		SamplerState g_sPoint < Filter( POINT ); AddressU( CLAMP ); AddressV( CLAMP ); >;
 
-		// Used only on hardware whose waves are smaller than the tile's 32 threads.
-		groupshared float2 s_vWaveMinMax[ 32 ];
+		groupshared float2 s_vLaneMinMax[ 32 ];
 
 		// A group per tile. Each lane gathers eight 2x2 quads, each gather instruction reading a contiguous 16x8 block.
 		[numthreads( 8, 4, 1 )]
@@ -82,24 +81,22 @@ Mode( Default );
 				vMinMax = float2( min( vMinMax.x, min( min( d.x, d.y ), min( d.z, d.w ) ) ), max( vMinMax.y, max( max( d.x, d.y ), max( d.z, d.w ) ) ) );
 			}
 
-			vMinMax = float2( WaveActiveMin( vMinMax.x ), WaveActiveMax( vMinMax.y ) );
-			uint nLanes = WaveGetLaneCount();
 			int2 vWrite = int2( (int)g_vShadowTiles.x + (int)vGroupId.x, vGroupId.y );
-			if ( nLanes >= 32 )
+			// Only a wave with all 32 invocations can bypass the group-wide reduction.
+			if ( WaveActiveCountBits( true ) == 32 )
 			{
-				if ( WaveIsFirstLane() ) g_tTilesOut[ vWrite ] = vMinMax;
+				float2 wave = float2( WaveActiveMin( vMinMax.x ), WaveActiveMax( vMinMax.y ) );
+				if ( WaveIsFirstLane() ) g_tTilesOut[ vWrite ] = wave;
 				return;
 			}
 
-			if ( WaveIsFirstLane() )
-				s_vWaveMinMax[ nIndex / nLanes ] = vMinMax;
+			s_vLaneMinMax[ nIndex ] = vMinMax;
 			GroupMemoryBarrierWithGroupSync();
 
 			if ( nIndex == 0 )
 			{
-				uint nWaves = ( 32 + nLanes - 1 ) / nLanes;
-				for ( uint w = 1; w < nWaves; w++ )
-					vMinMax = float2( min( vMinMax.x, s_vWaveMinMax[ w ].x ), max( vMinMax.y, s_vWaveMinMax[ w ].y ) );
+				for ( uint i = 1; i < 32; ++i )
+					vMinMax = float2( min( vMinMax.x, s_vLaneMinMax[ i ].x ), max( vMinMax.y, s_vLaneMinMax[ i ].y ) );
 				g_tTilesOut[ vWrite ] = vMinMax;
 			}
 		}

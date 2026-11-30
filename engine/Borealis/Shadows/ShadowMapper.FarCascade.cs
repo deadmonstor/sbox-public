@@ -85,6 +85,8 @@ internal partial class ShadowMapper
 		internal ulong SubWorlds;
 		internal RenderWorldChanges Changes;
 		internal long StaticRevision, SettledRevision;
+		internal int CullingBoxesRevision;
+		internal (int Depth, float Slope) RasterBias;
 
 		/// <summary>
 		/// The cell the window it holds is centred on, in light space.
@@ -155,6 +157,11 @@ internal partial class ShadowMapper
 			if ( far.Camera.TryGetTarget( out var c ) && c == camera ) { found = far; break; }
 		}
 
+		var oldMap = found?.Cache;
+		if ( (oldMap is null || oldMap.Resolution != resolution)
+			&& !cache.TryFitBytes( ShadowMap.BytesFor( resolution, false, TextureFormat.D32 ) ) )
+			return null;
+
 		if ( found is null )
 		{
 			found = new FarCascade { Camera = new WeakReference<object>( camera ) };
@@ -191,6 +198,7 @@ internal partial class ShadowMapper
 
 		var whole = !far.Valid || far.Light != light.Key || far.Side != side || far.Filter != filter || far.SubWorlds != view.SubWorlds
 			|| !SameTags( far.RenderTags, renderTags ) || !SameTags( far.ExcludeTags, excludeTags ) || far.Changes != changes;
+		whole |= far.CullingBoxesRevision != view.CullingBoxesRevision || far.RasterBias != (ShadowDepthBias, ShadowSlopeScale);
 
 		// The sun as it was drawn, until it has turned enough to show
 		var turned = Vector3.Dot( far.Direction, light.Direction ) < MathF.Cos( FarCacheSunDegrees * MathF.PI / 180.0f );
@@ -213,18 +221,13 @@ internal partial class ShadowMapper
 		farRegions.Clear();
 		if ( !whole )
 		{
-			// The strip the move brought in: new columns over the whole window, then new rows over the columns it kept
 			var old = new CellRect( far.CellX - half, far.CellY - half, far.CellX + half, far.CellY + half );
-			if ( cellX > far.CellX ) farRegions.Add( window with { X0 = old.X1 } );
-			if ( cellX < far.CellX ) farRegions.Add( window with { X1 = old.X0 } );
-			var kept = window.Clip( old );
-			if ( cellY > far.CellY ) farRegions.Add( kept with { Y0 = old.Y1 } );
-			if ( cellY < far.CellY ) farRegions.Add( kept with { Y1 = old.Y0 } );
-
-			// Cells changed casters cover, where they were and are
-			whole |= !AddChangedCells( changes.Static, far.StaticRevision, window, right, up, grid );
-			whole |= !AddChangedCells( changes.Settled, far.SettledRevision, window, right, up, grid );
-			whole |= farRegions.Count > FarCacheMaxRegions;
+			ulong dirty = ~CellMask( old.Clip( window ), window );
+			whole = !AddChangedCells( changes.Static, far.StaticRevision, window, right, up, grid, ref dirty )
+				|| !AddChangedCells( changes.Settled, far.SettledRevision, window, right, up, grid, ref dirty )
+				|| dirty == ulong.MaxValue;
+			if ( !whole )
+				whole = !PlanDirtyRegions( dirty, window );
 		}
 
 		if ( whole )
@@ -237,10 +240,14 @@ internal partial class ShadowMapper
 			far.Rotation = rotation;
 			far.Direction = light.Direction;
 			far.Filter = filter;
-			far.RenderTags = renderTags.Length == 0 ? [] : (uint[])renderTags.Clone();
-			far.ExcludeTags = excludeTags.Length == 0 ? [] : (uint[])excludeTags.Clone();
+			if ( far.RenderTags is null || !SameTags( far.RenderTags, renderTags ) )
+				far.RenderTags = renderTags.Length == 0 ? [] : (uint[])renderTags.Clone();
+			if ( far.ExcludeTags is null || !SameTags( far.ExcludeTags, excludeTags ) )
+				far.ExcludeTags = excludeTags.Length == 0 ? [] : (uint[])excludeTags.Clone();
 			far.SubWorlds = view.SubWorlds;
 			far.Changes = changes;
+			far.CullingBoxesRevision = view.CullingBoxesRevision;
+			far.RasterBias = (ShadowDepthBias, ShadowSlopeScale);
 			far.SettledStamp = SettledCasters.Stamp;
 			far.RestlessStamp = SettledCasters.RestlessStamp;
 			far.DrawnAt = RealTime.Now;
@@ -277,10 +284,9 @@ internal partial class ShadowMapper
 	}
 
 	/// <summary>
-	/// Add the window's cells that changes since <paramref name="since"/> cover to <see cref="farRegions"/>; false when the
-	/// changes are too old to know.
+	/// Mark the window's cells that caster changes cover; false when the changes are too old to know.
 	/// </summary>
-	bool AddChangedCells( StaticCasterChanges changes, long since, CellRect window, Vector3 right, Vector3 up, float grid )
+	bool AddChangedCells( StaticCasterChanges changes, long since, CellRect window, Vector3 right, Vector3 up, float grid, ref ulong dirty )
 	{
 		if ( changes is null || changes.Revision == since ) return true;
 		if ( !changes.ChangesSince( since, farChanges ) ) return false;
@@ -295,9 +301,45 @@ internal partial class ShadowMapper
 			var ex = MathF.Abs( extents.x * right.x ) + MathF.Abs( extents.y * right.y ) + MathF.Abs( extents.z * right.z );
 			var ey = MathF.Abs( extents.x * up.x ) + MathF.Abs( extents.y * up.y ) + MathF.Abs( extents.z * up.z );
 			var cells = new CellRect( (long)MathF.Floor( (x - ex) / grid ), (long)MathF.Floor( (y - ey) / grid ), (long)MathF.Floor( (x + ex) / grid ) + 1, (long)MathF.Floor( (y + ey) / grid ) + 1 ).Clip( window );
-			if ( !cells.Empty ) farRegions.Add( cells );
+			dirty |= CellMask( cells, window );
 		}
 
+		return true;
+	}
+
+	static ulong CellMask( CellRect cells, CellRect window )
+	{
+		if ( cells.Empty ) return 0;
+		var x = (int)(cells.X0 - window.X0);
+		var row = ((1ul << (int)(cells.X1 - cells.X0)) - 1) << x;
+		var first = (int)(cells.Y0 - window.Y0);
+		var last = (int)(cells.Y1 - window.Y0);
+		ulong result = 0;
+		for ( int y = first; y < last; ++y ) result |= row << (y * FarCacheCells);
+		return result;
+	}
+
+	// Consume contiguous runs, extending them down while every cell in the run remains dirty. No cell is drawn twice.
+	bool PlanDirtyRegions( ulong dirty, CellRect window )
+	{
+		const ulong rowMask = (1ul << FarCacheCells) - 1;
+		while ( dirty != 0 )
+		{
+			if ( farRegions.Count == FarCacheMaxRegions ) return false;
+			var start = System.Numerics.BitOperations.TrailingZeroCount( dirty );
+			var (x, y) = (start % FarCacheCells, start / FarCacheCells);
+			var inRow = (dirty >> (y * FarCacheCells) & rowMask) >> x;
+			var width = System.Numerics.BitOperations.TrailingZeroCount( ~inRow );
+			var region = ((1ul << width) - 1) << x;
+			int end = y;
+			for ( ; end < FarCacheCells; ++end )
+			{
+				var shifted = region << (end * FarCacheCells);
+				if ( (dirty & shifted) != shifted ) break;
+				dirty &= ~shifted;
+			}
+			farRegions.Add( new( window.X0 + x, window.Y0 + y, window.X0 + x + width, window.Y0 + end ) );
+		}
 		return true;
 	}
 
@@ -311,6 +353,7 @@ internal partial class ShadowMapper
 		view.Rotation = far.Rotation;
 		view.TexelSized = true;
 		view.TexelLods = true;
+		view.CacheTexelLods = true;
 
 		// A baked sun's cache holds no static caster, whose lightmaps do: a static caster that animates is drawn whole over it
 		view.SplitsLods = !baked;

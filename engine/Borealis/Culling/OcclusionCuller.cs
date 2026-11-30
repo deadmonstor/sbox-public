@@ -67,6 +67,7 @@ internal sealed class OcclusionCuller : IDisposable
 	readonly UploadRing<GpuBuffer.IndirectDrawIndexedArguments> argsRing = new( "Borealis OcclusionArgs", GpuBuffer.UsageFlags.Structured | GpuBuffer.UsageFlags.IndirectDrawArguments );
 	readonly UploadRing<uint> culledRing = new( "Borealis OcclusionCulledIds", GpuBuffer.UsageFlags.Structured | GpuBuffer.UsageFlags.Vertex );
 	readonly UploadRing<uint> statsRing = new( "Borealis OcclusionStats" );
+	readonly UploadRing<uint> earlyVisibility = new( "Borealis OcclusionEarlyVisibility" );
 	readonly GpuReadback onStatsRead;
 
 	public OcclusionCuller()
@@ -115,6 +116,8 @@ internal sealed class OcclusionCuller : IDisposable
 	public GpuBuffer<CullRun> Runs => runRing.Current;
 
 	public GpuBuffer<uint> Stats => statsRing.Current;
+
+	internal GpuBuffer<uint> EarlyVisibility => earlyVisibility.Current;
 
 	public Vector2Int PhaseStride => new( argCount, idCount );
 
@@ -239,11 +242,13 @@ internal sealed class OcclusionCuller : IDisposable
 		instanceRing.Upload( context, instances.AsSpan( 0, InstanceCount ) );
 		runRing.Upload( context, runs.AsSpan( 0, runCount ) );
 
-		while ( argCount * PhaseCount > args.Length ) Array.Resize( ref args, args.Length * 2 );
-		for ( int phase = 1; phase < PhaseCount; phase++ )
-			Array.Copy( args, 0, args, phase * argCount, argCount );
+		var seed = args.AsSpan( 0, argCount );
+		var output = argsRing.Upload( context, seed, argCount * PhaseCount );
+		if ( argCount != 0 && !context.ReplicateBufferPrefix( output, argCount * ArgsStride, PhaseCount ) )
+			for ( int phase = 1; phase < PhaseCount; ++phase )
+				context.UploadBuffer<GpuBuffer.IndirectDrawIndexedArguments>( output, seed, phase * argCount * ArgsStride );
 
-		argsRing.Upload( context, args.AsSpan( 0, argCount * PhaseCount ) );
+		if ( CullsEarly ) earlyVisibility.Upload( context, ReadOnlySpan<uint>.Empty, InstanceCount );
 
 		idCount = instanceIdCount;
 		culledRing.Upload( context, ReadOnlySpan<uint>.Empty, idCount * PhaseCount );
@@ -263,5 +268,6 @@ internal sealed class OcclusionCuller : IDisposable
 		argsRing.Dispose();
 		culledRing.Dispose();
 		statsRing.Dispose();
+		earlyVisibility.Dispose();
 	}
 }

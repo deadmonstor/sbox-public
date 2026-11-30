@@ -71,6 +71,9 @@ internal partial class ShadowMapper
 		public StaticFilter StaticFilter;
 		public uint[] RenderTags, ExcludeTags;
 		public ulong SubWorlds;
+		public StaticCasterChanges WorldChanges;
+		public int CullingBoxesRevision;
+		public (int Depth, float Slope) RasterBias;
 		public GPUDirectionalLight Data;
 
 		/// <summary>
@@ -87,11 +90,16 @@ internal partial class ShadowMapper
 		public bool Culled;
 
 		/// <summary>
-		/// Their casters may be culled by <see cref="Fit"/>'s receiver masks too (<see cref="ShadowReceiverMasks"/>): its depth. Only that
-		/// view and a refraction from its camera (<see cref="SameFrustum"/>) take them; the refraction sees the surfaces that depth holds
-		/// under the translucent water, whose box the CPU marks.
+		/// Their casters may be culled by the originating view's opaque receiver depth, which another view need not share.
 		/// </summary>
 		public bool Masked;
+	}
+
+	/// <summary>Publish map-specific sampling metadata without copying this view's contact-mask bit.</summary>
+	internal void PublishCascadeFlags()
+	{
+		if ( cache.LastCascades.Mapper == this && cache.LastCascades.Frame == FrameCount )
+			cache.LastCascades.Data.Flags = (cache.LastCascades.Data.Flags & 1u) | (GPUDirectionalLightData.Flags & ~1u);
 	}
 
 	/// <summary>
@@ -106,19 +114,10 @@ internal partial class ShadowMapper
 	/// </summary>
 	static bool SameView( in ShadowViewInfo fit, in ShadowViewInfo view )
 		=> fit.ProjectionToView == view.ProjectionToView && fit.ViewToWorldRotation == view.ViewToWorldRotation
+			&& fit.ReceiverProjection == view.ReceiverProjection
 			&& fit.CameraPosition == view.CameraPosition && fit.ViewportSize == view.ViewportSize && fit.SubWorlds == view.SubWorlds
 			&& SameTags( fit.RenderTags ?? [], view.RenderTags ?? [] ) && SameTags( fit.ExcludeTags ?? [], view.ExcludeTags ?? [] )
 			&& fit.RootState.Equals( view.RootState );
-
-	/// <summary>
-	/// Whether a view clipped by a plane (a refraction, <see cref="ShadowViewInfo.SharesCascades"/>) sees within
-	/// <paramref name="fit"/>'s frustum: the same camera, field of view and aspect, so the same sides, its clip plane only
-	/// cutting in. Cascades that left out casters whose shadows miss <paramref name="fit"/>'s pixels shade its pixels too.
-	/// </summary>
-	static bool SameFrustum( in ShadowViewInfo fit, in ShadowViewInfo view )
-		=> view.SharesCascades && fit.CameraPosition == view.CameraPosition && fit.ViewToWorldRotation == view.ViewToWorldRotation
-			&& fit.RootState.FieldOfView == view.RootState.FieldOfView
-			&& fit.ViewportSize.x * view.ViewportSize.y == view.ViewportSize.x * fit.ViewportSize.y;
 
 	/// <summary>
 	/// Sun cascades cull casters, and the last picks LODs, by the cascade's own texel size instead of the main view's
@@ -383,11 +382,17 @@ internal partial class ShadowMapper
 			// The radius stays in view space, only the center moves into the world
 			Vector3 sphereCenter = ViewToWorld( splitFrustumCenter, view );
 
-			// Pull the shadow camera back toward the light beyond the bounding sphere to catch
-			// off-screen casters (tall buildings, trees behind the camera, etc.)
-			const float casterExtension = 4096f;
-
+			// Reach at least to the nearest possible caster along the sun's direction, without enlarging the XY map.
 			Vector3 lightForward = rotation.Forward;
+			float casterExtension = 4096f;
+			if ( view.CasterBounds is { } bounds )
+			{
+				var towardLight = new Vector3(
+					lightForward.x >= 0.0f ? bounds.Mins.x : bounds.Maxs.x,
+					lightForward.y >= 0.0f ? bounds.Mins.y : bounds.Maxs.y,
+					lightForward.z >= 0.0f ? bounds.Mins.z : bounds.Maxs.z );
+				casterExtension = MathF.Max( casterExtension, Vector3.Dot( sphereCenter - towardLight, lightForward ) - frustumRadius );
+			}
 
 			// Place camera at the light-facing edge of the bounding sphere, pulled back further for casters.
 			// Near = 0 (at camera), Far = full sphere diameter + pullback.
@@ -506,13 +511,16 @@ internal partial class ShadowMapper
 		// go only to that view
 		if ( !fit.IsReflection && cache.LastCascades.Frame == FrameCount && cache.LastCascades.Light == light.Key && viewportArea <= cache.LastCascades.ViewportArea
 			&& !(cache.LastCascades.Mapper is { InFlight: true } drawing && drawing != this)
-			&& cache.LastCascades.StaticFilter == staticFilter
-			&& SameTags( cache.LastCascades.RenderTags, fit.RenderTags ?? [] ) && (fit.SharesCascades || SameTags( cache.LastCascades.ExcludeTags, fit.ExcludeTags ?? [] ))
-			&& (cache.LastCascades.SubWorlds == fit.SubWorlds || fit.SharesCascades && (fit.SubWorlds & ~cache.LastCascades.SubWorlds) == 0)
+			&& cache.LastCascades.StaticFilter == staticFilter && cache.LastCascades.WorldChanges == light.StaticChanges
+			&& cache.LastCascades.CullingBoxesRevision == fit.CullingBoxesRevision
+			&& cache.LastCascades.RasterBias == (ShadowDepthBias, ShadowSlopeScale)
+			&& SameTags( cache.LastCascades.RenderTags, fit.RenderTags ?? [] ) && SameTags( cache.LastCascades.ExcludeTags, fit.ExcludeTags ?? [] )
+			&& cache.LastCascades.SubWorlds == fit.SubWorlds
 			&& cameraPosition.DistanceSquared( cache.LastCascades.CameraPosition ) <= cache.LastCascades.RadiusSquared
 			&& (!cache.LastCascades.ForLead || SameView( cache.LastCascades.Fit, fit ))
-			&& (!cache.LastCascades.Culled || SameView( cache.LastCascades.Fit, fit ) || SameFrustum( cache.LastCascades.Fit, fit ))
-			&& (!cache.LastCascades.Masked || SameView( cache.LastCascades.Fit, fit ) || SameFrustum( cache.LastCascades.Fit, fit )) )
+			&& (!View.ReadsShadowsOffSurfaces || !(cache.LastCascades.Culled || cache.LastCascades.Masked))
+			&& (!cache.LastCascades.Culled || SameView( cache.LastCascades.Fit, fit ))
+			&& (!cache.LastCascades.Masked || ReferenceEquals( cache.LastCascades.Fit.Camera, fit.Camera ) && SameView( cache.LastCascades.Fit, fit )) )
 		{
 			// The lead took its own: they're its cascades now, for the views after it as any view's are
 			if ( !leading ) cache.LastCascades.ForLead = false;
@@ -527,26 +535,31 @@ internal partial class ShadowMapper
 			return;
 		}
 
+		shadowmapSize = Renderer.BudgetSunResolution( 0, numCascades, shadowmapSize );
+		if ( shadowmapSize == 0 ) return;
+
 		int cascadeCount = GetCascades( cascades, fit, rotation, numCascades, 1.0f, farClip, splitRatio, shadowmapSize );
 		cascades = cascades[..cascadeCount];
+		for ( int i = 0; i < cascadeCount; ++i )
+			CascadeShadowMaps[i] = Renderer.GetCascadeTarget( i, shadowmapSize );
 		float baseHardness = 1.0f + light.Hardness * 4.0f;
 
 		// The last of several from the camera's cache, unless this view's camera is a mirror's
 		FarCascade far = null;
 		var farFit = default( FarFit );
-		if ( FarCascadeCache && !FreezeFarCascade && cascadeCount > 1 && !fit.IsReflection && fit.Camera is not null )
+		if ( FarCascadeCache && !FreezeFarCascade && cascadeCount > 1 && !fit.IsReflection && fit.Camera is not null
+			&& (far = FarCascadeFor( fit.Camera, shadowmapSize )) is not null )
 		{
-			far = FarCascadeFor( fit.Camera, shadowmapSize );
 			FarCacheMap = far.Cache;
 			cascades[^1] = FitFarCascade( far, fit, light, staticFilter, new RenderWorldChanges( light.StaticChanges, light.SettledChanges ), out farFit );
 		}
 
-		var culled = CullsByReceivers && !leading && !fit.IsReflection && !FreezeFarCascade;
+		var culled = CullsByReceivers && !View.ReadsShadowsOffSurfaces && !leading && !fit.IsReflection && !FreezeFarCascade;
 
 		for ( int i = 0; i < cascades.Length; i++ )
 		{
 			var cascade = cascades[i];
-			var rt = Renderer.GetCascadeTarget( i, shadowmapSize );
+			var rt = CascadeShadowMaps[i];
 
 			var shadowView = new ShadowViewDesc
 			{
@@ -590,7 +603,6 @@ internal partial class ShadowMapper
 			Matrix texScaleBiasMat = GetScaleBiasMatrix( shadowmapSize, 0 );
 			gpuShadowData.WorldToShadowMatrices[i] = viewProjection * texScaleBiasMat.Transpose();
 			gpuShadowData.ShadowMapIndex[i] = 0; // filled in by ResolveTextureIndices
-			CascadeShadowMaps[i] = rt;
 			if ( !View.IsReflection ) cache.LastCascadeMaps[i] = rt;
 
 			// Bound the world-space kernel scaling without clamping away the hardness control.
@@ -633,6 +645,9 @@ internal partial class ShadowMapper
 			RenderTags = fit.RenderTags ?? [],
 			ExcludeTags = fit.ExcludeTags ?? [],
 			SubWorlds = fit.SubWorlds,
+			WorldChanges = light.StaticChanges,
+			CullingBoxesRevision = fit.CullingBoxesRevision,
+			RasterBias = (ShadowDepthBias, ShadowSlopeScale),
 			Data = gpuShadowData,
 			ForLead = leading,
 			Fit = fit,
