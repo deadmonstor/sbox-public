@@ -125,6 +125,7 @@ internal sealed partial class PackageLoader : IDisposable
 		{
 			Log.Trace( $"Enroller: OnUnregisterEvent - {Name} {outgoing.Assembly}" );
 
+			waiting.Remove( outgoing );
 
 			if ( !loaded.Remove( outgoing ) )
 			{
@@ -145,12 +146,43 @@ internal sealed partial class PackageLoader : IDisposable
 		/// </summary>
 		internal void Add( LoadedAssembly ev )
 		{
-			if ( loaded.Contains( ev ) ) return;
+			if ( loaded.Contains( ev ) || waiting.Contains( ev ) ) return;
+
+			// A game's editor assembly can reference a library's that is itself built against the game (nrp.editor ->
+			// narutoutils.editor -> nrp): no package order loads both first, and enrolling reads every type. Enrolled once
+			// the package assemblies it references are loaded
+			if ( MissingReference( ev ) is { } missing )
+			{
+				Log.Trace( $"Enroller: {Name} - {ev.Assembly} waits for {missing}" );
+				waiting.Add( ev );
+				return;
+			}
 
 			Log.Trace( $"Enroller: {Name} - Adding  {ev.Assembly}" );
 			loaded.Add( ev );
 
 			OnAssemblyAdded?.Invoke( ev );
+
+			foreach ( var ready in waiting.Where( x => MissingReference( x ) is null ).ToArray() )
+			{
+				waiting.Remove( ready );
+				Add( ready );
+			}
+		}
+
+		readonly List<LoadedAssembly> waiting = new();
+
+		string MissingReference( LoadedAssembly ev )
+		{
+			if ( ev.Assembly is null ) return null;
+
+			foreach ( var reference in ev.Assembly.GetReferencedAssemblies() )
+			{
+				if ( reference.Name?.StartsWith( "package.", StringComparison.OrdinalIgnoreCase ) != true ) continue;
+				if ( !packageLoader.Loaded.Any( x => string.Equals( x.Name, reference.Name, StringComparison.OrdinalIgnoreCase ) ) ) return reference.Name;
+			}
+
+			return null;
 		}
 
 		internal LoadedAssembly FindAssembly( Package package, string v )
