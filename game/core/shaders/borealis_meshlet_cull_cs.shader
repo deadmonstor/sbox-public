@@ -103,7 +103,7 @@ void WriteDraw( uint nSlot, uint nTransform, uint nDraw, uint nVertexBase, uint 
 	g_Frame.Store( nCommand + 12, nBaseVertex );
 	g_Frame.Store( nCommand + 16, g_nMeshletFirstInstance + nSlot );
 
-	if ( g_nMeshletFragmentWords != None && nVertexBase != None )
+	if ( g_nMeshletFragmentWords != None )
 		g_Frame.Store( g_nMeshletFragmentWords + ( g_nMeshletFirstInstance + nSlot ) * 4, nVertexBase );
 }
 
@@ -174,6 +174,7 @@ bool MeshletHidden( MeshletView view, float3 vCenter, float3 vExtents, float3x4 
 
 // The kept meshlets of the chunk a group is on: first triangle << 8 | triangles
 groupshared uint gs_Kept[ChunkMeshlets];
+groupshared uint gs_KeptOffset[ChunkMeshlets]; // padded triangle offset claimed alongside the meshlet's slot
 groupshared uint gs_Hidden;
 groupshared uint gs_Count;
 groupshared uint gs_Triangles;
@@ -181,7 +182,6 @@ groupshared uint gs_Padded;
 groupshared uint gs_At;
 groupshared uint gs_Jobs;
 groupshared uint gs_Hole;
-groupshared uint gs_Scan[64];
 
 // Below this share of a fragment's triangles culled, copying the rest costs more than drawing them: it draws whole
 static const float WholeKept = 0.7;
@@ -389,23 +389,54 @@ void SortRun( uint nRun, uint nThread )
 		}
 		GroupMemoryBarrierWithGroupSync();
 
-		// Each meshlet tested once; a kept one joins the list (a 16-bit one's triangles padded to an even count). In a second
-		// phase, one behind the Hi-Z is counted with the occluded instead
-		for ( uint m = nThread; m < nChunkMeshlets; m += 64 )
+		// Reserve one run per wave. Each lane carries its offset into that run, so jobs don't need to scan again.
+		for ( uint first = 0; first < nChunkMeshlets; first += 64 )
 		{
-			uint nAt = ( vRun.y + nChunk + m ) * MeshletRecord_Size;
-			uint4 r0 = uint4( meshlets.Load3( nAt + MeshletRecord_Center ), meshlets.Load( nAt + MeshletRecord_FirstTriangle ) );
-			uint4 r1 = uint4( meshlets.Load3( nAt + MeshletRecord_Extents ), meshlets.Load( nAt + MeshletRecord_TriangleCount ) );
-			bool bOutside = MeshletOutside( view, asfloat( r0.xyz ), asfloat( r1.xyz ), mTransform, bShadow );
-			if ( !bOutside && bHiZ && MeshletHidden( view, asfloat( r0.xyz ), asfloat( r1.xyz ), mTransform ) )
-				InterlockedAdd( gs_Hidden, r1.w );
-			else if ( !bOutside )
+			uint m = first + nThread;
+			uint firstTriangle = 0, triangles = 0, hidden = 0;
+			if ( m < nChunkMeshlets )
 			{
-				uint nSlot;
-				InterlockedAdd( gs_Count, 1, nSlot );
-				gs_Kept[nSlot] = r0.w << 8 | ( r1.w & 0xff );
-				InterlockedAdd( gs_Triangles, r1.w );
-				InterlockedAdd( gs_Padded, b32 ? r1.w : r1.w + ( r1.w & 1 ) );
+				uint nAt = ( vRun.y + nChunk + m ) * MeshletRecord_Size;
+				uint4 r0 = uint4( meshlets.Load3( nAt + MeshletRecord_Center ), meshlets.Load( nAt + MeshletRecord_FirstTriangle ) );
+				uint4 r1 = uint4( meshlets.Load3( nAt + MeshletRecord_Extents ), meshlets.Load( nAt + MeshletRecord_TriangleCount ) );
+				if ( !MeshletOutside( view, asfloat( r0.xyz ), asfloat( r1.xyz ), mTransform, bShadow ) )
+				{
+					if ( bHiZ && MeshletHidden( view, asfloat( r0.xyz ), asfloat( r1.xyz ), mTransform ) )
+						hidden = r1.w;
+					else
+					{
+						firstTriangle = r0.w;
+						triangles = r1.w;
+					}
+				}
+			}
+
+			uint padded = b32 ? triangles : triangles + ( triangles & 1u );
+			uint waveCount = WaveActiveCountBits( triangles != 0 );
+			uint waveTriangles = WaveActiveSum( triangles );
+			uint wavePadded = WaveActiveSum( padded );
+			uint waveHidden = WaveActiveSum( hidden );
+			uint localSlot = WavePrefixCountBits( triangles != 0 );
+			uint localOffset = WavePrefixSum( padded );
+			uint baseSlot = 0, baseOffset = 0;
+			if ( WaveIsFirstLane() )
+			{
+				if ( waveCount != 0 )
+				{
+					InterlockedAdd( gs_Count, waveCount, baseSlot );
+					InterlockedAdd( gs_Padded, wavePadded, baseOffset );
+					InterlockedAdd( gs_Triangles, waveTriangles );
+				}
+				if ( waveHidden != 0 )
+					InterlockedAdd( gs_Hidden, waveHidden );
+			}
+			baseSlot = WaveReadLaneFirst( baseSlot );
+			baseOffset = WaveReadLaneFirst( baseOffset );
+			if ( triangles != 0 )
+			{
+				uint slot = baseSlot + localSlot;
+				gs_Kept[slot] = firstTriangle << 8 | ( triangles & 0xff );
+				gs_KeptOffset[slot] = baseOffset + localOffset;
 			}
 		}
 
@@ -495,33 +526,13 @@ void SortRun( uint nRun, uint nThread )
 			continue;
 		}
 
-		// Each kept meshlet's job: where its triangles go among the kept ones' (an exclusive scan of their padded counts)
-		uint nRunning = 0;
-		for ( uint c = 0; c < nKeptMeshlets; c += 64 )
+		// Offsets are already exclusive and include any 16-bit pair padding.
+		for ( uint c = nThread; c < nKeptMeshlets; c += 64 )
 		{
-			uint nKeptAt = c + nThread < nKeptMeshlets ? gs_Kept[c + nThread] : 0;
-			uint nTriangles = nKeptAt & 0xff;
-			uint nValue = b32 ? nTriangles : nTriangles + ( nTriangles & 1 );
-			gs_Scan[nThread] = nValue;
-			GroupMemoryBarrierWithGroupSync();
-			[unroll]
-			for ( uint d = 1; d < 64; d <<= 1 )
-			{
-				uint nAdd = nThread >= d ? gs_Scan[nThread - d] : 0;
-				GroupMemoryBarrierWithGroupSync();
-				gs_Scan[nThread] += nAdd;
-				GroupMemoryBarrierWithGroupSync();
-			}
-
-			if ( c + nThread < nKeptMeshlets )
-			{
-				uint nStartAt = nRunning + gs_Scan[nThread] - nValue;
-				g_MeshletJobs.Store4( 16 + ( nJobs + c + nThread ) * 16, uint4( nAt + nStartAt * 3, vDraw.x + ( nKeptAt >> 8 ) * 3, nTriangles * 3, nPage ) );
-			}
-
-			nRunning += gs_Scan[63];
-			GroupMemoryBarrierWithGroupSync();
+			uint nKeptAt = gs_Kept[c];
+			g_MeshletJobs.Store4( 16 + ( nJobs + c ) * 16, uint4( nAt + gs_KeptOffset[c] * 3, vDraw.x + ( nKeptAt >> 8 ) * 3, ( nKeptAt & 0xff ) * 3, nPage ) );
 		}
+		GroupMemoryBarrierWithGroupSync();
 	}
 }
 #endif // D_SORT

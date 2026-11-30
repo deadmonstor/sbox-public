@@ -22,10 +22,6 @@ Mode( Default );
 #include "sbox/gpu_driven_cull.slangh"
 #include "sbox/receiver_mask.slangh"
 
-// The visibility-driven forward pass: each fragment's frame stamp, written where a prepass view draws ids and read by its
-// forward view in the next dispatch
-RWByteAddressBuffer g_Stamps < Attribute( "BorealisCullStamps" ); >;
-
 cbuffer BorealisResidentCull_t
 {
 	uint g_nResidentItems;		// byte offset of the items, 32 bytes each (ResidentCullItem)
@@ -34,7 +30,7 @@ cbuffer BorealisResidentCull_t
 	uint g_nResidentEntries;	// threads: every item's entries
 	uint g_nResidentFragments;	// bindless slot of the fragment table
 	uint g_nResidentDraws;		// bindless slot of the draw table
-	uint g_nResidentFrame;		// this frame's stamp
+	uint g_nResidentReserved;
 	uint g_nResidentFrameSlot;	// bindless slot of g_Frame, read there where a whole wave reads the same words
 	uint g_nResidentExpand;		// not 0: expand one plan's entries (g_Frame is its records), writing its entry records here
 	uint g_nResidentExpandMap;	// its entry map
@@ -254,6 +250,7 @@ void Expand( uint nGroup, uint nThread )
 // group leaves in its other slots (WaveTakeDrawSlot) are dropped and the rest moved down in order, the count with them, so
 // the multi-draw draws only commands with instances. Instance records stay where they are: each command names its first.
 groupshared uint g_nSqueezeKeep[64];
+groupshared uint g_nSqueezeMasks[4];
 
 void Squeeze( uint nGroup, uint nThread )
 {
@@ -282,15 +279,24 @@ void Squeeze( uint nGroup, uint nThread )
 		// barrier orders those buffer reads before other threads' writes over them, as well as the group-shared flags
 		g_nSqueezeKeep[nThread] = bKeep ? 1 : 0;
 		AllMemoryBarrierWithGroupSync();
+		// Pack consecutive group lanes without assuming the hardware's subgroup lane order.
+		if ( nThread < 4 )
+		{
+			uint nMask = 0;
+			[unroll] for ( uint k = 0; k < 16; k++ )
+				nMask |= g_nSqueezeKeep[nThread * 16 + k] << k;
+			g_nSqueezeMasks[nThread] = nMask;
+		}
+		GroupMemoryBarrierWithGroupSync();
+
 		uint nBefore = 0;
 		uint nTotal = 0;
-		// Kept a loop: unrolled, all 64 words are loaded into registers at once
-		[loop]
-		for ( uint t = 0; t < 64; t++ )
+		[unroll] for ( uint t = 0; t < 4; t++ )
 		{
-			uint nKeep = g_nSqueezeKeep[t];
-			nTotal += nKeep;
-			nBefore += t < nThread ? nKeep : 0;
+			uint nMask = g_nSqueezeMasks[t];
+			uint nLanes = uint( clamp( int( nThread ) - int( t * 16 ), 0, 16 ) );
+			nTotal += countbits( nMask );
+			nBefore += countbits( nMask & ( ( 1u << nLanes ) - 1u ) );
 		}
 
 		uint nTo = nKept + nBefore;
@@ -515,19 +521,20 @@ void Squeeze( uint nGroup, uint nThread )
 		}
 
 		// A prepass's fragment forward didn't see last frame waits for the second phase (two-phase Hi-Z occlusion)
+		bool bCount = ( vViewFlags.x & 16 ) != 0 && ( vVisibility.z & 4 ) == 0;
+		uint nSeenAt = bCount ? vView.x + CullViewRecord_Size + vMap.x * 4 : 0;
 		if ( bKept )
 		{
-			if ( HiZDeferred( vViewFlags, vVisibility, vCenter, vExtents, nViewTransform, nViewDraw, uint3( vViewRange, vDraw.z ), nVertexBase, nFragment, vBatch.w, ( vViewOut.w & 4 ) != 0, g_nResidentMeshletRuns ) )
+			if ( HiZDeferred( vViewFlags, vVisibility, vCenter, vExtents, nViewTransform, nViewDraw, uint3( vViewRange, vDraw.z ), nVertexBase, nFragment, vBatch.w, ( vViewOut.w & 4 ) != 0, g_nResidentMeshletRuns, nSeenAt ) )
 				bKept = false;
 		}
 
 		// Counted for the draw counters (view flag 16), but not a mesh draw's instances (the CPU counts those): a wave's
 		// survivors in one atomic, and a batch once, by its word after the view record (set by its first survivor)
-		bool bCounted = bKept && ( vViewFlags.x & 16 ) != 0 && ( vVisibility.z & 4 ) == 0;
+		bool bCounted = bKept && bCount;
 		uint nNewBatch = 0;
 		if ( bCounted )
 		{
-			uint nSeenAt = vView.x + CullViewRecord_Size + vMap.x * 4;
 			if ( g_Frame.Load( nSeenAt ) == 0 )
 			{
 				uint nSeen;
@@ -542,17 +549,11 @@ void Squeeze( uint nGroup, uint nThread )
 		if ( nWaveSurvivors > 0 && WaveIsFirstLane() )
 			CountSurvivors( vViewFlags.x, nWaveBatches, nWaveSurvivors, nWaveTriangles );
 
-		// Forward over a fragment its prepass view draws ids for this frame: listed for the compaction pass. The prepass
-		// keeps it as this view does; a view whose flags say so knows from the entry that it draws ids for it, and the rest
-		// read the stamps the prepass's culling wrote in an earlier dispatch
-		bool bListed = bKept && ( vVisibility.z & 2 ) != 0 && nFragment != None && nVertexBase != None;
-		if ( bListed && ( vViewOut.w & 1 ) != 0 )
-			bListed = bPrepassIds;
-		else if ( bListed )
-			bListed = g_Stamps.Load( nFragment * 4 ) == g_nResidentFrame;
+		// Only a plan paired with its IDS prepass may list; the raster call proves that prepass ran before compaction.
+		bool bListed = bKept && ( vViewOut.w & 1 ) != 0 && bPrepassIds && ( vVisibility.z & 2 ) != 0 && nFragment != None && nVertexBase != None;
 
 		// A prepass that culls meshlets (view flag 4): a fragment of an ids bucket whose draw has meshlets is listed for the
-		// meshlet pass, which draws those that can reach a sample (borealis_meshlet_cull_cs); its stamp is written here
+		// meshlet pass, which draws those that can reach a sample (borealis_meshlet_cull_cs).
 		// (A depth prepass lists only aggregates' fragments: static meshes' draws have meshlets for shadow views.)
 		bool bMeshlets = bKept && !bListed && ( vViewOut.w & 4 ) != 0 && ( vVisibility.z & 1 ) != 0 && ( vVisibility.z & BatchWhole ) == 0 && ( ( vViewFlags.x & 1 ) != 0 || ( vVisibility.z & 12 ) == 0 ) && g_nResidentMeshletRuns != None
 			&& g_bindless_VertexBuffers[ g_nResidentMeshletRuns ].Load( nViewDraw * MeshletRun_Size + MeshletRun_Count ) - 1 < 4096u;
@@ -577,9 +578,6 @@ void Squeeze( uint nGroup, uint nThread )
 			g_Frame.Store( nListed + ListedFragment_Reserved1, 0 );
 			g_Frame.Store( nListed + ListedFragment_Fragment, nFragment );
 		}
-
-		if ( ( bMeshlets || bTask ) && nFragment != None && ( vViewOut.w & 2 ) != 0 )
-			g_Stamps.Store( nFragment * 4, g_nResidentFrame );
 
 		// The next slot of its multi-draw (or task run) in this view: drawn lanes with the same command share one, instanced
 		bool bDrawn = bKept && !bListed && !bMeshlets && !bTask;
@@ -609,12 +607,10 @@ void Squeeze( uint nGroup, uint nThread )
 			g_Frame.Store( nCommand + 12, vDraw.z );
 			g_Frame.Store( nCommand + 16, vViewOut.x + nSlot );
 
-			// The prepass's ids: this instance's fragment, and its stamp for forward this frame where forward reads it
-			if ( ( vVisibility.z & 1 ) != 0 && nFragment != None )
+			// The prepass's ID word. This setup does not stamp speculative coverage.
+			if ( ( vVisibility.z & 1 ) != 0 && ( vViewFlags.x & 1 ) == 0 )
 			{
-				g_Frame.Store( vViewOut.y + ( vViewOut.x + nSlot ) * 4, nVertexBase );
-				if ( ( vViewOut.w & 2 ) != 0 )
-					g_Stamps.Store( nFragment * 4, g_nResidentFrame );
+				g_Frame.Store( vViewOut.y + ( vViewOut.x + nSlot ) * 4, nFragment != None ? nVertexBase : None );
 			}
 		}
 	}

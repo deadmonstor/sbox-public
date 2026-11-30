@@ -22,11 +22,13 @@ internal sealed class CullStats : IDisposable
 	readonly Device gpu;
 	readonly BufferHandle[] ring = new BufferHandle[Ring];
 	readonly uint[] last = new uint[Words];
-	readonly CulledCounts[] counts = new CulledCounts[Slots];
+	readonly GpuCullSample[] counts = new GpuCullSample[Slots];
+	readonly long[] acquired = new long[Slots];
 	readonly object gate = new();
 	int taken = 1;
 	bool haveLast;
 	long frame;
+	long lastCopy;
 
 	/// <summary>The counters the culls add to.</summary>
 	public BufferHandle Buffer { get; }
@@ -51,6 +53,7 @@ internal sealed class CullStats : IDisposable
 				if ( (taken & 1 << slot) != 0 ) continue;
 				taken |= 1 << slot;
 				counts[slot] = default;
+				acquired[slot] = System.Threading.Volatile.Read( ref frame );
 				return slot;
 			}
 		}
@@ -70,7 +73,10 @@ internal sealed class CullStats : IDisposable
 	public long MaskCulledTriangles => System.Threading.Volatile.Read( ref maskCulled );
 
 	/// <summary>The slot's counts for the frame whose copy came back last.</summary>
-	public CulledCounts Counts( int slot ) => counts[slot];
+	public GpuCullSample Counts( int slot )
+	{
+		lock ( gate ) return counts[slot];
+	}
 
 	/// <summary>
 	/// At a frame's start: take the counts of the copy made <see cref="Ring"/> frames ago, then copy the counters for a later
@@ -78,8 +84,9 @@ internal sealed class CullStats : IDisposable
 	/// </summary>
 	public void BeginFrame()
 	{
-		var at = (int)(frame++ % Ring);
-		if ( ring[at].IsValid ) Receive( MemoryMarshal.Cast<byte, uint>( gpu.Map( ring[at] )[..(Words * 4)] ) );
+		var copy = System.Threading.Interlocked.Increment( ref frame ) - 1;
+		var at = (int)(copy % Ring);
+		if ( ring[at].IsValid ) Receive( MemoryMarshal.Cast<byte, uint>( gpu.Map( ring[at] )[..(Words * 4)] ), copy - Ring );
 		else ring[at] = gpu.CreateBuffer( new BufferInfo { Size = Words * 4, Usage = BufferUsage.CopyDestination, Memory = MemoryLocation.Readback, Name = "Borealis cull stats readback" } );
 
 		var list = gpu.BeginCommandList( QueueType.Graphics, "Cull stats" );
@@ -89,31 +96,38 @@ internal sealed class CullStats : IDisposable
 		gpu.SubmitLater( list );
 	}
 
-	void Receive( ReadOnlySpan<uint> now )
+	void Receive( ReadOnlySpan<uint> now, long copy )
 	{
 		if ( haveLast )
 		{
 			// Slot 0's first words: the triangles receiver masks left out
 			System.Threading.Volatile.Write( ref maskCulled, Math.Max( Triangles( now, last, -2 ), 0 ) );
-			for ( int slot = 1; slot < Slots; slot++ )
+			lock ( gate )
 			{
-				var at = slot * SlotBytes / 4;
-				var forward = Triangles( now, last, at );
-				var depth = Triangles( now, last, at + 4 );
-				var shadow = Triangles( now, last, at + 8 );
-				counts[slot] = new CulledCounts
+				for ( int slot = 1; slot < Slots; slot++ )
 				{
-					Draws = (int)(now[at] - last[at]),
-					Instances = (int)(now[at + 1] - last[at + 1]),
-					Triangles = forward,
-					DepthDraws = (int)(now[at + 4] - last[at + 4]),
-					ShadowDraws = (int)(now[at + 8] - last[at + 8]),
-					DrawnTriangles = forward + depth + shadow,
-				};
+					if ( (taken & (1 << slot)) == 0 || lastCopy < acquired[slot] ) continue;
+					var at = slot * SlotBytes / 4;
+					var forward = Triangles( now, last, at );
+					var depth = Triangles( now, last, at + 4 );
+					var shadow = Triangles( now, last, at + 8 );
+					counts[slot] = new GpuCullSample
+					{
+						StartFrame = lastCopy,
+						EndFrame = copy,
+						Draws = (int)(now[at] - last[at]),
+						Instances = (int)(now[at + 1] - last[at + 1]),
+						Triangles = forward,
+						DepthDraws = (int)(now[at + 4] - last[at + 4]),
+						ShadowDraws = (int)(now[at + 8] - last[at + 8]),
+						DrawnTriangles = forward + depth + shadow,
+					};
+				}
 			}
 		}
 
 		now.CopyTo( last );
+		lastCopy = copy;
 		haveLast = true;
 	}
 

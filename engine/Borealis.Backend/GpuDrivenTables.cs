@@ -45,6 +45,31 @@ internal sealed class GpuDrivenTables : IDisposable
 	const int MaskBytes = GeometryRecord.Size;
 
 	readonly Device gpu;
+
+	// These buffers are exposed in full as raw descriptors, and their mapped byte offsets are signed ints.
+	internal long MaxRawBytes => Math.Min( (long)gpu.MaxStorageBufferRange, int.MaxValue ) & ~15L;
+
+	// Storage descriptors expose the entire buffer, unlike ordinary vertex and index bindings.
+	internal bool FitsVertexPage( long bytes ) => ((bytes + 15) & ~15L) <= MaxRawBytes;
+	internal bool FitsIndexPage( long bytes, int levelBytes = 0 ) => ((bytes + 15) & ~15L) + IndexLevelRoom( levelBytes ) <= MaxRawBytes;
+	long IndexLevelRoom( int bytes ) => LevelRoom > 0 ? ((long)(bytes * (double)LevelRoom) + 15) & ~15L : 0;
+
+	internal sealed class TableCapacityException( string name, long needed, long limit ) : Exception( $"{name} needs {needed} bytes; the raw buffer limit is {limit}." );
+
+	internal (BufferHandle Buffer, int Slot) CreateRaw( in BufferInfo info )
+	{
+		if ( info.Size > MaxRawBytes ) throw new GpuException( $"{info.Name} needs {info.Size} bytes; the raw buffer limit is {MaxRawBytes}." );
+		var buffer = gpu.CreateBuffer( info );
+		try
+		{
+			return (buffer, gpu.BindlessIndex( buffer ));
+		}
+		catch
+		{
+			gpu.Destroy( buffer );
+			throw;
+		}
+	}
 	readonly object pagesLock = new();
 	readonly List<BufferHandle> owned = new();
 
@@ -66,6 +91,7 @@ internal sealed class GpuDrivenTables : IDisposable
 
 		/// <summary>Bytes of meshes' data still held (<see cref="ReleaseRange"/>): an empty page that's no longer filled goes.</summary>
 		public long Live;
+		public ulong? LastIndexRetire;
 	}
 
 	/// <summary>
@@ -100,20 +126,24 @@ internal sealed class GpuDrivenTables : IDisposable
 
 	// Pages whose meshes have all gone, freed once the meshlet and LOD stores have nothing in flight for them (FreeEmptyPages)
 	readonly List<Page> emptyPages = new();
+	readonly List<(Page Page, Meshlets.MeshletStore.IndexInterval Interval, ulong Frame)> retiredIndexRanges = new();
 	long pageBytes, levelBytes;
 
 	/// <summary>
-	/// A table in host-visible memory that only grows: live records keep their offsets. Growing copies it into a
-	/// bigger buffer with a slot of its own. The old buffer is kept a few frames (<see cref="FreeRetired"/>): draws recorded
-	/// earlier in the frame being recorded read it at its slot, and a destroy only waits for what's been submitted.
+	/// A table in host-visible memory: live records keep their offsets and retired ranges can be reused by size.
+	/// Growing copies it into a bigger buffer with a slot of its own. The old buffer is kept a few frames
+	/// (<see cref="FreeRetired"/>): draws recorded earlier read it at its slot, and a destroy only waits for what's submitted.
 	/// </summary>
-	sealed class Table( GpuDrivenTables owner, Device gpu, string name, int initial )
+	sealed class Table( GpuDrivenTables owner, Device gpu, string name, int initial, bool recyclable = false )
 	{
 		public BufferHandle Buffer;
 		public int Slot = -1;
 		public long Used;
 		long size;
 		readonly List<(BufferHandle Buffer, ulong Frame)> retired = new();
+		readonly Dictionary<uint, long> liveRanges = recyclable ? new() : null;
+		readonly Queue<(uint Offset, long Bytes, ulong Frame)> retiredRanges = recyclable ? new() : null;
+		readonly Dictionary<long, Stack<uint>> freeRanges = recyclable ? new() : null;
 
 		public uint Append( ReadOnlySpan<byte> record, Stack<uint> free = null )
 		{
@@ -125,12 +155,28 @@ internal sealed class GpuDrivenTables : IDisposable
 					return reused;
 				}
 
-				var aligned = (record.Length + 15) & ~15;
+				var aligned = (record.Length + 15L) & ~15L;
+				if ( freeRanges is not null && freeRanges.TryGetValue( aligned, out var available ) && available.TryPop( out var offset ) )
+				{
+					record.CopyTo( gpu.Map( Buffer )[(int)offset..] );
+					liveRanges.Add( offset, aligned );
+					return offset;
+				}
+
 				if ( Buffer.IsValid == false || Used + aligned > size ) Grow( Used + aligned );
-				var offset = Used;
+				offset = (uint)Used;
 				record.CopyTo( gpu.Map( Buffer )[(int)offset..] );
 				Used += aligned;
-				return (uint)offset;
+				liveRanges?.Add( offset, aligned );
+				return offset;
+			}
+		}
+
+		public void Retire( uint offset )
+		{
+			lock ( this )
+			{
+				if ( liveRanges.Remove( offset, out var bytes ) ) retiredRanges.Enqueue( (offset, bytes, gpu.FrameNumber) );
 			}
 		}
 
@@ -138,6 +184,12 @@ internal sealed class GpuDrivenTables : IDisposable
 		public void Read( uint offset, Span<byte> record )
 		{
 			lock ( this ) gpu.Map( Buffer ).Slice( (int)offset, record.Length ).CopyTo( record );
+		}
+
+		public void CollectWordRuns( uint offset, int words, List<uint> found )
+		{
+			lock ( this )
+				CollectDrawWords( MemoryMarshal.Cast<byte, uint>( gpu.Map( Buffer ).Slice( (int)offset, words * sizeof( uint ) ) ), found );
 		}
 
 		/// <summary>Write over records appended earlier, at <paramref name="offset"/> (a released run, reused).</summary>
@@ -148,26 +200,33 @@ internal sealed class GpuDrivenTables : IDisposable
 
 		void Grow( long needed )
 		{
-			var next = Math.Max( initial, size * 2 );
-			while ( next < needed ) next *= 2;
-
-			var buffer = gpu.CreateBuffer( new BufferInfo { Size = next, Usage = BufferUsage.Storage, Memory = MemoryLocation.Upload, Name = name } );
-			if ( Buffer.IsValid )
+			if ( needed > owner.MaxRawBytes ) throw new TableCapacityException( name, needed, owner.MaxRawBytes );
+			var next = Math.Min( owner.MaxRawBytes, Math.Max( needed, Math.Max( initial, size * 2 ) ) );
+			var (buffer, slot) = owner.CreateRaw( new BufferInfo { Size = next, Usage = BufferUsage.Storage, Memory = MemoryLocation.Upload, Name = name } );
+			try
 			{
-				gpu.Map( Buffer )[..(int)Used].CopyTo( gpu.Map( buffer ) );
-				retired.Add( (Buffer, gpu.FrameNumber) );
+				if ( Buffer.IsValid )
+				{
+					gpu.Map( Buffer )[..(int)Used].CopyTo( gpu.Map( buffer ) );
+					retired.Add( (Buffer, gpu.FrameNumber) );
+				}
+			}
+			catch
+			{
+				gpu.Destroy( buffer );
+				throw;
 			}
 
 			Buffer = buffer;
 			size = next;
-			Slot = gpu.BindlessIndex( buffer );
+			Slot = slot;
 			Interlocked.Increment( ref owner.generation );
 		}
 
 		/// <summary>Free the buffers it grew out of <see cref="RetiredFrames"/> frames or more ago: what was recorded with them has been submitted.</summary>
 		public void FreeRetired()
 		{
-			if ( retired.Count == 0 ) return;
+			if ( retired.Count == 0 && (retiredRanges is null || retiredRanges.Count == 0) ) return;
 			lock ( this )
 			{
 				for ( int i = retired.Count - 1; i >= 0; i-- )
@@ -175,6 +234,13 @@ internal sealed class GpuDrivenTables : IDisposable
 					if ( gpu.FrameNumber - retired[i].Frame < RetiredFrames ) continue;
 					gpu.Destroy( retired[i].Buffer );
 					retired.RemoveAt( i );
+				}
+
+				while ( retiredRanges is not null && retiredRanges.TryPeek( out var range ) && gpu.FrameNumber - range.Frame >= (ulong)gpu.FramesInFlight + 2 )
+				{
+					retiredRanges.Dequeue();
+					if ( !freeRanges.TryGetValue( range.Bytes, out var available ) ) freeRanges.Add( range.Bytes, available = new() );
+					available.Push( range.Offset );
 				}
 			}
 		}
@@ -200,11 +266,19 @@ internal sealed class GpuDrivenTables : IDisposable
 	public GpuDrivenTables( Device gpu )
 	{
 		this.gpu = gpu;
-		geometry = new Table( this, gpu, "Borealis GPU-driven geometry", 1 << 20 );
+		frameSlots = Math.Max( FrameSlots, gpu.FramesInFlight );
+		var weak = new WeakReference<GpuDrivenTables>( this );
+		aggregateRemoved = aggregate =>
+		{
+			if ( weak.TryGetTarget( out var table ) ) table.removedAggregates.Enqueue( aggregate );
+		};
+		uploads = new FrameChunksByMemory( frameSlots );
+		cullRegions = new FrameChunksByMemory( frameSlots );
+		geometry = new Table( this, gpu, "Borealis GPU-driven geometry", 1 << 20, recyclable: true );
 		draws = new Table( this, gpu, "Borealis GPU-driven draws", 1 << 20 );
-		materials = new Table( this, gpu, "Borealis GPU-driven materials", 1 << 20 );
+		materials = new Table( this, gpu, "Borealis GPU-driven materials", 1 << 20, recyclable: true );
 		fragments = new Table( this, gpu, "Borealis GPU-driven fragments", 1 << 20 );
-		lighting = new Table( this, gpu, "Borealis GPU-driven lighting", 1 << 16 );
+		lighting = new Table( this, gpu, "Borealis GPU-driven lighting", 1 << 16, recyclable: true );
 
 		// Made now, so their slots exist before any frame reads them; lighting record 0 is no lighting
 		geometry.Append( new byte[16] );
@@ -246,6 +320,8 @@ internal sealed class GpuDrivenTables : IDisposable
 	// Found without a lock, as draw records are; added to under lightingLock
 	readonly System.Collections.Concurrent.ConcurrentDictionary<byte[], uint> lightingRecords = new( LightingComparer.Instance );
 	readonly object lightingLock = new();
+	readonly Dictionary<uint, (byte[] Bytes, int Draws)> lightingUses = new();
+	readonly List<uint> unusedLighting = new();
 
 	// By contents, also looked up by a span (a record built on the stack), so finding a known record allocates nothing
 	sealed class LightingComparer : IEqualityComparer<byte[]>, IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>
@@ -280,8 +356,49 @@ internal sealed class GpuDrivenTables : IDisposable
 		if ( known.TryGetValue( record, out var found ) ) return found;
 		lock ( lightingLock )
 		{
-			if ( !known.TryGetValue( record, out var index ) ) known[record] = index = lighting.Append( record ) / 16;
+			if ( known.TryGetValue( record, out var index ) ) return index;
+			index = lighting.Append( record ) / 16;
+			var bytes = record.ToArray();
+			lightingUses.Add( index, (bytes, 0) );
+			unusedLighting.Add( index );
+			lightingRecords.TryAdd( bytes, index );
 			return index;
+		}
+	}
+
+	void AddLightingDraw( uint index )
+	{
+		if ( index == 0 ) return;
+		lock ( lightingLock )
+		{
+			var (bytes, count) = lightingUses[index];
+			lightingUses[index] = (bytes, count + 1);
+		}
+	}
+
+	void RemoveLightingDraw( uint index )
+	{
+		if ( index == 0 ) return;
+		lock ( lightingLock )
+		{
+			var (bytes, count) = lightingUses[index];
+			lightingUses[index] = (bytes, count - 1);
+			if ( count == 1 ) unusedLighting.Add( index );
+		}
+	}
+
+	void RetireUnusedLighting()
+	{
+		lock ( lightingLock )
+		{
+			foreach ( var index in unusedLighting )
+			{
+				if ( !lightingUses.TryGetValue( index, out var use ) || use.Draws != 0 ) continue;
+				lightingRecords.TryRemove( use.Bytes, out _ );
+				lightingUses.Remove( index );
+				lighting.Retire( index * 16 );
+			}
+			unusedLighting.Clear();
 		}
 	}
 	/// <summary>Bytes of the tables, for reports.</summary>
@@ -447,13 +564,47 @@ internal sealed class GpuDrivenTables : IDisposable
 			if ( !indexPagesBySlot.TryGetValue( slot, out var found ) ) return false;
 			var aligned = (bytes + 15) & ~15;
 			if ( found.Limit - aligned < found.Used ) return false;
-			found.Limit -= aligned;
-			found.Reserved = Math.Max( found.Reserved - aligned, 0 );
-			levelBytes += aligned;
+			ReserveLevelBytes( found, found.Limit - aligned );
 			page = found.Buffer;
 			firstIndex = (uint)(found.Limit / (format == IndexFormat.UInt32 ? 4 : 2));
 			return true;
 		}
+	}
+
+	// Find and reserve the placeable prefix in one transaction: model uploads can fill the other end of the page.
+	internal int ReserveLevelPrefix( int slot, IndexFormat format, uint[][] levels, Span<uint> starts, UploadBudget uploads, long prior, long limit, out BufferHandle buffer, out long bytes )
+	{
+		lock ( pagesLock )
+		{
+			bytes = 0;
+			buffer = default;
+			if ( !indexPagesBySlot.TryGetValue( slot, out var page ) ) return 0;
+			var elementSize = format == IndexFormat.UInt32 ? 4 : 2;
+			var end = page.Limit;
+			var count = 0;
+			for ( ; count < levels.Length; count++ )
+			{
+				var level = levels[count].Length * (long)elementSize;
+				var next = end - ((level + 15) & ~15L);
+				if ( next < page.Used ) break;
+				end = next;
+				starts[count] = (uint)(end / elementSize);
+				bytes += level;
+			}
+			if ( count == 0 ) return 0;
+			if ( uploads is not null ? !uploads.Admits( UploadUse.Lods, prior, bytes ) : prior > 0 && prior + bytes > limit ) return -1;
+			ReserveLevelBytes( page, end );
+			buffer = page.Buffer;
+			return count;
+		}
+	}
+
+	void ReserveLevelBytes( Page page, long end )
+	{
+		var aligned = page.Limit - end;
+		page.Limit = end;
+		page.Reserved = Math.Max( page.Reserved - aligned, 0 );
+		levelBytes += aligned;
 	}
 
 	//
@@ -480,14 +631,20 @@ internal sealed class GpuDrivenTables : IDisposable
 	/// and GPU-driven draws pull): the page, where they start in it, and its slot.
 	/// </summary>
 	public (BufferHandle Buffer, long Offset, int Slot) AddVertexStream( ReadOnlySpan<byte> data )
+		=> PlaceVertexStream( data.Length, data );
+
+	/// <summary>Reserve a whole vertex stream; its owner uploads the returned range in bands before publishing draws.</summary>
+	internal (BufferHandle Buffer, long Offset, int Slot) ReserveVertexStream( int bytes ) => PlaceVertexStream( bytes, default );
+
+	(BufferHandle Buffer, long Offset, int Slot) PlaceVertexStream( int bytes, ReadOnlySpan<byte> data )
 	{
 		lock ( pagesLock )
 		{
-			var page = Place( vertexFilling, data.Length, VertexPageSize, BufferUsage.Storage | BufferUsage.Vertex, "Borealis vertex page" );
+			var page = Place( vertexFilling, bytes, VertexPageSize, BufferUsage.Storage | BufferUsage.Vertex, "Borealis vertex page" );
 			var offset = page.Used;
 			if ( data.Length > 0 ) gpu.WriteBuffer( page.Buffer, data, offset );
-			page.Used = (offset + data.Length + 15) & ~15;
-			page.Live += (data.Length + 15) & ~15;
+			page.Used = (offset + bytes + 15) & ~15;
+			page.Live += (bytes + 15) & ~15;
 			vertexPagesBySlot[page.Slot] = page;
 			return (page.Buffer, offset, page.Slot);
 		}
@@ -499,18 +656,25 @@ internal sealed class GpuDrivenTables : IDisposable
 	/// that may get them.
 	/// </summary>
 	public (BufferHandle Page, int Slot, uint FirstIndex) AddIndices( ReadOnlySpan<byte> data, IndexFormat format, int rangeBytes = 0 )
+		=> PlaceIndices( data.Length, data, format, rangeBytes );
+
+	/// <summary>Reserve an index range, including generated level room; its owner fills it before draws can use it.</summary>
+	internal (BufferHandle Page, int Slot, uint FirstIndex) ReserveIndices( int bytes, IndexFormat format, int rangeBytes )
+		=> PlaceIndices( bytes, default, format, rangeBytes );
+
+	(BufferHandle Page, int Slot, uint FirstIndex) PlaceIndices( int bytes, ReadOnlySpan<byte> data, IndexFormat format, int rangeBytes )
 	{
 		lock ( pagesLock )
 		{
-			var room = LevelRoom > 0 ? ((long)(rangeBytes * (double)LevelRoom) + 15) & ~15L : 0;
+			var room = IndexLevelRoom( rangeBytes );
 			if ( !indexFilling.TryGetValue( format, out var filling ) ) indexFilling[format] = filling = new Filling();
-			var page = Place( filling, data.Length, IndexPageSize, BufferUsage.Index | BufferUsage.Storage, $"Borealis index page {format}", room );
+			var page = Place( filling, bytes, IndexPageSize, BufferUsage.Index | BufferUsage.Storage, $"Borealis index page {format}", room );
 			page.Reserved += room;
 			indexPagesBySlot[page.Slot] = page;
 			var offset = page.Used;
 			if ( data.Length > 0 ) gpu.WriteBuffer( page.Buffer, data, offset );
-			page.Used = (offset + data.Length + 15) & ~15;
-			page.Live += (data.Length + 15) & ~15;
+			page.Used = (offset + bytes + 15) & ~15;
+			page.Live += (bytes + 15) & ~15;
 			return (page.Buffer, page.Slot, (uint)(offset / (format == IndexFormat.UInt32 ? 4 : 2)));
 		}
 	}
@@ -520,12 +684,18 @@ internal sealed class GpuDrivenTables : IDisposable
 	/// (its model has gone). A page none of whose meshes are left goes once nothing it holds is in flight, the page being
 	/// filled too (the next mesh starts a new one). Freed ranges in a page that's still held aren't reused.
 	/// </summary>
-	public void ReleaseRange( int slot, int bytes )
+	public void ReleaseRange( int slot, int bytes, uint firstIndex = 0, uint indexCount = 0 )
 	{
 		lock ( pagesLock )
 		{
 			if ( !vertexPagesBySlot.TryGetValue( slot, out var page ) && !indexPagesBySlot.TryGetValue( slot, out page ) ) return;
 			page.Live -= (bytes + 15) & ~15;
+			if ( indexCount != 0 && indexPagesBySlot.TryGetValue( slot, out var indexed ) && ReferenceEquals( page, indexed ) )
+			{
+				var frame = gpu.FrameNumber;
+				page.LastIndexRetire = frame;
+				retiredIndexRanges.Add( (page, new( slot, firstIndex, indexCount ), frame) );
+			}
 			if ( page.Live <= 0 && !emptyPages.Contains( page ) ) emptyPages.Add( page );
 		}
 	}
@@ -578,9 +748,23 @@ internal sealed class GpuDrivenTables : IDisposable
 		fragments.FreeRetired();
 		lighting.FreeRetired();
 		FreeDraws();
-		if ( emptyPages.Count == 0 ) return;
 		lock ( pagesLock )
 		{
+			var frame = gpu.FrameNumber;
+			var retireAge = Math.Max( RetiredFrames, (ulong)gpu.FramesInFlight + 1 );
+			for ( int i = retiredIndexRanges.Count - 1; i >= 0; i-- )
+			{
+				var (page, interval, queuedAt) = retiredIndexRanges[i];
+				if ( !indexPagesBySlot.TryGetValue( interval.Slot, out var current ) || !ReferenceEquals( current, page ) )
+				{
+					retiredIndexRanges.RemoveAt( i );
+					continue;
+				}
+				if ( frame - queuedAt < retireAge || page.Live <= 0 ) continue;
+				var meshletsGone = Meshlets?.TryForgetIndexRange( interval ) ?? true;
+				var levelsGone = Lods?.TryForgetIndexRange( interval ) ?? true;
+				if ( meshletsGone && levelsGone ) retiredIndexRanges.RemoveAt( i );
+			}
 			for ( int i = emptyPages.Count - 1; i >= 0; i-- )
 			{
 				var page = emptyPages[i];
@@ -591,36 +775,46 @@ internal sealed class GpuDrivenTables : IDisposable
 				}
 
 				StopFilling( page );
-				if ( Meshlets is { } meshlets && !meshlets.TryForgetPage( page.Slot ) ) continue;
-				if ( Lods is { } lods && !lods.TryForgetPage( page.Slot ) ) continue;
+				// Only published generated payloads can still be read by submitted draws. Empty pages without
+				// any such payload can detach now; Destroy still defers their native buffer's retirement.
+				var retirePublished = page.LastIndexRetire is not ulong released || frame - released >= retireAge;
+				if ( Meshlets is { } meshlets && !meshlets.TryForgetPage( page.Slot, retirePublished ) ) continue;
+				if ( Lods is { } lods && !lods.TryForgetPage( page.Slot, retirePublished ) ) continue;
 				emptyPages.RemoveAt( i );
 
 				var slot = page.Slot;
+				removedGeometry.Clear();
 				lock ( geometryRecords )
 				{
 					// Removing while enumerating is allowed for a dictionary's own enumerator
-					foreach ( var (key, _) in geometryRecords )
+					foreach ( var (key, record) in geometryRecords )
 					{
-						if ( key.Page == slot ) geometryRecords.Remove( key );
+						if ( key.Page != slot ) continue;
+						geometryRecords.Remove( key );
+						removedGeometry.Add( record );
 					}
 				}
 				lock ( cacheGeometryRecords )
 				{
-					foreach ( var (key, _) in cacheGeometryRecords )
+					foreach ( var (key, record) in cacheGeometryRecords )
 					{
-						if ( key.Page == slot ) cacheGeometryRecords.Remove( key );
+						if ( key.Page != slot ) continue;
+						cacheGeometryRecords.Remove( key );
+						removedGeometry.Add( record );
 					}
 				}
 
 				// Nothing makes a draw over a freed page's slot meanwhile: its meshes have gone. The meshlet and LOD stores have
 				// forgotten its ranges (above), so nothing of theirs names its draw records any more
 				drawRecords.RemovePage( slot, removedDraws );
-				if ( removedDraws.Count > 0 )
+				if ( removedGeometry.Count > 0 ) drawRecords.RemoveGeometry( removedGeometry, removedDraws );
+				if ( removedDraws.Count > 0 || removedGeometry.Count > 0 )
 				{
-					ForgetOwnerRecords( slot, static ( page, key ) => key.IndexPage == page );
+					ForgetOwnerRecords( (slot, removedGeometry), static ( state, key ) => key.IndexPage == state.slot || state.removedGeometry.Contains( key.Geometry ) );
 					Interlocked.Increment( ref recordEpoch );
 				}
-				ForgetDraws( removedDraws );
+				ForgetDrawUsers( removedDraws );
+				foreach ( var record in removedGeometry ) geometry.Retire( record );
 
 				if ( vertexPagesBySlot.Remove( slot ) is false && indexPagesBySlot.Remove( slot, out var index ) ) levelBytes -= index.Size - index.Limit;
 				owned.Remove( page.Buffer );
@@ -652,13 +846,15 @@ internal sealed class GpuDrivenTables : IDisposable
 		}
 
 		var aligned = (bytes + 15) & ~15L;
-		var size = SmallFirstPages ? Math.Max( filling.Next, pageSize / (pageSize == IndexPageSize ? FirstIndexPageDivisor : FirstVertexPageDivisor) ) : pageSize;
-		while ( size < aligned + room && size < pageSize ) size *= 2;
+		pageSize = (int)Math.Min( pageSize, MaxRawBytes );
+		var divisor = (usage & BufferUsage.Index) != 0 ? FirstIndexPageDivisor : FirstVertexPageDivisor;
+		var size = SmallFirstPages ? Math.Max( filling.Next, pageSize / divisor ) : pageSize;
+		while ( size < aligned + room && size < pageSize ) size = Math.Min( size * 2, pageSize );
 		size = Math.Max( size, aligned + room );
-		var buffer = gpu.CreateBuffer( new BufferInfo { Size = size, Usage = usage | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = name, Content = true } );
+		var (buffer, slot) = CreateRaw( new BufferInfo { Size = size, Usage = usage | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = name, Content = true } );
 		owned.Add( buffer );
 		pageBytes += size;
-		var page = new Page { Buffer = buffer, Slot = gpu.BindlessIndex( buffer ), Size = size, Limit = size };
+		var page = new Page { Buffer = buffer, Slot = slot, Size = size, Limit = size };
 
 		// A buffer bigger than a page stands alone; the page being filled stays current, and the one it was goes once empty
 		// or is filled later while it has room
@@ -710,7 +906,8 @@ internal sealed class GpuDrivenTables : IDisposable
 				streams[i] = new GeometryStream { Page = (uint)slot + 1, Offset = (uint)(offset + fields[i].Offset), Format = Encode( fields[i].Format ) | (uint)layout.Stride << 16, Count = (uint)count << 1 };
 			}
 
-			return geometryRecords[(slot, offset, layout, count)] = geometry.Append( record );
+			try { return geometryRecords[(slot, offset, layout, count)] = geometry.Append( record ); }
+			catch ( TableCapacityException ) { return 0; }
 		}
 	}
 
@@ -775,7 +972,8 @@ internal sealed class GpuDrivenTables : IDisposable
 				streams[i] = new GeometryStream { Page = (uint)attributes[i].Slot + 1, Offset = (uint)attributes[i].Offset, Format = attributes[i].Format, Count = (uint)attributes[i].Count << 1 };
 			}
 
-			return cacheGeometryRecords[key] = geometry.Append( record );
+			try { return cacheGeometryRecords[key] = geometry.Append( record ); }
+			catch ( TableCapacityException ) { return 0; }
 		}
 	}
 
@@ -822,7 +1020,9 @@ internal sealed class GpuDrivenTables : IDisposable
 		{
 			var k = s.key;
 			var record = new DrawRecord { Geometry = k.Geometry, VertexMaterial = k.Vertex, PixelMaterial = k.Pixel, Flags = k.Flags, FirstIndex = k.FirstIndex, IndexCount = k.IndexCount, BaseVertex = k.BaseVertex, IndexPage = k.IndexPage };
-			return s.Item1.NewDraw( MemoryMarshal.AsBytes( new Span<DrawRecord>( ref record ) ) );
+			var draw = s.Item1.NewDraw( MemoryMarshal.AsBytes( new Span<DrawRecord>( ref record ) ) );
+			s.Item1.AddLightingDraw( k.Flags >> 8 );
+			return draw;
 		}, out var made );
 		if ( !made ) return index;
 
@@ -834,6 +1034,67 @@ internal sealed class GpuDrivenTables : IDisposable
 		return index;
 	}
 
+	// These records belong only to one lighting list; global draw interning would make each revision permanent.
+	internal uint NewLitDraw( uint geometry, uint vertex, uint pixel, uint flags, uint first, uint count, int baseVertex, int page )
+	{
+		var draw = WriteLitDraw( geometry, vertex, pixel, flags, first, count, baseVertex, page );
+		lock ( litLevelDraws ) litLevelDraws.Add( draw, null );
+		var range = new Borealis.Backend.Meshlets.MeshletStore.Range( page, first, count, baseVertex );
+		Meshlets?.RegisterDraw( draw, range );
+		Lods?.RegisterDraw( draw, range );
+		return draw;
+	}
+
+	readonly Dictionary<uint, List<uint>> litLevelDraws = new();
+
+	uint WriteLitDraw( uint geometry, uint vertex, uint pixel, uint flags, uint first, uint count, int baseVertex, int page )
+	{
+		var record = new DrawRecord { Geometry = geometry, VertexMaterial = vertex, PixelMaterial = pixel, Flags = flags, FirstIndex = first, IndexCount = count, BaseVertex = baseVertex, IndexPage = page };
+		var draw = NewDraw( MemoryMarshal.AsBytes( new Span<DrawRecord>( ref record ) ) );
+		AddLightingDraw( flags >> 8 );
+		return draw;
+	}
+
+	internal uint LevelDraw( uint parent, uint geometry, uint vertex, uint pixel, uint flags, uint first, uint count, int baseVertex, int page )
+	{
+		var draw = 0u;
+		lock ( litLevelDraws )
+		{
+			if ( litLevelDraws.TryGetValue( parent, out var levels ) )
+			{
+				draw = WriteLitDraw( geometry, vertex, pixel, flags, first, count, baseVertex, page );
+				if ( levels is null ) litLevelDraws[parent] = levels = new();
+				levels.Add( draw );
+			}
+		}
+
+		if ( draw == 0 ) return Draw( geometry, vertex, pixel, flags, first, count, baseVertex, page );
+		Meshlets?.RegisterDraw( draw, new( page, first, count, baseVertex ) );
+		return draw;
+	}
+
+	void ForgetLitDraws()
+	{
+		if ( retiredLitDraws.Count == 0 ) return;
+		var count = retiredLitDraws.Count;
+		lock ( litLevelDraws )
+		{
+			for ( int i = 0; i < count; i++ )
+			{
+				if ( litLevelDraws.Remove( retiredLitDraws[i], out var levels ) && levels is not null )
+					retiredLitDraws.AddRange( levels );
+			}
+		}
+
+		if ( Meshlets is not null || Lods is not null )
+		{
+			HashSet<uint> removed = [.. retiredLitDraws];
+			Meshlets?.ForgetDraws( removed );
+			Lods?.ForgetDraws( removed );
+		}
+
+		ForgetDraws( retiredLitDraws );
+	}
 	/// <summary>
 	/// A new draw record's index: the lowest free one (a freed page's, <see cref="FreeDraws"/>) written over, else one
 	/// appended. Under its key's shard lock.
@@ -858,6 +1119,7 @@ internal sealed class GpuDrivenTables : IDisposable
 	readonly PriorityQueue<uint, uint> freeDraws = new();
 	readonly Queue<(uint Draw, ulong Frame)> goneDraws = new();
 	readonly List<uint> removedDraws = new();
+	readonly HashSet<uint> removedGeometry = new();
 
 	/// <summary>Draw records made over the slot of one that went with its page, so far: for tests and reports.</summary>
 	public long DrawRecordsReused { get; private set; }
@@ -881,6 +1143,7 @@ internal sealed class GpuDrivenTables : IDisposable
 	{
 		if ( removed.Count == 0 ) return;
 		var frame = gpu.FrameNumber;
+		foreach ( var draw in removed ) RemoveLightingDraw( DrawFields( draw ).Flags >> 8 );
 		lock ( freeDraws )
 		{
 			foreach ( var draw in removed ) goneDraws.Enqueue( (draw, frame) );
@@ -948,7 +1211,7 @@ internal sealed class GpuDrivenTables : IDisposable
 		public OwnerDraw[] Draws = [];
 	}
 
-	readonly record struct OwnerRecordKey( uint Geometry, uint Vertex, uint Pixel, uint Flags, int IndexPage );
+	readonly record struct OwnerRecordKey( uint Geometry, uint Vertex, uint Pixel, uint Flags, int IndexPage, object Revision = null );
 	readonly ConditionalWeakTable<object, Dictionary<OwnerRecordKey, OwnerDraws>> ownerDraws = new();
 
 	/// <summary>
@@ -969,7 +1232,49 @@ internal sealed class GpuDrivenTables : IDisposable
 	public const int FragmentStride = FragmentRecord.Size;
 
 	readonly record struct FragmentEntry( uint First, bool ColorLodsRequested );
-	readonly ConditionalWeakTable<object, System.Collections.Concurrent.ConcurrentDictionary<OwnerRecordKey, FragmentEntry>> ownerFragments = new();
+	sealed class OwnerFragments( object owner )
+	{
+		public readonly WeakReference<object> Owner = new( owner );
+		public readonly System.Collections.Concurrent.ConcurrentDictionary<OwnerRecordKey, FragmentEntry> Records = new( concurrencyLevel: 1, capacity: 4 );
+		public ConditionalWeakTable<ShaderParameters[], LightingVersions> Lighting;
+		public bool WatchesRemoval;
+	}
+
+	sealed class LightingVersions( int count )
+	{
+		public readonly (ShaderParameters Attribute, int Version)[] Values = new (ShaderParameters, int)[count];
+		public object Revision;
+	}
+
+	readonly ConditionalWeakTable<object, OwnerFragments> ownerFragments = new();
+	readonly List<(OwnerFragments Owner, object Revision)> retiredLightingRevisions = new();
+	readonly System.Collections.Concurrent.ConcurrentQueue<AggregateObject> removedAggregates = new();
+	readonly Action<AggregateObject> aggregateRemoved;
+
+	internal object MeshLightingRevision( object owner, ShaderParameters[] lighting )
+	{
+		var records = ownerFragments.GetValue( owner, static o => new( o ) );
+		lock ( records )
+		{
+			records.Lighting ??= new();
+			var kept = records.Lighting.GetValue( lighting, static a => new( a.Length ) );
+			var same = kept.Revision is not null;
+			for ( int i = 0; i < lighting.Length; i++ )
+			{
+				var version = lighting[i] is BackendParameters parameters ? parameters.Version : 0;
+				var attribute = lighting[i];
+				var (previousAttribute, previousVersion) = kept.Values[i];
+				same &= ReferenceEquals( previousAttribute, attribute ) && previousVersion == version;
+				kept.Values[i] = (attribute, version);
+			}
+			if ( same ) return kept.Revision;
+			if ( kept.Revision is { } previous )
+			{
+				lock ( releasableFragments ) retiredLightingRevisions.Add( (records, previous) );
+			}
+			return kept.Revision = new();
+		}
+	}
 
 	/// <summary>
 	/// The first of an owner's fragment records for one geometry and pair of material records, made once by
@@ -979,15 +1284,39 @@ internal sealed class GpuDrivenTables : IDisposable
 	/// them back for another owner's.
 	/// <paramref name="requestColorLods"/> is called on the first colour request, even for records already used by depth.
 	/// </summary>
-	public uint FragmentsOf<T>( object owner, uint geometry, uint vertexMaterial, uint pixelMaterial, uint flags, int count, T state, Action<T, Span<byte>> write, bool releasable = false, int indexPage = -1, Action<T> requestColorLods = null )
+	public uint FragmentsOf<T>( object owner, uint geometry, uint vertexMaterial, uint pixelMaterial, uint flags, int count, T state, Action<T, Span<byte>> write, bool releasable = false, int indexPage = -1, Action<T> requestColorLods = null, object revision = null )
 	{
 		// Found without a lock: the views recording on other workers draw the same owners. Written rarely (under the lock
 		// below, and when runs are released), so one lock and room for the few keys an owner has: the default's lock per
 		// processor and 31 buckets, for each owner a changed overlay group or new mesh made, were most of what recording allocated
-		var key = new OwnerRecordKey( geometry, vertexMaterial, pixelMaterial, flags, indexPage );
-		var byKey = ownerFragments.GetValue( owner, static _ => new( concurrencyLevel: 1, capacity: 4 ) );
+		var key = new OwnerRecordKey( geometry, vertexMaterial, pixelMaterial, flags, indexPage, revision );
+		var ownerRecords = ownerFragments.GetValue( owner, static o => new( o ) );
+		var byKey = ownerRecords.Records;
 		if ( !byKey.TryGetValue( key, out var entry ) )
 		{
+			if ( revision is not null )
+			{
+				// Do not create a losing duplicate of a revision's private draw records on another recorder.
+				lock ( byKey )
+				{
+					if ( byKey.TryGetValue( key, out entry ) ) return entry.First;
+					var size = SizeClass( count );
+					var list = new byte[(1 << size) * FragmentStride];
+					try
+					{
+						write( state, list.AsSpan( 0, count * FragmentStride ) );
+						var first = AppendReleasable( list, size, key, ownerRecords );
+						byKey[key] = new( first, false );
+						return first;
+					}
+					catch
+					{
+						lock ( releasableFragments ) CollectDrawWords( MemoryMarshal.Cast<byte, uint>( list ), retiredLitDraws );
+						throw;
+					}
+				}
+			}
+
 			// Written outside the lock: writing makes draw records, under the draw table's lock
 			var sizeClass = releasable ? SizeClass( count ) : -1;
 			var records = new byte[(releasable ? 1 << sizeClass : count) * FragmentStride];
@@ -996,7 +1325,7 @@ internal sealed class GpuDrivenTables : IDisposable
 			{
 				if ( !byKey.TryGetValue( key, out entry ) )
 				{
-					var first = releasable ? AppendReleasable( records, sizeClass, key, byKey ) : fragments.Append( records ) / FragmentStride;
+					var first = releasable ? AppendReleasable( records, sizeClass, key, ownerRecords ) : fragments.Append( records ) / FragmentStride;
 					byKey[key] = entry = new( first, false );
 				}
 			}
@@ -1011,8 +1340,19 @@ internal sealed class GpuDrivenTables : IDisposable
 
 	/// <summary>Released runs that no frame can read any more, by size class; and live releasable runs, by first record.</summary>
 	readonly Stack<uint>[] freeFragments = new Stack<uint>[32];
-	readonly record struct FragmentRun( int SizeClass, OwnerRecordKey Key, System.Collections.Concurrent.ConcurrentDictionary<OwnerRecordKey, FragmentEntry> Cache );
+	readonly record struct FragmentRun( int SizeClass, OwnerRecordKey Key, OwnerFragments Owner );
 	readonly Dictionary<uint, FragmentRun> releasableFragments = new();
+	readonly List<uint> retiredLitDraws = new();
+
+	static void CollectDrawWords( ReadOnlySpan<uint> words, List<uint> draws )
+	{
+		var previous = 0u;
+		foreach ( var draw in words )
+		{
+			if ( draw != 0 && draw != previous ) draws.Add( draw );
+			previous = draw;
+		}
+	}
 
 	/// <summary>Runs released, by the frame they were released in: reused once the frames that could read them are done.</summary>
 	readonly List<(long Frame, uint First, int Class)> releasedFragments = new();
@@ -1022,21 +1362,27 @@ internal sealed class GpuDrivenTables : IDisposable
 	internal int FragmentRunsReused { get; private set; }
 	internal int FragmentRunsReleased { get; private set; }
 
-	uint AppendReleasable( byte[] records, int sizeClass, OwnerRecordKey key, System.Collections.Concurrent.ConcurrentDictionary<OwnerRecordKey, FragmentEntry> cache )
+	uint AppendReleasable( byte[] records, int sizeClass, OwnerRecordKey key, OwnerFragments owner )
 	{
 		lock ( releasableFragments )
 		{
+			if ( !owner.WatchesRemoval && owner.Owner.TryGetTarget( out var target ) && target is AggregateObject aggregate )
+			{
+				aggregate.Removed += aggregateRemoved;
+				owner.WatchesRemoval = true;
+			}
+
 			if ( freeFragments[sizeClass] is { Count: > 0 } free )
 			{
 				var reused = free.Pop();
 				fragments.Write( reused * FragmentStride, records );
-				releasableFragments[reused] = new( sizeClass, key, cache );
+				releasableFragments[reused] = new( sizeClass, key, owner );
 				FragmentRunsReused++;
 				return reused;
 			}
 
 			var first = fragments.Append( records ) / FragmentStride;
-			releasableFragments[first] = new( sizeClass, key, cache );
+			releasableFragments[first] = new( sizeClass, key, owner );
 			return first;
 		}
 	}
@@ -1049,11 +1395,12 @@ internal sealed class GpuDrivenTables : IDisposable
 	public void ReleaseFragments( object owner )
 	{
 		ReleaseVisibility( owner );
-		if ( !ownerFragments.TryGetValue( owner, out var byKey ) ) return;
+		if ( !ownerFragments.TryGetValue( owner, out var ownerRecords ) ) return;
 		ownerFragments.Remove( owner );
+		ownerDraws.Remove( owner );
 		lock ( releasableFragments )
 		{
-			foreach ( var (_, entry) in byKey )
+			foreach ( var (_, entry) in ownerRecords.Records )
 			{
 				if ( releasableFragments.TryGetValue( entry.First, out var run ) ) RetireFragmentRun( entry.First, run.SizeClass );
 			}
@@ -1062,7 +1409,8 @@ internal sealed class GpuDrivenTables : IDisposable
 
 	void RetireFragmentRun( uint first, int sizeClass )
 	{
-		releasableFragments.Remove( first );
+		if ( releasableFragments.Remove( first, out var run ) && run.Key.Revision is not null )
+			fragments.CollectWordRuns( first * FragmentStride, (1 << sizeClass) * (FragmentStride / sizeof( uint )), retiredLitDraws );
 		releasedFragments.Add( (frameNumber, first, sizeClass) );
 		FragmentRunsReleased++;
 	}
@@ -1225,10 +1573,11 @@ internal sealed class GpuDrivenTables : IDisposable
 	bool TryPlace( VisibilityRun run, out bool grows )
 	{
 		grows = false;
-		if ( !visibilityStamps.TryAllocate( run.Fragments, out var first ) ) return false;
+		var aligned = (run.Fragments + 3) & ~3;
+		if ( !visibilityStamps.TryAllocate( aligned, out var first ) ) return false;
 		if ( !visibilityWords.TryAllocate( run.Words, out var word ) )
 		{
-			visibilityStamps.Free( first, run.Fragments );
+			visibilityStamps.Free( first, aligned );
 			return false;
 		}
 
@@ -1236,7 +1585,7 @@ internal sealed class GpuDrivenTables : IDisposable
 		if ( (word + run.Words) * 32 > ownerVisibilityBits )
 		{
 			visibilityWords.Free( word, run.Words );
-			visibilityStamps.Free( first, run.Fragments );
+			visibilityStamps.Free( first, aligned );
 			visibilityShort += run.Words * 32;
 			grows = true;
 			return false;
@@ -1513,7 +1862,7 @@ internal sealed class GpuDrivenTables : IDisposable
 	/// <summary>
 	/// This frame's copy of a ringing stage's record for <paramref name="key"/>: the next of the copies its frame slot has
 	/// (made the first time a frame needs that many), written with <paramref name="record"/>. A frame slot's copies are
-	/// rewritten only <see cref="FrameSlots"/> frames on, once the frame that last read them is done, as the frame chunks
+	/// rewritten only that many frames on, once the frame that last read them is done, as the frame chunks
 	/// are reused. False past <see cref="MaxCopiesPerFrame"/> in a frame, or for a record of another size. Under materialRecords' lock.
 	/// </summary>
 	bool TryFrameCopy( StageRecords made, long frame, in MaterialRecordKey key, byte[] record, out uint copy )
@@ -1540,7 +1889,8 @@ internal sealed class GpuDrivenTables : IDisposable
 		if ( made.CopySize == 0 ) made.CopySize = record.Length;
 		else if ( made.CopySize != record.Length ) return false;
 
-		var copies = made.Copies[(int)(frame % FrameSlots)] ??= new();
+		made.Copies ??= new List<uint>[frameSlots];
+		var copies = made.Copies[(int)(frame % frameSlots)] ??= new();
 		if ( made.CopiesUsed < copies.Count )
 		{
 			copy = copies[made.CopiesUsed];
@@ -1604,7 +1954,7 @@ internal sealed class GpuDrivenTables : IDisposable
 		public int Made, Frames;
 		public long Frame;
 		public volatile bool Ring, Classic;
-		public readonly List<uint>[] Copies = new List<uint>[FrameSlots];
+		public List<uint>[] Copies;
 		public int CopySize, CopiesUsed;
 		public long CopiesFrame = -1;
 		public ulong Keys, LastKeys;
@@ -1693,7 +2043,9 @@ internal sealed class GpuDrivenTables : IDisposable
 			CalmRinging( frame, ref records );
 		}
 
-		if ( records is not null ) ForgetMaterialUsers( records );
+		if ( records is null ) return;
+		ForgetMaterialUsers( records );
+		foreach ( var record in records ) materials.Retire( record );
 	}
 
 	// The records the stages that began ringing made. Under materialRecords' lock
@@ -1735,9 +2087,9 @@ internal sealed class GpuDrivenTables : IDisposable
 	public int RingingCalmed { get; private set; }
 
 	// Stop the ringing of stages that read the same values for CalmFrames: they make records again, counted afresh, so they
-	// ring again if they churn again. Their copies' draw records go, as nothing asks for the copies until then; the copies
-	// stay theirs. A stage can't calm before its last change plus CalmFrames, so no stage is looked at before the earliest
-	// of those. Under materialRecords' lock
+	// ring again if they churn again. Their copies and draw records go as nothing asks for the copies until then.
+	// A stage can't calm before its last change plus CalmFrames, so none is looked at before the earliest of those.
+	// Under materialRecords' lock.
 	void CalmRinging( long frame, ref HashSet<uint> records )
 	{
 		if ( frame < calmCheckAt ) return;
@@ -1759,10 +2111,15 @@ internal sealed class GpuDrivenTables : IDisposable
 			made.Same = 0;
 			Interlocked.Decrement( ref ringing );
 			if ( ringMaterials.AddOrUpdate( material, 0, static ( _, n ) => n - 1 ) == 0 ) ringMaterials.TryRemove( material, out _ );
-			foreach ( var slot in made.Copies )
+			if ( made.Copies is { } copies )
 			{
-				if ( slot is not null ) (records ??= new()).UnionWith( slot );
+				foreach ( var slot in copies )
+				{
+					if ( slot is not null ) (records ??= new()).UnionWith( slot );
+				}
+				made.Copies = null;
 			}
+			made.CopySize = 0;
 
 			ringingStages.RemoveAt( i );
 			RingingCalmed++;
@@ -1773,8 +2130,7 @@ internal sealed class GpuDrivenTables : IDisposable
 
 	/// <summary>
 	/// Forget the records of materials that were freed: their keys held the materials, and through them their textures, for
-	/// good (a map's materials each load). The records' bytes stay in the table, so a draw record that still names one reads
-	/// what it was written with; a material drawn again makes new ones.
+	/// good (a map's materials each load). The records' ranges go back for reuse after their draws are retired.
 	/// </summary>
 	public void ForgetMaterials( IReadOnlySet<GpuMaterial> freed )
 	{
@@ -1803,9 +2159,12 @@ internal sealed class GpuDrivenTables : IDisposable
 				recordsPerStage.TryRemove( stage, out _ );
 				if ( made.Classic ) Interlocked.Decrement( ref churning );
 				if ( made.Ring ) Interlocked.Decrement( ref ringing );
-				foreach ( var slot in made.Copies )
+				if ( made.Copies is { } copies )
 				{
-					if ( slot is not null ) (records ??= new()).UnionWith( slot );
+					foreach ( var slot in copies )
+					{
+						if ( slot is not null ) (records ??= new()).UnionWith( slot );
+					}
 				}
 			}
 
@@ -1820,7 +2179,9 @@ internal sealed class GpuDrivenTables : IDisposable
 			ringingStages.RemoveAll( stage => stage.Material is not null && freed.Contains( stage.Material ) );
 		}
 
-		if ( records is not null ) ForgetMaterialUsers( records );
+		if ( records is null ) return;
+		ForgetMaterialUsers( records );
+		foreach ( var record in records ) materials.Retire( record );
 	}
 
 	/// <summary>Changes when cached fragment or draw references may have been retired.</summary>
@@ -1834,19 +2195,23 @@ internal sealed class GpuDrivenTables : IDisposable
 		{
 			DrawRecordsForgotten += drawRecords.RemoveMaterials( records, materialDraws );
 
-			// Their pages stay, so the stores still write runs and LOD records for them: they stop now, and what they wrote is
-			// cleared before the slots are reused (FreeDraws)
-			if ( materialDraws.Count > 0 && (Meshlets is not null || Lods is not null) )
-			{
-				var gone = materialDraws.ToHashSet();
-				Meshlets?.ForgetDraws( gone );
-				Lods?.ForgetDraws( gone );
-			}
-
-			ForgetDraws( materialDraws );
+			ForgetDrawUsers( materialDraws );
 		}
 
 		Interlocked.Increment( ref recordEpoch );
+	}
+
+	void ForgetDrawUsers( List<uint> removed )
+	{
+		// A geometry or material record can go even while its index page stays. Stop publishing new levels for its draws;
+		// FreeDraws clears their old LOD and meshlet entries before they are reused.
+		if ( removed.Count > 0 && (Meshlets is not null || Lods is not null) )
+		{
+			var gone = removed.ToHashSet();
+			Meshlets?.ForgetDraws( gone );
+			Lods?.ForgetDraws( gone );
+		}
+		ForgetDraws( removed );
 	}
 
 	void ForgetOwnerRecords<T>( T state, Func<T, OwnerRecordKey, bool> matches )
@@ -1867,7 +2232,7 @@ internal sealed class GpuDrivenTables : IDisposable
 			foreach ( var (first, run) in releasableFragments )
 			{
 				if ( !matches( state, run.Key ) ) continue;
-				run.Cache.TryRemove( run.Key, out _ );
+				run.Owner.Records.TryRemove( run.Key, out _ );
 				RetireFragmentRun( first, run.SizeClass );
 			}
 		}
@@ -1920,29 +2285,69 @@ internal sealed class GpuDrivenTables : IDisposable
 		}
 	}
 
-	/// <summary>Frames whose chunks and ringing stages' copies are kept apart: the device has finished the frame this many back when one begins.</summary>
+	/// <summary>At least this many frames have separate backend scratch; a device with more in flight needs more.</summary>
 	internal const int FrameSlots = 3;
 	sealed class FrameChunksByMemory
 	{
-		public readonly List<Chunk>[] Frames = [new(), new(), new()];
+		public readonly List<Chunk>[] Frames;
 		public Chunk Current;
+
+		public FrameChunksByMemory( int slots )
+		{
+			Frames = new List<Chunk>[slots];
+			for ( int i = 0; i < slots; i++ ) Frames[i] = new();
+		}
 	}
 
-	readonly FrameChunksByMemory uploads = new(), cullRegions = new();
+	readonly FrameChunksByMemory uploads, cullRegions;
+	readonly int frameSlots;
 	int frame;
 
-	/// <summary>Start a frame: reuse the chunks of the frame <see cref="FrameSlots"/> back, which the device has finished.</summary>
+	/// <summary>Start a frame: reuse the chunks of a frame the device has already finished.</summary>
 	public void BeginFrame()
 	{
+		// A removed object can still be held by a memo or user code (or immediately reinserted). Invalidate before
+		// recording again, independently of the current host and before recycling its GPU records.
+		var invalidated = false;
+		while ( removedAggregates.TryDequeue( out var aggregate ) )
+		{
+			ReleaseFragments( aggregate );
+			invalidated = true;
+		}
+		if ( invalidated ) Interlocked.Increment( ref recordEpoch );
+
 		// Released fragment runs the frames still in flight can't read any more
 		lock ( releasableFragments )
 		{
 			frameNumber++;
+			// Dead owners that never went through a world get the same retirement guarantee.
+			if ( frameNumber % 120 == 0 )
+			{
+				foreach ( var (first, run) in releasableFragments )
+				{
+					if ( !run.Owner.Owner.TryGetTarget( out _ ) )
+					{
+						run.Owner.Records.TryRemove( run.Key, out _ );
+						RetireFragmentRun( first, run.SizeClass );
+					}
+				}
+			}
+			foreach ( var (owner, revision) in retiredLightingRevisions )
+			{
+				foreach ( var (key, entry) in owner.Records )
+				{
+					if ( !ReferenceEquals( key.Revision, revision ) || !owner.Records.TryRemove( key, out _ ) ) continue;
+					if ( releasableFragments.TryGetValue( entry.First, out var run ) ) RetireFragmentRun( entry.First, run.SizeClass );
+				}
+			}
+			if ( retiredLightingRevisions.Count > 0 ) Interlocked.Increment( ref recordEpoch );
+			retiredLightingRevisions.Clear();
+			ForgetLitDraws();
 			var kept = 0;
 			for ( int i = 0; i < releasedFragments.Count; i++ )
 			{
 				var (released, first, sizeClass) = releasedFragments[i];
-				if ( frameNumber - released > FrameSlots ) (freeFragments[sizeClass] ??= new()).Push( first );
+				if ( frameNumber - released > frameSlots ) (freeFragments[sizeClass] ??= new()).Push( first );
 				else releasedFragments[kept++] = (released, first, sizeClass);
 			}
 
@@ -1960,9 +2365,11 @@ internal sealed class GpuDrivenTables : IDisposable
 				for ( int i = 0; i < releasedVisibility.Count; i++ )
 				{
 					var (released, run) = releasedVisibility[i];
-					if ( visibilityFrame - released > FrameSlots )
+					if ( visibilityFrame - released > frameSlots )
 					{
-						visibilityStamps.Free( run.First, run.Fragments );
+						var aligned = (run.Fragments + 3) & ~3;
+						Lods?.ForgetFragments( run.First, aligned );
+						visibilityStamps.Free( run.First, aligned );
 						visibilityWords.Free( run.VertexBase / 32, run.Words );
 						aged |= run.Aged;
 					}
@@ -1980,7 +2387,7 @@ internal sealed class GpuDrivenTables : IDisposable
 			GrowOwnerVisibility();
 		}
 
-		frame = (frame + 1) % FrameSlots;
+		frame = (frame + 1) % frameSlots;
 		Recycle( uploads, keepFirst: true );
 		Recycle( cullRegions, keepFirst: false );
 
@@ -2002,6 +2409,7 @@ internal sealed class GpuDrivenTables : IDisposable
 		}
 
 		ForgetStale();
+		RetireUnusedLighting();
 	}
 
 	void Recycle( FrameChunksByMemory chunksByMemory, bool keepFirst )
@@ -2030,7 +2438,7 @@ internal sealed class GpuDrivenTables : IDisposable
 
 	/// <summary>
 	/// Room this frame for <paramref name="bytes"/> of instance records and commands, in one host-visible buffer readable
-	/// as storage and indirect arguments; write it through <see cref="Device.Map"/>. Every recording thread asks, so room
+	/// as storage and indirect arguments; write it through <see cref="Device.Map(BufferHandle)"/>. Every recording thread asks, so room
 	/// comes from the current chunk by an atomic add, and only a full chunk takes the lock to move on.
 	/// </summary>
 	public (BufferHandle Buffer, int Slot, long Offset) Allocate( int bytes ) => Allocate( bytes, uploads, MemoryLocation.Upload );
@@ -2062,9 +2470,9 @@ internal sealed class GpuDrivenTables : IDisposable
 			if ( found is null )
 			{
 				var size = Math.Max( ChunkBytes, aligned );
-				var buffer = gpu.CreateBuffer( new BufferInfo { Size = size, Usage = BufferUsage.Storage | BufferUsage.Indirect, Memory = memory, Name = memory == MemoryLocation.Upload ? "Borealis GPU-driven frame" : "Borealis GPU-driven cull regions" } );
+				var (buffer, slot) = CreateRaw( new BufferInfo { Size = size, Usage = BufferUsage.Storage | BufferUsage.Indirect, Memory = memory, Name = memory == MemoryLocation.Upload ? "Borealis GPU-driven frame" : "Borealis GPU-driven cull regions" } );
 				lock ( pagesLock ) owned.Add( buffer );
-				found = new Chunk { Buffer = buffer, Slot = gpu.BindlessIndex( buffer ), Size = size };
+				found = new Chunk { Buffer = buffer, Slot = slot, Size = size };
 				chunks.Add( found );
 				Take( found, aligned, out offset );
 			}

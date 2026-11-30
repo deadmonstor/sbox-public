@@ -21,6 +21,8 @@ struct InstanceCullTransform
 // The draw's transforms from CullFirst, CullCount of them; the kept ones are written in order from CullKeptFirst
 StructuredBuffer<InstanceCullTransform> CullTransforms < Attribute( "CullTransforms" ); >;
 RWStructuredBuffer<InstanceCullTransform> CullKept < Attribute( "CullKept" ); >;
+// Per-instance rank (+1, zero for culled), followed by per-block counts/offsets for a large draw.
+RWByteAddressBuffer CullScratch < Attribute( "CullScratch" ); >;
 
 // Its indirect commands (five 32-bit values each) from byte CullArgumentsOffset: each one's instance count is set to the kept count
 RWByteAddressBuffer CullArguments < Attribute( "CullArguments" ); >;
@@ -30,6 +32,9 @@ float CullCount < Attribute( "CullCount" ); >;
 float CullKeptFirst < Attribute( "CullKeptFirst" ); >;
 float CullArgumentsOffset < Attribute( "CullArgumentsOffset" ); >;
 float CullCommands < Attribute( "CullCommands" ); >;
+uint CullScratchOffset < Attribute( "CullScratchOffset" ); >;
+uint CullBlockCount < Attribute( "CullBlockCount" ); >;
+DynamicCombo( D_CULL_PASS, 0..2, Sys( ALL ) );
 
 // The model's bounds in its own space, centre and extents
 float3 CullBoundsCenter < Attribute( "CullBoundsCenter" ); >;
@@ -57,51 +62,104 @@ bool Visible( InstanceCullTransform t )
 		&& !Outside( CullPlane2, center, extents ) && !Outside( CullPlane3, center, extents );
 }
 
-#define CULL_GROUP 256
+#define CULL_GROUP 128
 groupshared uint g_Scan[CULL_GROUP];
+groupshared uint g_Total;
 
-// One group for the draw, a block of instances at a time: each block's kept instances go after the ones before, in order
-[numthreads( CULL_GROUP, 1, 1 )]
-[shader( "compute" )] void MainCs( uint3 vThread : SV_GroupThreadID )
+uint ExclusiveScan( uint lane, uint value, out uint total )
 {
-	uint lane = vThread.x;
-	uint count = (uint)CullCount;
-	uint first = (uint)CullFirst;
-	uint keptFirst = (uint)CullKeptFirst;
-	uint kept = 0;
-
-	for ( uint block = 0; block < count; block += CULL_GROUP )
+	g_Scan[lane] = value;
+	GroupMemoryBarrierWithGroupSync();
+	for ( uint stride = 1; stride < CULL_GROUP; stride <<= 1 )
 	{
-		uint i = block + lane;
-		InstanceCullTransform t = (InstanceCullTransform)0;
-		bool keep = false;
-		if ( i < count )
-		{
-			t = CullTransforms[first + i];
-			keep = Visible( t );
-		}
-
-		// Inclusive scan of the kept flags across the block
-		g_Scan[lane] = keep ? 1u : 0u;
-		GroupMemoryBarrierWithGroupSync();
-		[unroll]
-		for ( uint step = 1; step < CULL_GROUP; step <<= 1 )
-		{
-			uint before = lane >= step ? g_Scan[lane - step] : 0u;
-			GroupMemoryBarrierWithGroupSync();
-			g_Scan[lane] += before;
-			GroupMemoryBarrierWithGroupSync();
-		}
-
-		if ( keep ) CullKept[keptFirst + kept + g_Scan[lane] - 1] = t;
-		kept += g_Scan[CULL_GROUP - 1];
+		uint at = ( lane + 1 ) * stride * 2 - 1;
+		if ( at < CULL_GROUP )
+			g_Scan[at] += g_Scan[at - stride];
 		GroupMemoryBarrierWithGroupSync();
 	}
+	if ( lane == 0 )
+	{
+		g_Total = g_Scan[CULL_GROUP - 1];
+		g_Scan[CULL_GROUP - 1] = 0;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	for ( uint stride = CULL_GROUP / 2; stride != 0; stride >>= 1 )
+	{
+		uint at = ( lane + 1 ) * stride * 2 - 1;
+		if ( at < CULL_GROUP )
+		{
+			uint left = g_Scan[at - stride];
+			g_Scan[at - stride] = g_Scan[at];
+			g_Scan[at] += left;
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	total = g_Total;
+	uint rank = g_Scan[lane];
+	GroupMemoryBarrierWithGroupSync();
+	return rank;
+}
 
+void WriteInstanceCounts( uint lane, uint count )
+{
 	uint commands = (uint)CullCommands;
 	uint offset = (uint)CullArgumentsOffset;
 	for ( uint c = lane; c < commands; c += CULL_GROUP )
-		CullArguments.Store( offset + c * 20 + 4, kept );
+		CullArguments.Store( offset + c * 20 + 4, count );
+}
+
+[numthreads( CULL_GROUP, 1, 1 )]
+[shader( "compute" )] void MainCs( uint3 group : SV_GroupID, uint lane : SV_GroupIndex )
+{
+	uint count = (uint)CullCount;
+	uint item = group.x * CULL_GROUP + lane;
+	uint blockOffset = CullScratchOffset + count * 4;
+
+#if D_CULL_PASS == 0
+	InstanceCullTransform transform = {};
+	bool keep = false;
+	if ( item < count )
+	{
+		transform = CullTransforms[(uint)CullFirst + item];
+		keep = Visible( transform );
+	}
+	uint kept;
+	uint rank = ExclusiveScan( lane, keep ? 1u : 0u, kept );
+	if ( CullBlockCount == 1 )
+	{
+		if ( keep )
+			CullKept[(uint)CullKeptFirst + rank] = transform;
+		WriteInstanceCounts( lane, kept );
+	}
+	else
+	{
+		if ( item < count )
+			CullScratch.Store( CullScratchOffset + item * 4, keep ? rank + 1 : 0 );
+		if ( lane == 0 )
+			CullScratch.Store( blockOffset + group.x * 4, kept );
+	}
+#elif D_CULL_PASS == 1
+	uint kept = 0;
+	for ( uint first = 0; first < CullBlockCount; first += CULL_GROUP )
+	{
+		uint block = first + lane;
+		uint value = block < CullBlockCount ? CullScratch.Load( blockOffset + block * 4 ) : 0;
+		uint total;
+		uint offset = ExclusiveScan( lane, value, total );
+		if ( block < CullBlockCount )
+			CullScratch.Store( blockOffset + block * 4, kept + offset );
+		kept += total;
+	}
+	WriteInstanceCounts( lane, kept );
+#else
+	if ( item >= count )
+		return;
+	uint rank = CullScratch.Load( CullScratchOffset + item * 4 );
+	if ( rank == 0 )
+		return;
+	uint first = CullScratch.Load( blockOffset + group.x * 4 );
+	CullKept[(uint)CullKeptFirst + first + rank - 1] = CullTransforms[(uint)CullFirst + item];
+#endif
 }
 
 #endif // CS

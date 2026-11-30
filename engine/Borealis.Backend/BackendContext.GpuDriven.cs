@@ -17,6 +17,9 @@ internal sealed partial class BackendContext
 {
 	static readonly StringToken GpuDrivenConstantsName = new( "BorealisGpuDriven_t" );
 
+	// The last word after the per-fragment stamps belongs to the prepass that actually recorded its IDS draws.
+	internal const int PrepassStampOffset = GpuDrivenTables.MaxVisibilityFragments * 4;
+
 	/// <summary>The table slots <c>sbox/gpu_driven.slangh</c>'s <c>BorealisGpuDriven_t</c> holds (<see cref="HandFilledConstants"/>).</summary>
 	[StructLayout( LayoutKind.Sequential )]
 	internal struct GpuDrivenConstants
@@ -58,9 +61,10 @@ internal sealed partial class BackendContext
 
 		/// <summary>The frame's transforms' bindless slot, for a mesh draw's instances tested against a receiver mask; none otherwise.</summary>
 		public uint Transforms;
-		/// <summary>The cull dispatch's groups a row (a group a batch): <see cref="BackendDevice.CullRowGroups"/>.</summary>
+		/// <summary>The tiled cull dispatch's groups per row: <see cref="BackendDevice.CullRowGroups"/>.</summary>
 		public uint RowGroups;
-		public uint Pad0, Pad1, Pad2;
+		public uint ExpectedPrepass, PrepassStampAt, Pad2;
+		public uint Tiles, Seen, Groups, Pad3;
 	}
 
 	/// <summary><c>borealis_meshlet_cull_cs</c>'s <c>BorealisMeshletCull_t</c> (<see cref="HandFilledConstants"/>).</summary>
@@ -99,8 +103,8 @@ internal sealed partial class BackendContext
 		/// <summary>The pass (0 the build, from the depth, 2 the second phase's cull), level 0's size and the levels.</summary>
 		public uint Pass, Width, Height, Levels;
 
-		/// <summary>Unused; the depth target's size and samples.</summary>
-		public uint Source, DepthWidth, DepthHeight, Samples;
+		/// <summary>The phase-two view's byte offset in the frame buffer; the depth target's size and samples.</summary>
+		public uint View, DepthWidth, DepthHeight, Samples;
 
 		/// <summary>Byte offsets in the region: the candidates, the second phase's multi-draws, the first and second phases' listed fragments.</summary>
 		public uint Candidates, Runs, Listed, Listed2;
@@ -131,6 +135,9 @@ internal sealed partial class BackendContext
 		/// holds (<see cref="BackendDevice.VisibilityView.Dirty"/>), 0 where this mark keeps none.
 		/// </summary>
 		public uint CallSlot, CallFirst, CallInstances, DirtyCapacity;
+
+		/// <summary>The call whose winning sample-zero depth this mark records, independent of mark merging.</summary>
+		public uint OwnerSlot, OwnerFirst, OwnerInstances, Pad;
 	}
 
 	/// <summary>A bucket: what one multi-draw shares, and the batches in it.</summary>
@@ -166,6 +173,7 @@ internal sealed partial class BackendContext
 		/// <summary>Its batches, with the index page each draws from: sorted by page, a bucket is one multi-draw per page.</summary>
 		public List<(int Page, int Batch)> Batches = new();
 		public int Commands;
+		public int SameHash;
 
 		/// <summary>Every fragment of its batches' aggregates: its commands when they're culled on the GPU.</summary>
 		public int Fragments;
@@ -176,8 +184,8 @@ internal sealed partial class BackendContext
 		/// </summary>
 		public int MeshletChunks32, MeshletChunks16;
 
-		/// <summary>Indices of its batches' largest fragment (an aggregate's largest): whether forward's compaction can meet a large one.</summary>
-		public uint LargestIndices;
+		/// <summary>Potential fragments large enough for forward's batched compaction.</summary>
+		public int LargeFragments;
 
 		/// <summary>The visibility-driven prepass draws it with ids (<see cref="BackendContext.DrawIds"/>).</summary>
 		public bool Ids;
@@ -254,7 +262,17 @@ internal sealed partial class BackendContext
 	{
 		GpuCountedBatches = 0;
 		if ( !GpuDriven || recording is null || batches.IsEmpty || !PrepareGpuDrivenTargets() ) return;
-		unlisted = device.ListedFragmentLimit < int.MaxValue && FragmentsOver( batches, device.ListedFragmentLimit );
+		// Counted draw limits apply to the produced count, not just the maximum passed to Vulkan. An oversized call
+		// stays on the ordinary draw path rather than handing a shader an interval its run couldn't draw.
+		var fragments = PotentialCommands( batches );
+		var drawLimit = Gpu.MultiDrawIndirect ? Gpu.MaxDrawIndirectCount : 1u;
+		if ( fragments > drawLimit || fragments * MaxCullBytesPerFragment > Math.Min( (long)Gpu.MaxStorageBufferRange, int.MaxValue ) ) return;
+		meshletRunsFit = fragments <= drawLimit / MeshletChunks;
+		var groupsFit = fragments <= (long)device.CullRowGroups * Gpu.Capabilities.MaxComputeGroups.Y;
+		cullCompute = groupsFit && device.CullsAggregatesGpuDriven && cull.HasValue ? ReadyCompute( CullShader ) : null;
+		// Resident overlays need the GPU cull's explicit resident slots. CPU command packing cannot use their layout.
+		if ( cull is { KeepsOrder: true } && cullCompute is null ) return;
+		unlisted = fragments > device.ListedFragmentLimit;
 
 		// A call whose first batches are a resident list's: those drawn from what an earlier call of their kind made of them,
 		// when nothing it was made from has changed (GpuDrivenPlan), and the rest bucketed after them as usual
@@ -334,6 +352,7 @@ internal sealed partial class BackendContext
 		// come first, as it made them; no batch after them joins one
 		gpuDrivenBucketCount = 0;
 		openBucket = 0;
+		bucketHeads.Clear();
 		var totalCommands = 0;
 		var totalFragments = 0;
 		var prefixBuckets = 0;
@@ -349,26 +368,28 @@ internal sealed partial class BackendContext
 			plan.Drawn.AsSpan().CopyTo( drawn );
 		}
 
+		GpuDrivenBucket unsubmitted = null;
+		int unsubmittedFirst = 0, unsubmittedEnd = 0;
+		int? vertexCacheWas = null;
+		var idsCombo = false;
 		try
 		{
 			if ( batchLighting.Length < batches.Length ) Array.Resize( ref batchLighting, Math.Max( batches.Length, batchLighting.Length * 2 ) );
 
 			// Culled on the GPU when every batch is a whole aggregate whose fragments' transforms are in order
-			var gpuCull = device.GpuDrivenCulling && cull.HasValue && CullShader is not null;
+			var gpuCull = cullCompute is not null;
 			var vertexCache = (attributes.GetCombo( VertexAnimationCombo ) ?? 0) != 0;
-			int? vertexCacheWas = null;
 
 			// An id prepass whose object motion the ids resolve reads (only a view whose frame reads motion): skinned depth draws
 			// write their ids with depth_only's pixel stage (D_BOREALIS_IDS)
-			var skinnedIds = cull is { Ids: true, View: { } idsView } && r.Color is null && device.ExistingVisibility( idsView ) is { Motion: true } idsVisibility && idsVisibility.ClearedFrame == device.GpuDrivenFrame;
-			var idsCombo = false;
+			var skinnedIds = cull is { Ids: true, View: { } idsView } && r.Color is null && device.ExistingVisibility( idsView ) is { Motion: true } idsVisibility && VisibilityReady( idsVisibility );
 			ShaderParameters lastAttributes = null, lastOwn = null;
 			var lastAttributesSet = false;
 			var lastLighting = 0u;
 			var lastKey = 0L;
-			var inOrder = GpuDrivenInOrder && !cull.HasValue && plan is null;
+			var orderedResident = cull is { KeepsOrder: true };
+			var inOrder = plan is null && (orderedResident || GpuDrivenInOrder && !cull.HasValue);
 			var pendingPrefix = false;
-			var stopped = false;
 			var commandsBefore = 0;
 			for ( int i = plan is null ? 0 : prefix; i < batches.Length; i++ )
 			{
@@ -382,10 +403,10 @@ internal sealed partial class BackendContext
 				// In order: nothing after a batch left to the caller; else only the last bucket, on its index page
 				if ( inOrder )
 				{
-					if ( stopped || (i > 0 && totalCommands == commandsBefore && batches[i - 1].Count > 0) )
+					if ( i > 0 && totalCommands == commandsBefore && batches[i - 1].Count > 0 )
 					{
-						stopped = true;
-						continue;
+						pendingPrefix |= orderedResident;
+						break;
 					}
 
 					commandsBefore = totalCommands;
@@ -527,6 +548,8 @@ internal sealed partial class BackendContext
 				CountMeshletChunks( bucket, batch, fragmentCount, pooled.IndexFormat );
 				totalFragments += fragmentCount;
 			}
+			// An ordered plan may be kept only when every nonempty batch was accepted.
+			if ( inOrder && orderedResident && batches[^1].Count > 0 && totalCommands == commandsBefore ) pendingPrefix = true;
 
 			if ( vertexCacheWas is { } was ) attributes.SetCombo( VertexAnimationCombo, was );
 			if ( idsCombo ) attributes.SetCombo( BorealisIdsCombo, 0 );
@@ -546,15 +569,28 @@ internal sealed partial class BackendContext
 
 			if ( !EnsureScope() ) return true;
 
-			// One region this frame for every instance record (8 bytes) and command (20 bytes)
-			var instanceBytes = totalCommands * GpuDrivenTables.InstanceStride;
+			// Homogeneous instances share a command, but keep one transform/draw record each.
+			var cpuInstances = 0;
+			var cpuCommands = 0;
+			for ( int b = 0; b < gpuDrivenBucketCount; b++ )
+			{
+				foreach ( var (_, index) in gpuDrivenBuckets[b].Batches )
+				{
+					ref readonly var batch = ref batches[index];
+					if ( batch.Owner is ResidentMeshes || batch.Count <= 0 ) continue;
+					cpuInstances += batch.Count;
+					cpuCommands += batch.Instances ? 1 : batch.Count;
+				}
+			}
+			if ( cpuCommands == 0 ) return true;
+			var instanceBytes = cpuInstances * GpuDrivenTables.InstanceStride;
 			var commandBase = (instanceBytes + 15) & ~15;
-			var frameBytes = commandBase + totalCommands * GpuDrivenTables.CommandStride;
+			var frameBytes = commandBase + cpuCommands * GpuDrivenTables.CommandStride;
 			var (frameBuffer, frameSlot, frameOffset) = tables.Allocate( frameBytes );
 			var data = Gpu.Map( frameBuffer ).Slice( (int)frameOffset, frameBytes );
 			var firstInstance = (uint)(frameOffset / GpuDrivenTables.InstanceStride);
 			var instances = MemoryMarshal.Cast<byte, InstanceRecord>( data[..instanceBytes] );
-			var commands = MemoryMarshal.Cast<byte, GpuBuffer.IndirectDrawIndexedArguments>( data.Slice( commandBase, totalCommands * GpuDrivenTables.CommandStride ) );
+			var commands = MemoryMarshal.Cast<byte, GpuBuffer.IndirectDrawIndexedArguments>( data[commandBase..] );
 
 			// The tables' slots as the draws bind them: read again before a run is drawn when a table grew since (a record appended
 			// for this call is past the end of the buffer at the slot read before)
@@ -562,9 +598,12 @@ internal sealed partial class BackendContext
 			SetTableSlots( tables, frameSlot, (uint)frameOffset - firstInstance * 4 );
 
 			var written = 0;
+			var instancesWritten = 0;
 			for ( int b = 0; b < gpuDrivenBucketCount; b++ )
 			{
 				var bucket = gpuDrivenBuckets[b];
+				unsubmitted = bucket;
+				unsubmittedFirst = unsubmittedEnd = 0;
 
 				// A bucket's one material, where it has one, is an object attribute: another bucket's moves a dynamic offset
 				SetObjectAttributes( bucket.Own ?? (bucket.PixelMaterial != 0 ? device.GpuDrivenMaterialParameters( bucket.PixelMaterial ) : null), bucket.Attributes );
@@ -572,19 +611,20 @@ internal sealed partial class BackendContext
 				resolver.Begin( passEpoch );
 
 				// The records, and each batch's commands, by index page
-				var bucketStart = written;
 				var currentPage = default( BufferHandle );
 				var currentFormat = IndexFormat.UInt16;
 				var runStart = written;
 				var bound = false;
 
 				bucket.Batches.Sort( static ( a, b ) => a.Page != b.Page ? a.Page.CompareTo( b.Page ) : a.Batch.CompareTo( b.Batch ) );
-				foreach ( var (_, index) in bucket.Batches )
+				for ( int batchAt = 0; batchAt < bucket.Batches.Count; batchAt++ )
 				{
+					unsubmittedEnd = batchAt;
+					var (_, index) = bucket.Batches[batchAt];
 					ref readonly var batch = ref batches[index];
 
 					// Resident meshes draw only where the GPU picks their LOD: left undrawn here
-					if ( batch.Owner is ResidentMeshes ) continue;
+					if ( batch.Owner is ResidentMeshes || batch.Count <= 0 ) continue;
 
 					var material = batch.Material;
 					var geometry = GeometryOf( batch );
@@ -602,11 +642,26 @@ internal sealed partial class BackendContext
 						{
 							RebindIfGrown( tables, ref generation, ref bound, frameSlot, (uint)frameOffset - firstInstance * 4, cache, resolver );
 							DrawRun( ref bound, bucket, color, depth, samples, depthBias, slopeScaledDepthBias, resolver, currentPage, currentFormat, frameBuffer, frameOffset + commandBase + runStart * GpuDrivenTables.CommandStride, written - runStart );
+							unsubmittedFirst = batchAt;
 						}
 
 						currentPage = pooled.IndexPage;
 						currentFormat = pooled.IndexFormat;
 						runStart = written;
+					}
+
+					if ( batch.Instances )
+					{
+						var command = InstanceArguments( batch, geometry, 0 );
+						command.FirstIndex += pooled.FirstIndex;
+						command.FirstInstance = firstInstance + (uint)instancesWritten;
+						command.InstanceCount = (uint)batch.Count;
+						var draw = tables.Draw( pooled.GeometryRecord, vertexMaterial, pixelMaterial, flags, command.FirstIndex, command.IndexCount, command.BaseVertex, pooled.IndexPageSlot );
+						for ( int f = 0; f < batch.Count; f++ )
+							instances[instancesWritten++] = new InstanceRecord { Transform = (uint)transforms.InstanceSlot( batch.FirstInstance + f ), Draw = draw };
+						commands[written++] = command;
+						drawn[index] = true;
+						continue;
 					}
 
 					// An owner's fragments keep their draw records by instance; anything else looks them up by key. The owner's
@@ -620,7 +675,7 @@ internal sealed partial class BackendContext
 
 						for ( int f = 0; f < batch.Count; f++ )
 						{
-							var arg = batch.Instances ? InstanceArguments( batch, geometry, f ) : args[batch.FirstArg + f];
+							var arg = args[batch.FirstArg + f];
 							var firstIndex = pooled.FirstIndex + arg.FirstIndex;
 							uint draw;
 							if ( owned is null )
@@ -638,16 +693,17 @@ internal sealed partial class BackendContext
 								draw = entry.Draw;
 							}
 
-							instances[written] = new InstanceRecord { Transform = (uint)transforms.InstanceSlot( batch.FirstInstance + (int)arg.FirstInstance ), Draw = draw };
+							instances[instancesWritten] = new InstanceRecord { Transform = (uint)transforms.InstanceSlot( batch.FirstInstance + (int)arg.FirstInstance ), Draw = draw };
 							commands[written] = new GpuBuffer.IndirectDrawIndexedArguments
 							{
 								IndexCount = arg.IndexCount,
 								InstanceCount = 1,
 								FirstIndex = firstIndex,
 								BaseVertex = arg.BaseVertex,
-								FirstInstance = firstInstance + (uint)written,
+								FirstInstance = firstInstance + (uint)instancesWritten,
 							};
 							written++;
+							instancesWritten++;
 						}
 					}
 					finally
@@ -669,7 +725,23 @@ internal sealed partial class BackendContext
 
 			SetObjectAttributes( null );
 			r.Binder = null;
-			TimeGpuDriven( start, drawn, written );
+			TimeGpuDriven( start, drawn, instancesWritten );
+			return true;
+		}
+		catch ( GpuDrivenTables.TableCapacityException )
+		{
+			// The local cull has not recorded raster commands yet. The CPU bucket path can have submitted earlier runs.
+			if ( unsubmitted is null ) drawn.Clear();
+			else
+			{
+				for ( int b = unsubmittedFirst; b < unsubmittedEnd; b++ )
+					drawn[unsubmitted.Batches[b].Batch] = false;
+			}
+
+			if ( vertexCacheWas is { } was ) attributes.SetCombo( VertexAnimationCombo, was );
+			if ( idsCombo ) attributes.SetCombo( BorealisIdsCombo, 0 );
+			SetObjectAttributes( null );
+			r.Binder = null;
 			return true;
 		}
 		finally
@@ -722,15 +794,14 @@ internal sealed partial class BackendContext
 	/// </summary>
 	bool unlisted;
 
-	static bool FragmentsOver( ReadOnlySpan<GpuDrivenBatch> batches, int limit )
+	// A bound including both sets of command/instance/fragment slots, meshlet chunks, the candidate, and the batch/run inputs.
+	const int MaxCullBytesPerFragment = 512;
+
+	static long PotentialCommands( ReadOnlySpan<GpuDrivenBatch> batches )
 	{
 		long fragments = 0;
-		foreach ( ref readonly var batch in batches )
-		{
-			fragments += FragmentCount( batch );
-			if ( fragments > limit ) return true;
-		}
-		return false;
+		foreach ( ref readonly var batch in batches ) fragments += Math.Max( batch.Count, FragmentCount( batch ) );
+		return fragments;
 	}
 
 	static int FragmentCount( in GpuDrivenBatch batch ) => batch.Instances ? batch.Count : batch.Owner switch
@@ -776,6 +847,7 @@ internal sealed partial class BackendContext
 	}
 
 	ShaderFile CullShader => device.GpuDrivenCullShader;
+	ShaderVariant cullCompute, meshletCompute;
 
 	ShaderDrawer cullDrawer;
 	ShaderAttributes cullAttributes;
@@ -800,6 +872,9 @@ internal sealed partial class BackendContext
 		public static readonly int Msaa = AttributeIds.Of( "D_MSAA" );
 		public static readonly int MarkConstants = AttributeIds.Of( "BorealisGpuDrivenMark_t" );
 		public static readonly int Dirty = AttributeIds.Of( "BorealisCullMaskDirty" );
+		public static readonly int MarkOwner = AttributeIds.Of( "D_MARK_OWNER" );
+		public static readonly int MarkDepth = AttributeIds.Of( "BorealisMarkDepth" );
+		public static readonly int MarkOwnerDepth = AttributeIds.Of( "BorealisMarkOwnerDepth" );
 		public static readonly int MaskClear = AttributeIds.Of( "D_MASK_CLEAR" );
 	}
 
@@ -819,6 +894,17 @@ internal sealed partial class BackendContext
 	{
 		(box[0], box[1], box[2], box[3]) = (BitConverter.SingleToUInt32Bits( center.x ), BitConverter.SingleToUInt32Bits( center.y ), BitConverter.SingleToUInt32Bits( center.z ), world);
 		(box[4], box[5], box[6], box[7]) = (BitConverter.SingleToUInt32Bits( extents.x ), BitConverter.SingleToUInt32Bits( extents.y ), BitConverter.SingleToUInt32Bits( extents.z ), keep);
+	}
+
+	/// <summary>Write the world-box prefix in the same order as the instance slots that follow it.</summary>
+	internal static int PackSkinnedShadowBoxes( Span<uint> packet, TransformBuffer transforms, int firstInstance, int count )
+	{
+		for ( int k = 0; k < count; k++ )
+		{
+			var known = transforms.TrySkinBounds( transforms.InstanceSlot( firstInstance + k ), out var center, out var extents );
+			WriteInstanceBox( packet.Slice( k * InstanceBoxWords, InstanceBoxWords ), center, extents, 1, known ? 0u : 1u );
+		}
+		return count * InstanceBoxWords;
 	}
 
 	const int CullBatchBytes = BatchRecord.Size;
@@ -906,7 +992,12 @@ internal sealed partial class BackendContext
 		// At most a multi-draw per batch (a run per index page, each with a batch at least), and two more per bucket: its
 		// compacted triangles and their 16-bit meshlets, or its task run and tail
 		var runCapacity = batchCount + 2 * gpuDrivenBucketCount;
-		var runsOffset = CullViewBytes + batchCount * CullBatchBytes;
+		var tilesOffset = CullViewBytes + batchCount * CullBatchBytes;
+		// The first group of each batch needs no entry. Each further group represents 64 more fragments.
+		var tileCapacity = totalFragments / 64;
+		var seenOffset = tilesOffset + tileCapacity * (2 * sizeof( uint ));
+		var countOnDevice = CountsOnDevice( cull );
+		var runsOffset = seenOffset + (countOnDevice ? batchCount * sizeof( uint ) : 0);
 		var listedOffset = (runsOffset + (compact ? runCapacity * MultiDraw.Size : 0) + 15) & ~15;
 		var transformSlotsOffset = listedOffset + (listing ? ListedArguments.Size + totalFragments * ListedFragment.Size : 0);
 		var filter = cull.Filter != ResidentFilter.None && !listing;
@@ -914,7 +1005,8 @@ internal sealed partial class BackendContext
 		var instanceOffset = movedOffset + (filter ? (totalFragments * 4 + 15) & ~15 : 0);
 		var fragmentOffset = instanceOffset + slotCount * GpuDrivenTables.InstanceStride;
 		var commandOffset = (fragmentOffset + (ids ? slotCount * 4 : 0) + 15) & ~15;
-		var frameBytes = commandOffset + slotCount * GpuDrivenTables.CommandStride;
+		var hizCommandShift = Census ? 0 : hizFirstSlot * GpuDrivenTables.CommandStride;
+		var frameBytes = commandOffset + slotCount * GpuDrivenTables.CommandStride - hizCommandShift;
 
 		// A prepass culled in two phases: the Hi-Z tail after the rest
 		var hizTail = (frameBytes + 15) & ~15;
@@ -1098,16 +1190,7 @@ internal sealed partial class BackendContext
 						fragmentCount = batch.Count;
 						cullBatch.First = tables.Draw( pooled.GeometryRecord, vertexMaterial, pixelMaterial, flags, pooled.FirstIndex + (uint)batch.Draw.StartIndex, (uint)batch.Draw.IndexCount, geometry.BaseVertex, pooled.IndexPageSlot );
 						if ( masked && batch.Skinned )
-						{
-							// A skinned draw's instances are base entries (TransformBuffer.AddSkinned), which hold no transform to place
-							// the model box by: each instance's object's world box instead, in instance order
-							for ( int k = 0; k < fragmentCount; k++ )
-							{
-								var known = transforms.TrySkinBounds( transforms.InstanceSlot( batch.FirstInstance + k ), out var center, out var extents );
-								WriteInstanceBox( transformSlots.Slice( slotsWritten, InstanceBoxWords ), center, extents, 1, known ? 0u : 1u );
-								slotsWritten += InstanceBoxWords;
-							}
-						}
+							slotsWritten += PackSkinnedShadowBoxes( transformSlots[slotsWritten..], transforms, batch.FirstInstance, fragmentCount );
 						else if ( masked )
 						{
 							var bounds = batch.Mesh.Bounds;
@@ -1276,6 +1359,19 @@ internal sealed partial class BackendContext
 			if ( memoTaken ) System.Threading.Monitor.Exit( memo );
 		}
 
+		var tiles = MemoryMarshal.Cast<byte, uint>( data.Slice( tilesOffset, tileCapacity * (2 * sizeof( uint )) ) );
+		var extraGroups = 0;
+		for ( int b = 0; b < record; b++ )
+		{
+			for ( uint start = 64; start < cullBatches[b].Count; start += 64 )
+			{
+				tiles[2 * extraGroups] = (uint)b;
+				tiles[2 * extraGroups + 1] = start;
+				extraGroups++;
+			}
+		}
+		if ( countOnDevice ) data.Slice( seenOffset, record * sizeof( uint ) ).Clear();
+
 		if ( memoHits > 0 ) System.Threading.Interlocked.Add( ref device.GpuDrivenRecordMemoHits, memoHits );
 		if ( checks is not null ) KeepPlan( shaderMode, batches[..prefix], cull, color, depth, samples, totalFragments, checks, batchRecords[..(prefixRecords * (CullBatchBytes / 4))], drawn[..prefix], compacted, prefixWritten, prefixCompact, prefixRuns, filter ? movedWords : default, movedBase );
 		if ( device.GpuDrivenRecordLog is { } log )
@@ -1304,8 +1400,9 @@ internal sealed partial class BackendContext
 		}
 
 		// The view's mask and stamps were cleared before the frame's segments (BeginGpuDrivenView)
-		var region = new CulledRegion( frameBuffer, frameSlot, frameOffset, runsOffset, listedOffset, instanceOffset, fragmentOffset, commandOffset, firstInstance, compacted, compacted16, hizOffsets.Runs2, hizOffsets.Listed2, hizOffsets.Candidates, hizFirstSlot );
-		DrawCulledRegion( cull, region, batchCount, compact, shaders, visibility, ids, lists, meshlets, depth, samples, depthBias, slopeScaledDepthBias, resolver, totalFragments, dispatch: true );
+		var region = new CulledRegion( frameBuffer, frameSlot, frameOffset, runsOffset, listedOffset, instanceOffset, fragmentOffset, commandOffset, firstInstance, compacted, compacted16, hizOffsets.Runs2, hizOffsets.Listed2, hizOffsets.Candidates, hizFirstSlot, HiZCommandShift: hizCommandShift );
+		DrawCulledRegion( cull, region, record, compact, shaders, visibility, ids, lists, meshlets, depth, samples, depthBias, slopeScaledDepthBias, resolver, totalFragments, dispatch: true,
+			tiles: tilesOffset, seen: countOnDevice ? seenOffset : 0, groups: record + extraGroups );
 	}
 
 	// The census and figure read regions back through the CPU's mapping.
@@ -1319,7 +1416,7 @@ internal sealed partial class BackendContext
 	/// instance records, fragment words, commands; its first instance record's index; this frame's compacted buffer.
 	/// </summary>
 	internal readonly record struct CulledRegion( BufferHandle Buffer, int Slot, long Offset, int Runs, int Listed, int Instances, int FragmentWords, int Commands, uint FirstInstance, BufferHandle Compacted, BufferHandle Compacted16 = default,
-		int Runs2 = 0, int Listed2 = 0, int Candidates = 0, int HiZFirstSlot = 0, long SqueezeAt = 0, int SqueezeRuns = 0 )
+		int Runs2 = 0, int Listed2 = 0, int Candidates = 0, int HiZFirstSlot = 0, long SqueezeAt = 0, int SqueezeRuns = 0, int HiZCommandShift = 0 )
 	{
 		/// <summary>Whether its prepass is culled in two phases: its view deferred candidates to the Hi-Z tail (<see cref="WriteHiZTail"/>).</summary>
 		public bool HiZ => Candidates != 0;
@@ -1329,8 +1426,8 @@ internal sealed partial class BackendContext
 	/// Cull a call's region (<paramref name="dispatch"/>; otherwise the setup's resident cull did), compact forward's listed
 	/// fragments, draw the prepass's ids and mark them, then draw <see cref="cullRuns"/> from the region's commands.
 	/// </summary>
-	void DrawCulledRegion( in GpuDrivenCull cull, in CulledRegion region, int batchCount, bool compact, (BackendMaterial Ids, ShaderFile Mark, ShaderFile Compact) shaders, BackendDevice.VisibilityView visibility, bool ids, bool lists, bool meshlets,
-		Format depth, int samples, int depthBias, float slopeScaledDepthBias, PassResolver resolver, int totalFragments, bool dispatch )
+	void DrawCulledRegion( in GpuDrivenCull cull, in CulledRegion region, int batchCount, bool compact, (BackendMaterial Ids, ShaderVariant Mark, ShaderVariant Compact) shaders, BackendDevice.VisibilityView visibility, bool ids, bool lists, bool meshlets,
+		Format depth, int samples, int depthBias, float slopeScaledDepthBias, PassResolver resolver, int totalFragments, bool dispatch, uint prepassStamp = 0, uint expectedPrepass = 0, int tiles = 0, int seen = 0, int groups = 0 )
 	{
 		var r = recording;
 		var tables = device.GpuDrivenTables;
@@ -1388,6 +1485,11 @@ internal sealed partial class BackendContext
 				LodFadeTicks = fades.Ticks,
 				Transforms = ReceiverMaskSlot( cull ) >= 0 && attributes.Get( TransformBufferName ) is GpuBuffer { Resource: BackendBuffer { Live: true } transformBuffer } ? (uint)Gpu.BindlessIndex( transformBuffer.Handle ) : uint.MaxValue,
 				RowGroups = (uint)device.CullRowGroups,
+				ExpectedPrepass = expectedPrepass,
+				PrepassStampAt = PrepassStampOffset,
+				Tiles = (uint)(frameOffset + tiles),
+				Seen = seen != 0 ? (uint)(frameOffset + seen) : 0,
+				Groups = (uint)groups,
 			} );
 			cullAttributes.Clear();
 			cullAttributes.SetById( CullAttribute.Frame, frameBuffer );
@@ -1418,9 +1520,9 @@ internal sealed partial class BackendContext
 		{
 			var cullScope = timer?.Begin( r.List, ids ? "GPU-driven cull (ids)" : lists ? "GPU-driven cull (lists)" : "GPU-driven cull", PassTimer.ScopeKind.Own, count: false ) ?? -1;
 			r.List.Marker( "GPU-driven cull" );
-			// A group a batch, in rows within the device's dispatch limits
+			// Groups own disjoint 64-entry tiles; the first tile of each batch is implicit.
 			var rowGroups = device.CullRowGroups;
-			cullDrawer.Dispatch( r.List, CullShader, cullAttributes, Math.Min( batchCount, rowGroups ) * 64, (batchCount + rowGroups - 1) / rowGroups, 1 );
+			cullDrawer.Dispatch( r.List, cullCompute, cullAttributes, Math.Min( groups, rowGroups ) * 64, (groups + rowGroups - 1) / rowGroups, 1 );
 			r.List.Marker( "end GPU-driven cull" );
 			timer?.End( r.List, cullScope );
 		}
@@ -1433,10 +1535,19 @@ internal sealed partial class BackendContext
 			r.List.Marker( "GPU-driven compact" );
 			System.Threading.Interlocked.Increment( ref device.ForwardCompactions );
 
-			// The view's list of large fragments: none listed, then a group a fragment (the cull's arguments), each large one
-			// listed instead; then a group a part of each listed, to count, decide and copy
-			var largeList = visibility is not null ? device.CompactLargeFor( visibility ) : default;
-			var large = largeList.IsValid && LargestFragmentIndices() / 3 > CompactLargeTriangles;
+			// Where every large-fragment phase can run, one group's initial pass lists large fragments for count/decide/copy.
+			// Otherwise all fragments use the ordinary compaction variant and no large-list buffer is needed.
+			ShaderVariant gather = null, count = null, decide = null, copy = null;
+			if ( CanBatchLargeCompaction() )
+			{
+				var shader = device.GpuDrivenVisibilityShaders.Compact;
+				gather = ReadyCompute( shader, CompactParts, 1 );
+				count = ReadyCompute( shader, CompactParts, 2 );
+				decide = ReadyCompute( shader, CompactParts, 3 );
+				copy = ReadyCompute( shader, CompactParts, 4 );
+			}
+			var largeList = gather is not null && count is not null && decide is not null && copy is not null ? device.CompactLargeFor( visibility ) : default;
+			var large = largeList.IsValid;
 			cullAttributes.SetById( Ids.BorealisCompactLarge, large ? largeList : compacted );
 			if ( large )
 			{
@@ -1445,18 +1556,15 @@ internal sealed partial class BackendContext
 				r.List.Barrier( PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
 			}
 
-			cullAttributes.SetComboById( CompactParts, large ? 1 : 0 );
-			cullDrawer.DispatchIndirect( r.List, shaders.Compact, cullAttributes, frameBuffer, frameOffset + listedOffset );
+			cullDrawer.DispatchIndirect( r.List, large ? gather : shaders.Compact, cullAttributes, frameBuffer, frameOffset + listedOffset );
 			if ( large )
 			{
 				for ( int mode = 2; mode <= 4; mode++ )
 				{
 					r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader | PipelineStage.DrawIndirect, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite | MemoryAccess.IndirectRead );
-					cullAttributes.SetComboById( CompactParts, mode );
-					cullDrawer.DispatchIndirect( r.List, shaders.Compact, cullAttributes, largeList, mode == 3 ? 16 : 0 );
+					var variant = mode == 2 ? count : mode == 3 ? decide : copy;
+					cullDrawer.DispatchIndirect( r.List, variant, cullAttributes, largeList, mode == 3 ? 16 : 0 );
 				}
-
-				cullAttributes.SetComboById( CompactParts, 0 );
 			}
 
 			r.List.Marker( "end GPU-driven compact" );
@@ -1472,7 +1580,8 @@ internal sealed partial class BackendContext
 
 		// A depth-only call outside its rendering scope (a prepass drawing ids, a shadow view's meshlet pass): its commands
 		// nearest first, in its view's copy jobs buffer meanwhile
-		if ( SortsDepthRuns && compact && r.Color is null && (ids || meshletPass) && !region.HiZ && !taskMeshlets && device.MeshletCullShader is not null )
+		if ( SortsDepthRuns && Gpu.Capabilities.MeshletDepthSort && (uint)cullRuns.Count <= Gpu.Capabilities.MaxComputeGroups.X
+			&& compact && r.Color is null && (ids || meshletPass) && !region.HiZ && !taskMeshlets && device.MeshletCullShader is not null )
 		{
 			var jobs = visibility is not null ? visibility.MeshletJobs : device.ShadowMeshletBuffersNow().Jobs;
 			if ( jobs.IsValid ) SortRuns( cull, region, jobs, cullRuns.Count );
@@ -1490,6 +1599,7 @@ internal sealed partial class BackendContext
 		// The prepass's id buckets first, into the ids and depth, then the triangles they show are marked. Culled in two
 		// phases: the fragments forward saw last frame, the Hi-Z from their depth, then the rest that pass it
 		idsCall = default;
+		var skippedBefore = r.List.SkippedDraws;
 		if ( ids ) AddIdsCall( visibility, frameSlot, firstInstance, (fragmentOffset - instanceOffset) / GpuDrivenTables.InstanceStride, vertexBases );
 		if ( ids && region.HiZ )
 		{
@@ -1498,9 +1608,17 @@ internal sealed partial class BackendContext
 			r.Pipeline = default;
 			r.Binder = null;
 			SetConstants( GpuDrivenConstantsName, new GpuDrivenConstants { Instances = (uint)frameSlot, Draws = (uint)slots.Draws, Geometry = (uint)slots.Geometry, Materials = (uint)slots.Materials, VertexBases = vertexBases, Lighting = (uint)slots.Lighting } );
-			DrawIds( cull, visibility, shaders, frameBuffer, frameOffset, commandOffset + region.HiZFirstSlot * GpuDrivenTables.CommandStride, region.Runs2, firstInstance, depth, samples, depthBias, slopeScaledDepthBias, resolver, clearIds: false );
+			DrawIds( cull, visibility, shaders, frameBuffer, frameOffset, commandOffset + region.HiZFirstSlot * GpuDrivenTables.CommandStride - region.HiZCommandShift, region.Runs2, firstInstance, depth, samples, depthBias, slopeScaledDepthBias, resolver, clearIds: false );
 		}
 		else if ( ids ) DrawIds( cull, visibility, shaders, frameBuffer, frameOffset, commandOffset, runsOffset, firstInstance, depth, samples, depthBias, slopeScaledDepthBias, resolver );
+
+		if ( prepassStamp != 0 && ids )
+		{
+			// Setup knows which draw could produce these IDs, but only the draw knows whether its pipelines recorded.
+			r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite, PipelineStage.Transfer, MemoryAccess.TransferWrite );
+			r.List.FillBuffer( visibility.Stamps, r.List.SkippedDraws == skippedBefore ? prepassStamp : 0, PrepassStampOffset, 4 );
+			r.List.Barrier( PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead );
+		}
 
 		// A depth-only call that drew all its runs with ids has no ordinary rendering to reopen.
 		if ( (suspendScopes || clearColor || clearDepth) && !EnsureScope() ) return;
@@ -1524,10 +1642,12 @@ internal sealed partial class BackendContext
 			}
 
 			if ( Census ) censusCompacted = run.First >= totalFragments;
+			surfaceDepthUncertain = expectedPrepass != 0;
 			surfaceDepthFromIds = surfaceVisibility;
 			DrawRun( ref bound, bucket, color, depth, samples, depthBias, slopeScaledDepthBias, resolver, run.Page, run.Format, frameBuffer, frameOffset + commandOffset + run.First * GpuDrivenTables.CommandStride, run.Count, compact ? frameOffset + runsOffset + i * MultiDraw.Size + MultiDraw.CountOffset : -1 );
 			censusCompacted = false;
 			surfaceDepthFromIds = false;
+			surfaceDepthUncertain = false;
 		}
 
 		// Debug only: the forward pass's multi-draws again, into the figure's targets
@@ -1564,6 +1684,7 @@ internal sealed partial class BackendContext
 			Width = (uint)visibility.HiZWidth,
 			Height = (uint)visibility.HiZHeight,
 			Levels = (uint)visibility.HiZLevels,
+			View = (uint)region.Offset,
 			DepthWidth = (uint)visibility.Width,
 			DepthHeight = (uint)visibility.Height,
 			Samples = (uint)Math.Max( samples, 1 ),
@@ -1572,7 +1693,8 @@ internal sealed partial class BackendContext
 			Listed = computeMeshlets ? (uint)(region.Offset + region.Listed) : 0,
 			Listed2 = (uint)(region.Offset + region.Listed2),
 			Instances = (uint)(region.Offset + region.Instances),
-			Commands = (uint)(region.Offset + region.Commands),
+			// Reuse command slots after phase-one raster; IDs from both phases still need their own instance records.
+			Commands = (uint)(region.Offset + region.Commands - region.HiZCommandShift),
 			FirstInstance = region.FirstInstance,
 			FragmentWords = (uint)(region.Offset + region.FragmentWords) - region.FirstInstance * 4,
 			Frame = device.GpuDrivenFrame,
@@ -1600,6 +1722,7 @@ internal sealed partial class BackendContext
 			hizAttributes.SetCombo( "D_MSAA", fromDepth && samples > 1 ? 1 : 0 );
 			if ( fromDepth ) hizAttributes.SetById( Ids.BorealisHiZDepth, depthTexture.Handle );
 			hizAttributes.SetData( "BorealisHiZ_t", hizConstants );
+			if ( (values.Flags & 4) != 0 ) hizAttributes.SetById( CullAttribute.Stats, device.CullStats.Buffer );
 		}
 
 		// Once a frame in each list and depth: a later call of the view in the same list into the same depth, not cleared since
@@ -1632,6 +1755,7 @@ internal sealed partial class BackendContext
 		r.List.Barrier( PipelineStage.ComputeShader | PipelineStage.DrawIndirect | PipelineStage.VertexInput | PipelineStage.VertexShader | PipelineStage.FragmentShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite | MemoryAccess.IndirectRead | MemoryAccess.IndexRead,
 			PipelineStage.ComputeShader | PipelineStage.DrawIndirect, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite | MemoryAccess.IndirectRead );
 		constants.Pass = 2;
+		if ( CountsOnDevice( cull ) ) constants.Flags |= 4;
 		Bind( constants, fromDepth: false );
 		cullDrawer.DispatchIndirect( r.List, shader, hizAttributes, region.Buffer, region.Offset + region.Candidates );
 		r.List.Marker( "end Hi-Z cull" );
@@ -1642,7 +1766,7 @@ internal sealed partial class BackendContext
 		{
 			r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.DrawIndirect | PipelineStage.ComputeShader, MemoryAccess.IndirectRead | MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
 			var hiz = test ? (visibility.HiZ, (uint)(region.Offset + region.Candidates), new System.Numerics.Vector4( bound.MinZ, bound.MaxZ, 0, 0 )) : default;
-			DispatchMeshlets( cull, region with { Runs = region.Runs2, Listed = region.Listed2 }, visibility, samples, culledHere: false, hiz );
+			DispatchMeshlets( cull, region with { Runs = region.Runs2, Listed = region.Listed2, Commands = region.Commands - region.HiZCommandShift }, visibility, samples, culledHere: false, hiz );
 		}
 
 		// Its counts, for the view's decision and the diagnostics (BackendDevice.CountHiZ): the region stays in video memory
@@ -1716,7 +1840,16 @@ internal sealed partial class BackendContext
 	void CountMeshletChunks( GpuDrivenBucket bucket, in GpuDrivenBatch batch, int fragments, IndexFormat format )
 	{
 		var indexCount = !batch.Instances && batch.Owner is AggregateObject aggregate ? aggregate.MaxIndexCount : (uint)Math.Max( batch.Draw.IndexCount, 0 );
-		bucket.LargestIndices = Math.Max( bucket.LargestIndices, indexCount );
+		if ( indexCount / 3 > CompactLargeTriangles )
+		{
+			bucket.LargeFragments += !batch.Instances && batch.Owner is AggregateObject owner
+				? largeAggregateCounts.GetValue( owner, static a =>
+				{
+					var count = 0;
+					foreach ( ref readonly var fragment in a.Fragments ) if ( fragment.Args.IndexCount / 3 > CompactLargeTriangles ) count++;
+					return new( count );
+				} ).Value : fragments;
+		}
 		var chunks = fragments * MeshletChunksOf( indexCount );
 		if ( format == IndexFormat.UInt32 ) bucket.MeshletChunks32 += chunks;
 		else bucket.MeshletChunks16 += chunks;
@@ -1839,11 +1972,11 @@ internal sealed partial class BackendContext
 		if ( culledHere ) r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.DrawIndirect | PipelineStage.ComputeShader, MemoryAccess.IndirectRead | MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
 		constants.Pass = shadow is not null ? ShadowMeshletPass : 0;
 		Bind();
-		cullDrawer.DispatchIndirect( r.List, device.MeshletCullShader, meshletAttributes, region.Buffer, region.Offset + region.Listed );
+		cullDrawer.DispatchIndirect( r.List, meshletCompute, meshletAttributes, region.Buffer, region.Offset + region.Listed );
 		r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.DrawIndirect | PipelineStage.ComputeShader, MemoryAccess.IndirectRead | MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
 		constants.Pass = 1;
 		Bind();
-		cullDrawer.DispatchIndirect( r.List, device.MeshletCullShader, meshletAttributes, jobs, MeshletCopyArguments );
+		cullDrawer.DispatchIndirect( r.List, meshletCompute, meshletAttributes, jobs, MeshletCopyArguments );
 
 		r.List.Marker( "end GPU-driven meshlets" );
 		timer?.End( r.List, scope );
@@ -1914,22 +2047,29 @@ internal sealed partial class BackendContext
 	/// compacts, the shaders, the view's state, and whether it draws ids (a depth prepass) or lists (a pass after it). Only
 	/// once the view's state was cleared this frame, before any call that writes into it; the first frame draws plainly.
 	/// </summary>
-	(bool Compact, (BackendMaterial Ids, ShaderFile Mark, ShaderFile Compact) Shaders, BackendDevice.VisibilityView Visibility, bool Ids, bool Lists) CullState( in GpuDrivenCull cull )
+	(bool Compact, (BackendMaterial Ids, ShaderVariant Mark, ShaderVariant Compact) Shaders, BackendDevice.VisibilityView Visibility, bool Ids, bool Lists) CullState( in GpuDrivenCull cull )
 	{
 		var r = recording;
 		var compact = !cull.KeepsOrder && device.GpuDrivenCompaction && device.SupportsDrawIndirectCount;
-		var shaders = compact && device.GpuDrivenVisibility && cull.View is not null && (cull.Ids || cull.Visibility) ? device.GpuDrivenVisibilityShaders : default;
+		var shaders = compact && Gpu.Capabilities.ComputeGroup256 && device.GpuDrivenVisibility && cull.View is not null
+			&& (cull.Ids || cull.Visibility) && r.Depth is { Samples: <= 8 } ? device.GpuDrivenVisibilityShaders : default;
 		// Only a prepass makes a view's state: a view without one (the 3D skybox's at Low) never clears it, so it was let go
 		// as idle and made again every few dozen frames
 		var visibility = shaders.Mark is not null && shaders.Compact is not null && r.Depth is not null ? device.VisibilityFor( cull.View, Gpu.InfoOf( r.Depth.Handle ), make: cull.Ids ) : null;
-		var ready = visibility is not null && visibility.ClearedFrame == device.GpuDrivenFrame;
+		// Request the targets on the first encounter, even if setup has not cleared the view or the shaders are still compiling.
+		var idsTargets = visibility is not null && cull.Ids && r.Color is null && device.IdsTargetsFor( visibility );
+		var mark = VisibilityReady( visibility ) ? ReadyCompute( shaders.Mark, CullAttribute.Msaa, visibility.Samples > 1 ? 1 : 0 ) : null;
+		var compactLists = mark is not null ? ReadyCompute( shaders.Compact, CompactParts ) : null;
+		var ready = compactLists is not null;
 
-		// A prepass draws ids once the view's ids targets are there, which only prepasses that draw ids ask for
-		var ids = visibility is not null && cull.Ids && r.Color is null && device.IdsTargetsFor( visibility ) && ready;
 		var lists = ready && cull.Visibility && !unlisted;
 		if ( lists ) visibility.ListsFrame = visibility.ClearedFrame;
-		return (compact, shaders, visibility, ids, lists);
+		return (compact, (shaders.Ids, mark, compactLists), visibility, idsTargets && ready, lists);
 	}
+
+	// The culls can list spans anywhere in the tables' bit range. A view whose mask failed to grow draws whole until it fits.
+	bool VisibilityReady( BackendDevice.VisibilityView visibility ) => visibility is not null
+		&& visibility.Samples <= 8 && visibility.ClearedFrame == device.GpuDrivenFrame && visibility.MaskBits >= device.GpuDrivenTables.MaskBits;
 
 	/// <summary>
 	/// Whether a GPU-culled call culls meshlets (docs/reference/borealis-gpu-driven.md, "Meshlets"): a prepass that draws ids,
@@ -1937,7 +2077,10 @@ internal sealed partial class BackendContext
 	/// <see cref="BackendDevice.Meshlets"/> is on and its pass module draws. Its culling then lists the fragments whose
 	/// draws have meshlets, and <c>borealis_meshlet_cull_cs</c> draws their kept meshlets.
 	/// </summary>
-	bool MeshletsFor( in GpuDrivenCull cull, bool ids ) => !unlisted && (ids || ShadowMeshletsFor( cull )) && cull.Filter == ResidentFilter.None && device.MeshletStore is not null && device.MeshletCullShader is not null;
+	bool MeshletsFor( in GpuDrivenCull cull, bool ids ) => meshletRunsFit && !unlisted && (ids || ShadowMeshletsFor( cull )) && cull.Filter == ResidentFilter.None
+		&& device.MeshletStore is not null && (meshletCompute = ReadyCompute( device.MeshletCullShader, Ids.MeshletSort )) is not null;
+
+	bool meshletRunsFit;
 
 	/// <summary>
 	/// A shadow view's depth call that may cull meshlets: one that compacts (not keeping its order), into depth alone. Casters
@@ -1992,6 +2135,18 @@ internal sealed partial class BackendContext
 	int hizSampleModesReady;
 	ShaderDrawer readyDrawer;
 	ShaderAttributes readyAttributes;
+
+	ShaderVariant ReadyCompute( ShaderFile shader, int combo = -1, int value = 0, int second = -1, int secondValue = 0 )
+	{
+		if ( shader is null ) return null;
+		readyDrawer ??= new ShaderDrawer( device );
+		readyAttributes ??= new ShaderAttributes();
+		readyAttributes.Clear();
+		if ( combo >= 0 ) readyAttributes.SetComboById( combo, value );
+		if ( second >= 0 ) readyAttributes.SetComboById( second, secondValue );
+		var variant = readyDrawer.Variant( shader, readyAttributes );
+		return variant?.Compute?.Bytecode is not null ? variant : null;
+	}
 
 	/// <summary>
 	/// Whether this context can record the second phase now for a depth of <paramref name="samples"/> samples
@@ -2116,6 +2271,15 @@ internal sealed partial class BackendContext
 		return null;
 	}
 
+	static bool HasRingingMaterials( GpuDrivenPlan plan, GpuDrivenTables tables )
+	{
+		if ( !tables.AnyRings ) return false;
+		foreach ( var (material, _) in plan.Materials ) if ( tables.Rings( material ) ) return true;
+		foreach ( var (material, _) in plan.SurfaceMaterials ) if ( tables.Rings( material ) ) return true;
+		foreach ( var material in plan.OtherMaterials ) if ( tables.Rings( material ) ) return true;
+		return false;
+	}
+
 	/// <summary>
 	/// Whether a plan still draws what its call would: each material's version is the one its records were written at, and
 	/// each bucket's first batch takes a variant that draws the same way under the pass's attributes now, whose stages read
@@ -2125,12 +2289,7 @@ internal sealed partial class BackendContext
 	bool PlanCurrent( GpuDrivenPlan plan, StringToken shaderMode )
 	{
 		var tables = device.GpuDrivenTables;
-		if ( tables.AnyRings )
-		{
-			foreach ( var (material, _) in plan.Materials ) if ( tables.Rings( material ) ) return false;
-			foreach ( var (material, _) in plan.SurfaceMaterials ) if ( tables.Rings( material ) ) return false;
-			foreach ( var material in plan.OtherMaterials ) if ( tables.Rings( material ) ) return false;
-		}
+		if ( HasRingingMaterials( plan, tables ) ) return false;
 
 		// The rest once a frame: a frame's calls share a plan (every face of every point light's map draws one), and the
 		// records a newer version replaces are kept until the next frame begins, so the calls after a change that lands
@@ -2359,6 +2518,7 @@ internal sealed partial class BackendContext
 			{
 				if ( batch.Material is { } material && seen.Add( material ) )
 				{
+					if ( device.GpuDrivenTables.Rings( material ) ) return;
 					if ( material is BackendMaterial native ) materials.Add( (native, native.Version) );
 					else if ( material is SurfaceMaterial surface ) surfaces.Add( (surface, surface.Version) );
 					else others.Add( material );
@@ -2524,7 +2684,6 @@ internal sealed partial class BackendContext
 		device.PrepareOwnerDepth( visibility );
 		visibility.ClearedFrame = frame;
 
-		var tables = device.GpuDrivenTables;
 		var r = recording;
 		CloseScope( flushClears: false );
 
@@ -2572,16 +2731,18 @@ internal sealed partial class BackendContext
 			(visibility.DemandFrame[at], visibility.DemandDeviceFrame[at], visibility.DemandKinds[at]) = (frame, device.Gpu.FrameNumber, kinds);
 			r.List.Barrier( PipelineStage.Transfer, MemoryAccess.TransferRead, PipelineStage.Transfer | PipelineStage.ComputeShader, MemoryAccess.TransferWrite | MemoryAccess.ShaderWrite );
 		}
-		// The owners' bits and this frame's mesh draws': only the words last frame's marks set (its dirty list), where they all
-		// kept theirs there; else every word in use, within the view's mask (smaller than the tables' room where its growth failed)
-		if ( !ClearDirtyWords( visibility ) )
+		// Clear a new mask once. After that, only its last marks could have changed any bits, even if this view skipped frames.
+		if ( !visibility.MaskCleared )
 		{
-			var meshBits = Math.Max( tables.LastFrameVisibilityBits, 1L << 16 );
-			var (owners, ownersSize) = BackendDevice.MaskRange( visibility.MaskBits, 0, Math.Max( (tables.VisibilityBits / 8 + 3) & ~3L, 4 ) );
-			var (meshes, meshesSize) = BackendDevice.MaskRange( visibility.MaskBits, tables.FrameBitBase / 8, Math.Min( (meshBits / 8 + 4) & ~3L, GpuDrivenTables.FrameMeshVisibilityBits / 8 ) );
-			if ( ownersSize > 0 ) r.List.FillBuffer( visibility.Mask, 0, owners, ownersSize );
-			if ( meshesSize > 0 ) r.List.FillBuffer( visibility.Mask, 0, meshes, meshesSize );
+			r.List.FillBuffer( visibility.Mask, 0 );
+			visibility.MaskCleared = true;
 		}
+		else if ( !ClearDirtyWords( visibility ) )
+		{
+			if ( visibility.MarkOwnerWords > 0 ) r.List.FillBuffer( visibility.Mask, 0, 0, visibility.MarkOwnerWords * 4L );
+			if ( visibility.MarkMeshWords > 0 ) r.List.FillBuffer( visibility.Mask, 0, visibility.MarkMeshFirst * 4L, visibility.MarkMeshWords * 4L );
+		}
+		(visibility.MarkOwnerWords, visibility.MarkMeshFirst, visibility.MarkMeshWords) = (0, 0, 0);
 
 		// The list empty for this frame's marks: no groups yet (of 1 by 1), no words
 		if ( visibility.Dirty.IsValid )
@@ -2591,6 +2752,7 @@ internal sealed partial class BackendContext
 		}
 
 		if ( !visibility.StampsCleared ) r.List.FillBuffer( visibility.Stamps, 0 );
+		else r.List.FillBuffer( visibility.Stamps, 0, PrepassStampOffset, 4 );
 		visibility.StampsCleared = true;
 
 		// Two-phase Hi-Z occlusion, in a view whose prepass could use it (last frame or the one before): whether it goes
@@ -2658,7 +2820,13 @@ internal sealed partial class BackendContext
 		var r = recording;
 		r.List.Barrier( PipelineStage.Transfer | PipelineStage.ComputeShader, MemoryAccess.TransferWrite | MemoryAccess.ShaderWrite, PipelineStage.ComputeShader | PipelineStage.DrawIndirect, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite | MemoryAccess.IndirectRead );
 		var markConstants = this.markConstants ??= new byte[Marshal.SizeOf<GpuDrivenMarkConstants>()];
-		MemoryMarshal.Write( markConstants, new GpuDrivenMarkConstants { Bits = (uint)visibility.MaskBits, DirtyCapacity = (uint)visibility.DirtyCapacity } );
+		MemoryMarshal.Write( markConstants, new GpuDrivenMarkConstants
+		{
+			Width = (uint)visibility.MarkOwnerWords,
+			Height = (uint)visibility.MarkMeshFirst,
+			Samples = (uint)visibility.MarkMeshWords,
+			DirtyCapacity = (uint)visibility.DirtyCapacity,
+		} );
 		cullDrawer ??= new ShaderDrawer( device );
 		cullAttributes ??= new ShaderAttributes();
 		cullAttributes.Clear();
@@ -2820,12 +2988,18 @@ internal sealed partial class BackendContext
 	/// </summary>
 	internal const uint CompactLargeTriangles = 4096;
 
-	/// <summary>Indices of the largest fragment the current call's buckets can list (<see cref="GpuDrivenBucket.LargestIndices"/>).</summary>
-	uint LargestFragmentIndices()
+	static readonly ConditionalWeakTable<AggregateObject, StrongBox<int>> largeAggregateCounts = new();
+
+	// One (or a handful of) large fragments is cheaper on the ordinary route than three extra dispatches.
+	bool CanBatchLargeCompaction()
 	{
-		var largest = 0u;
-		for ( int b = 0; b < gpuDrivenBucketCount; b++ ) largest = Math.Max( largest, gpuDrivenBuckets[b].LargestIndices );
-		return largest;
+		var count = 0;
+		for ( int b = 0; b < gpuDrivenBucketCount; b++ )
+		{
+			var bucket = gpuDrivenBuckets[b];
+			if ( !bucket.DepthOnly && (count += bucket.LargeFragments) >= 8 ) return true;
+		}
+		return false;
 	}
 
 	internal static int CompactBitsParts( int parts ) => Math.Min( parts, 2048 );
@@ -2879,7 +3053,7 @@ internal sealed partial class BackendContext
 	/// and alpha to coverage included; target 0 takes the authored output, which only alpha to coverage reads. Then
 	/// <c>borealis_gpu_driven_mark_cs</c> sets the bit of every id in the view's mask, for its forward pass.
 	/// </summary>
-	void DrawIds( in GpuDrivenCull cull, BackendDevice.VisibilityView visibility, (BackendMaterial Ids, ShaderFile Mark, ShaderFile Compact) shaders, BufferHandle frameBuffer, long frameOffset, int commandOffset, int runsOffset, uint firstInstance, Format depth, int samples, int depthBias, float slopeScaledDepthBias, PassResolver resolver,
+	void DrawIds( in GpuDrivenCull cull, BackendDevice.VisibilityView visibility, (BackendMaterial Ids, ShaderVariant Mark, ShaderVariant Compact) shaders, BufferHandle frameBuffer, long frameOffset, int commandOffset, int runsOffset, uint firstInstance, Format depth, int samples, int depthBias, float slopeScaledDepthBias, PassResolver resolver,
 		bool clearIds = true, bool mark = true )
 	{
 		var r = recording;
@@ -2890,6 +3064,13 @@ internal sealed partial class BackendContext
 		if ( unmarked.Visibility is not null && !ReferenceEquals( unmarked.Visibility, visibility ) ) MarkUnmarked();
 		var merged = unmarked.Visibility is not null;
 		if ( merged ) clearIds = false;
+
+		// Mark scans the entire ID image even for a sub-view. Clear depth separately over the viewport,
+		// then keep the full ID clear while loading the already-preserved shared depth.
+		var rect = bound.Viewport;
+		if ( clearDepth && rect.Width > 0 && rect.Height > 0
+			&& (rect.Left > 0 || rect.Top > 0 || rect.Right < depthTexture.Width || rect.Bottom < depthTexture.Height) )
+			CloseScope( flushClears: true );
 
 		var timer = device.PassTimer;
 		var idsScope = timer?.Begin( r.List, "GPU-driven ids", PassTimer.ScopeKind.Own, count: false ) ?? -1;
@@ -2904,12 +3085,12 @@ internal sealed partial class BackendContext
 		// A pending depth/stencil clear belongs to the first raster scope (a Hi-Z built before it no longer holds: HiZBuiltFor).
 		// The ids targets have the depth target's size.
 		if ( clearDepth ) System.Threading.Interlocked.Increment( ref depthTexture.DepthClears );
-		Transition( depthTexture, ImageLayout.DepthTarget );
+		if ( !Transition( depthTexture, ImageLayout.DepthTarget ) )
+			r.List.Barrier( DepthTests, MemoryAccess.DepthTargetWrite, DepthTests, MemoryAccess.DepthTargetRead | MemoryAccess.DepthTargetWrite );
 		r.List.BeginRendering(
 			[new ColorTarget { Texture = visibility.Scratch, Load = LoadOp.DontCare, Store = StoreOp.DontCare }, new ColorTarget { Texture = visibility.Ids, Load = loadIds ? LoadOp.Load : LoadOp.Clear, Store = StoreOp.Store, ClearColor = default }],
 			new DepthTarget { Texture = depthTexture.Handle, Layer = bound.DepthSlice, Load = clearDepth ? LoadOp.Clear : LoadOp.Load, Store = StoreOp.Store } );
 		clearDepth = false;
-		var rect = bound.Viewport;
 		var (width, height) = r.List.RenderSize;
 		if ( rect.Width <= 0 || rect.Height <= 0 ) rect = new Rect( 0, 0, width, height );
 		r.List.SetViewport( rect.Left, rect.Top, rect.Width, rect.Height, bound.MinZ, bound.MaxZ );
@@ -3019,13 +3200,17 @@ internal sealed partial class BackendContext
 		r.Binder = null;
 		SetObjectAttributes( null );
 
-		// Before any later draw can win depth over these ids: the depth each pixel's id was drawn at, for object motion. Once a
-		// call: a first Hi-Z phase's ids (unmarked) are the second's call's too, recorded after it
-		if ( mark ) RecordOwnerDepth( visibility, depthTexture );
+		// Still at the depth the ID won. When motion needs that depth, capture it in this call's mark rather than deferring
+		// both past later classic or depth-only draws. An early mark can only conservatively keep extra covered triangles.
 		if ( !mark ) return;
+		var ownerMark = visibility.OwnerFrame == device.GpuDrivenFrame && visibility.OwnerDepth.IsValid && visibility.IdsCalls.IsValid
+			&& idsCall.Instances != 0 && !SkipOwnerDepth && bound.DepthSlice == 0
+			&& !depthTexture.IsArray && !depthTexture.IsCube && depthTexture.Width == visibility.Width && depthTexture.Height == visibility.Height
+			? ReadyCompute( device.GpuDrivenVisibilityShaders.Mark, CullAttribute.Msaa, visibility.Samples > 1 ? 1 : 0, CullAttribute.MarkOwner, 1 )
+			: null;
 
 		// Left for the view's next call to mark with its own, or marked here: every id when it marks an earlier call's too
-		if ( markLater )
+		if ( markLater && ownerMark is null )
 		{
 			unmarked = (visibility, shaders.Mark);
 			return;
@@ -3033,7 +3218,7 @@ internal sealed partial class BackendContext
 
 		unmarked = default;
 		if ( merged ) System.Threading.Interlocked.Increment( ref device.MarksMerged );
-		Mark( visibility, shaders.Mark, merged ? default : idsCall );
+		Mark( visibility, ownerMark ?? shaders.Mark, merged ? default : idsCall, ownerMark is not null ? depthTexture : null );
 	}
 
 	/// <summary>
@@ -3041,7 +3226,7 @@ internal sealed partial class BackendContext
 	/// and mark shader of a call that left them.
 	/// </summary>
 	bool markLater;
-	(BackendDevice.VisibilityView Visibility, ShaderFile Mark) unmarked;
+	(BackendDevice.VisibilityView Visibility, ShaderVariant Mark) unmarked;
 
 	/// <summary>Mark the ids a call left unmarked for a call after it that drew none: outside a rendering scope.</summary>
 	void MarkUnmarked()
@@ -3057,13 +3242,27 @@ internal sealed partial class BackendContext
 	/// <c>borealis_gpu_driven_mark_cs</c> over the view's ids: every distinct id of each pixel's samples sets its triangle's
 	/// bit, only <paramref name="call"/>'s ids where it names one (normals from the ids, whose target keeps earlier calls').
 	/// </summary>
-	void Mark( BackendDevice.VisibilityView visibility, ShaderFile shader, (uint Slot, uint First, uint Instances) call )
+	void Mark( BackendDevice.VisibilityView visibility, ShaderVariant shader, (uint Slot, uint First, uint Instances) call, BackendTexture ownerDepth = null )
 	{
 		var r = recording;
 		var timer = device.PassTimer;
 		r.List.Barrier( Borealis.Gpu.TextureBarrier.Transition( visibility.Ids, ImageLayout.ColorTarget, ImageLayout.ShaderRead, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead ) );
+		if ( ownerDepth is not null )
+		{
+			Transition( ownerDepth, ImageLayout.ShaderRead );
+			r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderWrite );
+		}
 		var markConstants = this.markConstants ??= new byte[Marshal.SizeOf<GpuDrivenMarkConstants>()];
-		var frameBits = device.GpuDrivenTables.FrameVisibilityBits;
+		var tables = device.GpuDrivenTables;
+		var ownerBits = Math.Min( tables.VisibilityBits, visibility.MaskBits );
+		var meshFirst = tables.FrameBitBase;
+		var meshBits = Math.Clamp( tables.FrameVisibilityBits, 0, Math.Max( 0, visibility.MaskBits - meshFirst ) );
+		KeepMost( ref visibility.MarkOwnerWords, (int)((ownerBits + 31) / 32) );
+		if ( meshBits != 0 )
+		{
+			visibility.MarkMeshFirst = (int)(meshFirst / 32);
+			KeepMost( ref visibility.MarkMeshWords, (int)((meshBits + 31) / 32) );
+		}
 
 		// Its set words in the view's dirty list, where this frame's clear readied it; else the next clear fills the mask
 		var dirtyCapacity = visibility.Dirty.IsValid && visibility.DirtyFrame == device.GpuDrivenFrame ? (uint)visibility.DirtyCapacity : 0u;
@@ -3073,11 +3272,14 @@ internal sealed partial class BackendContext
 			Width = (uint)visibility.Width,
 			Height = (uint)visibility.Height,
 			Samples = (uint)visibility.Samples,
-			Bits = (uint)Math.Min( frameBits > 0 ? device.GpuDrivenTables.FrameBitBase + frameBits : device.GpuDrivenTables.VisibilityBits, visibility.MaskBits ),
+			Bits = (uint)(meshBits > 0 ? meshFirst + meshBits : ownerBits),
 			CallSlot = call.Slot,
 			CallFirst = call.First,
 			CallInstances = call.Instances,
 			DirtyCapacity = dirtyCapacity,
+			OwnerSlot = idsCall.Slot,
+			OwnerFirst = idsCall.First,
+			OwnerInstances = ownerDepth is null ? 0 : idsCall.Instances,
 		} );
 		cullDrawer ??= new ShaderDrawer( device );
 		cullAttributes ??= new ShaderAttributes();
@@ -3086,6 +3288,11 @@ internal sealed partial class BackendContext
 		cullAttributes.SetById( CullAttribute.Mask, visibility.Mask );
 		// Bound either way; a mark that keeps no words leaves it untouched
 		cullAttributes.SetById( CullAttribute.Dirty, visibility.Dirty.IsValid ? visibility.Dirty : visibility.Mask );
+		if ( ownerDepth is not null )
+		{
+			cullAttributes.SetById( CullAttribute.MarkDepth, ownerDepth.Handle );
+			cullAttributes.SetById( CullAttribute.MarkOwnerDepth, visibility.OwnerDepth );
+		}
 		cullAttributes.SetComboById( CullAttribute.Msaa, visibility.Samples > 1 ? 1 : 0 );
 		cullAttributes.SetDataById( CullAttribute.MarkConstants, markConstants );
 		var markScope = timer?.Begin( r.List, "GPU-driven mark", PassTimer.ScopeKind.Own, count: false ) ?? -1;
@@ -3096,6 +3303,20 @@ internal sealed partial class BackendContext
 
 		// The mask and stamps for the forward pass's culling, in a later list
 		r.List.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
+		if ( ownerDepth is not null ) Transition( ownerDepth, ImageLayout.DepthTarget );
+		// The image is now in the layout readback and the debug view expect, not merely allocated for a possible prepass.
+		visibility.IdsFrame = device.GpuDrivenFrame;
+	}
+
+	static void KeepMost( ref int target, int value )
+	{
+		int before;
+		do
+		{
+			before = System.Threading.Volatile.Read( ref target );
+			if ( before >= value ) return;
+		}
+		while ( System.Threading.Interlocked.CompareExchange( ref target, value, before ) != before );
 	}
 	/// <summary>
 	/// An aggregate's fragment records: centre and draw record, extents and fragment index (bit 31 set when it casts no
@@ -3206,20 +3427,10 @@ internal sealed partial class BackendContext
 	/// </summary>
 	uint MeshLightingDraws( GpuDrivenTables tables, object owner, ShaderParameters[] lighting, ShaderParameters restore, PooledGeometry pooled, uint vertexMaterial, uint pixelMaterial, uint flags, uint firstIndex, uint indexCount, int baseVertex )
 	{
-		var versions = new HashCode();
-		ShaderParameters last = null;
-		foreach ( var attributes in lighting )
-		{
-			if ( ReferenceEquals( attributes, last ) ) continue;
-			versions.Add( RuntimeHelpers.GetHashCode( attributes ) );
-			versions.Add( attributes is BackendParameters parameters ? parameters.Version : 0 );
-			last = attributes;
-		}
-
-		var key = flags | (uint)versions.ToHashCode() << 8;
+		var revision = tables.MeshLightingRevision( owner, lighting );
 		var state = (Context: this, Tables: tables, Lighting: lighting, Restore: restore, Draw: (pooled.GeometryRecord, vertexMaterial, pixelMaterial, flags, firstIndex, indexCount, baseVertex, pooled.IndexPageSlot));
-		return tables.FragmentsOf( owner, pooled.GeometryRecord, vertexMaterial, pixelMaterial, key, (lighting.Length + 7) / 8, state,
-			static ( s, bytes ) => s.Context.WriteMeshLightingDraws( s.Tables, s.Lighting, s.Restore, s.Draw, MemoryMarshal.Cast<byte, uint>( bytes ) ), releasable: true, indexPage: pooled.IndexPageSlot );
+		return tables.FragmentsOf( owner, pooled.GeometryRecord, vertexMaterial, pixelMaterial, flags, (lighting.Length + 7) / 8, state,
+			static ( s, bytes ) => s.Context.WriteMeshLightingDraws( s.Tables, s.Lighting, s.Restore, s.Draw, MemoryMarshal.Cast<byte, uint>( bytes ) ), releasable: true, indexPage: pooled.IndexPageSlot, revision: revision );
 	}
 
 	void WriteMeshLightingDraws( GpuDrivenTables tables, ShaderParameters[] lighting, ShaderParameters restore, (uint Geometry, uint Vertex, uint Pixel, uint Flags, uint FirstIndex, uint IndexCount, int BaseVertex, int IndexPage) d, Span<uint> words )
@@ -3235,7 +3446,7 @@ internal sealed partial class BackendContext
 				SetObjectAttributes( null, last );
 				NextPassState( cache );
 				var record = tables.Lighting( Lookup( BakedLightingToken ) as byte[], Lookup( ProbeVolumeToken ) as byte[] );
-				draw = tables.Draw( d.Geometry, d.Vertex, d.Pixel, d.Flags | record << 8, d.FirstIndex, d.IndexCount, d.BaseVertex, d.IndexPage );
+				draw = tables.NewLitDraw( d.Geometry, d.Vertex, d.Pixel, d.Flags | record << 8, d.FirstIndex, d.IndexCount, d.BaseVertex, d.IndexPage );
 			}
 
 			words[i] = draw;
@@ -3276,19 +3487,53 @@ internal sealed partial class BackendContext
 		&& a.DepthBiasConstant == b.DepthBiasConstant && a.DepthBiasSlope == b.DepthBiasSlope && a.DepthBiasClamp == b.DepthBiasClamp && a.DepthTest == b.DepthTest && a.DepthWrite == b.DepthWrite
 		&& a.DepthCompare == b.DepthCompare && a.StencilTest == b.StencilTest && a.StencilFront == b.StencilFront && a.StencilBack == b.StencilBack
 		&& a.StencilReadMask == b.StencilReadMask && a.StencilWriteMask == b.StencilWriteMask && a.StencilReference == b.StencilReference
+		&& (a.SampleMask ?? uint.MaxValue) == (b.SampleMask ?? uint.MaxValue)
 		&& a.AlphaToCoverage == b.AlphaToCoverage && MemoryExtensions.SequenceEqual<BlendState>( a.Blend, b.Blend );
+
+	readonly Dictionary<int, int> bucketHeads = new();
+
+	GpuDrivenBucket NewBucket( int hash, int previous )
+	{
+		if ( gpuDrivenBucketCount == gpuDrivenBuckets.Count ) gpuDrivenBuckets.Add( new GpuDrivenBucket() );
+		var bucket = gpuDrivenBuckets[gpuDrivenBucketCount];
+		bucket.SameHash = previous;
+		bucketHeads[hash] = gpuDrivenBucketCount++;
+		return bucket;
+	}
+
+	static int DrawingHash( ShaderVariant variant )
+	{
+		var hash = new HashCode();
+		hash.Add( RuntimeHelpers.GetHashCode( variant.Shader ) );
+		hash.Add( RuntimeHelpers.GetHashCode( variant.Mode ) );
+		hash.Add( RuntimeHelpers.GetHashCode( variant.Vertex?.Dynamic ) );
+		hash.Add( RuntimeHelpers.GetHashCode( variant.Pixel?.Dynamic ) );
+		if ( variant.Vertex is { } vertex ) foreach ( var value in vertex.Constants ) hash.Add( value );
+		if ( variant.Pixel is { } pixel ) foreach ( var value in pixel.Constants ) hash.Add( value );
+		var state = variant.State;
+		hash.Add( state.Cull );
+		hash.Add( state.DepthCompare );
+		hash.Add( state.DepthBiasConstant );
+		hash.Add( state.DepthBiasSlope );
+		hash.Add( state.StencilReference );
+		hash.Add( state.Wireframe );
+		hash.Add( state.DepthWrite );
+		hash.Add( state.AlphaToCoverage );
+		return hash.ToHashCode();
+	}
 
 	GpuDrivenBucket FindBucket( ShaderVariant variant, ShaderParameters attributes, long key, bool depthOnly, bool noColor, uint pixelMaterial, BackendMaterial material, string mode, OverlayStencil stencil, bool skinned = false, ShaderParameters own = null )
 	{
 		// Attributes that differ only in their lighting share a bucket: the variants read it from each draw's lighting record
-		for ( int i = openBucket; i < gpuDrivenBucketCount; i++ )
+		var hash = HashCode.Combine( DrawingHash( variant ), key, noColor, depthOnly, stencil, pixelMaterial, skinned, RuntimeHelpers.GetHashCode( own ) );
+		var head = bucketHeads.GetValueOrDefault( hash, -1 );
+		for ( var i = head; i >= openBucket; i = gpuDrivenBuckets[i].SameHash )
 		{
 			var bucket = gpuDrivenBuckets[i];
-			if ( SameDrawing( bucket.Variant, variant ) && bucket.AttributesKey == key && bucket.DepthOnly == depthOnly && bucket.NoColor == noColor && bucket.Stencil == stencil && bucket.PixelMaterial == pixelMaterial && bucket.Skinned == skinned && ReferenceEquals( bucket.Own, own ) ) return bucket;
+			if ( bucket.AttributesKey == key && bucket.DepthOnly == depthOnly && bucket.NoColor == noColor && bucket.Stencil == stencil && bucket.PixelMaterial == pixelMaterial && bucket.Skinned == skinned && ReferenceEquals( bucket.Own, own ) && SameDrawing( bucket.Variant, variant ) ) return bucket;
 		}
 
-		if ( gpuDrivenBucketCount == gpuDrivenBuckets.Count ) gpuDrivenBuckets.Add( new GpuDrivenBucket() );
-		var made = gpuDrivenBuckets[gpuDrivenBucketCount++];
+		var made = NewBucket( hash, head );
 		made.Variant = variant;
 		made.Surface = null;
 		made.SurfaceState = default;
@@ -3310,7 +3555,7 @@ internal sealed partial class BackendContext
 		made.Own = own;
 		made.Fragments = 0;
 		made.MeshletChunks32 = made.MeshletChunks16 = 0;
-		made.LargestIndices = 0;
+		made.LargeFragments = 0;
 		return made;
 	}
 

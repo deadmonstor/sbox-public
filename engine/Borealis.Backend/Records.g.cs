@@ -11,6 +11,8 @@ namespace Borealis.Backend;
 internal static class RecordDefinitionsHash
 {
 	public const string Value = "8FEF4E588B5C08A8";
+	public const string HeaderLf = "FD0E2AB4440161E5C8FE0A5C7F7893974F1A9F3A7DF63ECB601AF1E92C4B38C8";
+	public const string HeaderCrlf = "607936117452F791533BF909DF8310C7EEA8F07E5D69A5B4E816B9C42CD044EB";
 }
 
 /// <summary>A GPU-driven draw: what a fragment draws with, made once (GpuDrivenTables.Draw).</summary>

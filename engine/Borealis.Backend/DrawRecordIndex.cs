@@ -128,6 +128,10 @@ internal sealed class DrawRecordIndex
 	/// <summary>Forget every record over the index page at <paramref name="slot"/> (its meshes have gone), adding them to <paramref name="retired"/> when it's given.</summary>
 	public void RemovePage( int slot, List<uint> retired = null ) => Remove( slot, static ( slot, key ) => key.IndexPage == slot, retired );
 
+	/// <summary>Forget records referring to geometry retired with a vertex page.</summary>
+	public void RemoveGeometry( IReadOnlySet<uint> geometry, List<uint> retired )
+		=> Remove( geometry, static ( set, key ) => set.Contains( key.Geometry ), retired );
+
 	/// <summary>Forget every record naming one of <paramref name="materials"/>' records, which are never asked for again; how many.</summary>
 	public long RemoveMaterials( IReadOnlySet<uint> materials, List<uint> retired = null )
 	{

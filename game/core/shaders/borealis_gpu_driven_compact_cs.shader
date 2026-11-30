@@ -37,6 +37,7 @@ ByteAddressBuffer g_bindless_VertexBuffers[] EXTERNAL_DESC_SET( t, g_globalLateB
 RWByteAddressBuffer g_Frame < Attribute( "BorealisCullFrame" ); >;
 RWByteAddressBuffer g_Mask < Attribute( "BorealisCullMask" ); >;
 RWByteAddressBuffer g_Compacted < Attribute( "BorealisCullCompacted" ); >;
+ByteAddressBuffer g_PrepassStamps < Attribute( "BorealisCullStamps" ); >;
 
 // The view's list of large fragments (D_PARTS 1 to 4), made the first time its forward pass compacts, sized to the view
 RWByteAddressBuffer g_Large < Attribute( "BorealisCompactLarge" ); >;
@@ -76,9 +77,13 @@ cbuffer BorealisGpuDrivenCull_t
 	uint g_nCullLodFadeTicks;
 	uint g_nCullTransforms;
 	uint g_nCullRowGroups;		// the cull's (borealis_gpu_driven_cull_cs)
-	uint g_nCullPad0;
-	uint g_nCullPad1;
+	uint g_nCullExpectedPrepass;	// nonzero where resident setup predicted which IDS draw backs this list
+	uint g_nCullPrepassStampAt;	// byte offset of the confirmed draw's token in g_PrepassStamps
 	uint g_nCullPad2;
+	uint g_nCullTiles;
+	uint g_nCullSeen;
+	uint g_nCullGroups;
+	uint g_nCullPad3;
 };
 
 static const uint None = 0xffffffffu;
@@ -144,6 +149,9 @@ groupshared uint gs_Owned;
 groupshared uint gs_Start;
 groupshared uint gs_Cursor;
 groupshared uint gs_Marked;
+#if ( D_PARTS == 2 )
+groupshared uint gs_PartOwned[GroupSize];
+#endif
 
 // A listed fragment, from its entry: transform, draw record, its vertices' first bit (with the base vertex), its multi-draw
 // and its bucket's compacted multi-draw, its draw's first index, index count, base vertex and index page, and the triangles
@@ -234,14 +242,16 @@ uint CountOwned( Fragment f, uint nLo, uint nHi, uint nThread )
 	uint nMine = 0;
 	for ( uint t0 = nLo + nThread; t0 < nHi; t0 += Chunk )
 	{
-		uint vBit[Batch];
+		uint vBit[Batch], vWord[Batch];
 		[unroll] for ( uint k = 0; k < Batch; k++ )
-			vBit[k] = f.nVertexBase + TriangleIndex( f, min( t0 + GroupSize * k, nHi - 1 ), 0 );
-		uint vWord[Batch];
+		{
+			uint t = t0 + GroupSize * k;
+			vBit[k] = t < nHi ? f.nVertexBase + TriangleIndex( f, t, 0 ) : 0;
+		}
 		[unroll] for ( uint k = 0; k < Batch; k++ )
-			vWord[k] = g_Mask.Load( ( vBit[k] >> 5 ) * 4 );
+			vWord[k] = t0 + GroupSize * k < nHi ? g_Mask.Load( ( vBit[k] >> 5 ) * 4 ) : 0;
 		[unroll] for ( uint k = 0; k < Batch; k++ )
-			nMine += t0 + GroupSize * k < nHi ? ( vWord[k] >> ( vBit[k] & 31 ) ) & 1 : 0;
+			nMine += ( vWord[k] >> ( vBit[k] & 31 ) ) & 1;
 	}
 
 	uint nWaveOwned = WaveActiveSum( nMine );
@@ -300,7 +310,7 @@ bool AnyMarked( Fragment f, uint nThread )
 		nAny |= nWord;
 	}
 	if ( WaveActiveAnyTrue( nAny != 0 ) && WaveIsFirstLane() )
-		gs_Marked = 1;
+		InterlockedOr( gs_Marked, 1 );
 	GroupMemoryBarrierWithGroupSync();
 	return gs_Marked != 0;
 }
@@ -334,16 +344,18 @@ void CopyOwned( Fragment f, uint nLo, uint nHi, uint nStart, uint nThread )
 
 	for ( uint t0 = nLo + nThread; t0 < nHi; t0 += Chunk )
 	{
-		uint vFirst[Batch];
-		[unroll] for ( uint k = 0; k < Batch; k++ )
-			vFirst[k] = TriangleIndex( f, min( t0 + GroupSize * k, nHi - 1 ), 0 );
-		uint vWord[Batch];
-		[unroll] for ( uint k = 0; k < Batch; k++ )
-			vWord[k] = g_Mask.Load( ( ( f.nVertexBase + vFirst[k] ) >> 5 ) * 4 );
+		uint vFirst[Batch], vWord[Batch];
 		[unroll] for ( uint k = 0; k < Batch; k++ )
 		{
 			uint t = t0 + GroupSize * k;
-			bool bOwned = t < nHi && ( ( vWord[k] >> ( ( f.nVertexBase + vFirst[k] ) & 31 ) ) & 1 ) != 0;
+			vFirst[k] = t < nHi ? TriangleIndex( f, t, 0 ) : 0;
+		}
+		[unroll] for ( uint k = 0; k < Batch; k++ )
+			vWord[k] = t0 + GroupSize * k < nHi ? g_Mask.Load( ( ( f.nVertexBase + vFirst[k] ) >> 5 ) * 4 ) : 0;
+		[unroll] for ( uint k = 0; k < Batch; k++ )
+		{
+			uint t = t0 + GroupSize * k;
+			bool bOwned = ( ( vWord[k] >> ( ( f.nVertexBase + vFirst[k] ) & 31 ) ) & 1 ) != 0;
 			uint nWave = WaveActiveCountBits( bOwned );
 			if ( nWave == 0 )
 				continue;
@@ -366,14 +378,17 @@ void CopyOwned( Fragment f, uint nLo, uint nHi, uint nStart, uint nThread )
 void ScanChunk( Fragment f, uint nLo, uint nHi, uint nThread, out uint vFirst[Batch], out uint nOwnedBits )
 {
 	[unroll] for ( uint k = 0; k < Batch; k++ )
-		vFirst[k] = TriangleIndex( f, min( nLo + nThread + GroupSize * k, nHi - 1 ), 0 );
+	{
+		uint t = nLo + nThread + GroupSize * k;
+		vFirst[k] = t < nHi ? TriangleIndex( f, t, 0 ) : 0;
+	}
 	uint vWord[Batch];
 	[unroll] for ( uint k = 0; k < Batch; k++ )
-		vWord[k] = g_Mask.Load( ( ( f.nVertexBase + vFirst[k] ) >> 5 ) * 4 );
+		vWord[k] = nLo + nThread + GroupSize * k < nHi ? g_Mask.Load( ( ( f.nVertexBase + vFirst[k] ) >> 5 ) * 4 ) : 0;
 	nOwnedBits = 0;
 	[unroll] for ( uint k = 0; k < Batch; k++ )
 	{
-		if ( nLo + nThread + GroupSize * k < nHi && ( ( vWord[k] >> ( ( f.nVertexBase + vFirst[k] ) & 31 ) ) & 1 ) != 0 )
+		if ( ( ( vWord[k] >> ( ( f.nVertexBase + vFirst[k] ) & 31 ) ) & 1 ) != 0 )
 			nOwnedBits |= 1u << k;
 	}
 }
@@ -444,6 +459,16 @@ void PartRange( Fragment f, uint nParts, uint nPart, out uint nLo, out uint nHi 
 	// A group per listed fragment
 	uint nEntry = g_nCullListed + ListedArguments_Size + vGroupId.x * ListedFragment_Size;
 	Fragment f = LoadFragment( nEntry );
+	if ( g_nCullExpectedPrepass != 0 && g_PrepassStamps.Load( g_nCullPrepassStampAt ) != g_nCullExpectedPrepass )
+	{
+		// A rejected resident plan or a skipped IDS pipeline did not provide coverage; zero bits are not occlusion.
+		if ( nThread == 0 )
+		{
+			SetVisible( nEntry );
+			DrawFragment( f, f.nTriangles );
+		}
+		return;
+	}
 	if ( f.bNone || !AnyMarked( f, nThread ) )
 		return;
 
@@ -550,11 +575,14 @@ void PartRange( Fragment f, uint nParts, uint nPart, out uint nLo, out uint nHi 
 			uint nOwnedBits;
 			ScanChunk( f, nLo, nHi, nThread, vFirst, nOwnedBits );
 
-			// Each fourth lane stores its own and the next three lanes' bytes (a wave's lanes are a multiple of four)
-			uint nLane = WaveGetLaneIndex();
-			uint nWord = nOwnedBits | WaveReadLaneAt( nOwnedBits, nLane | 1 ) << 8 | WaveReadLaneAt( nOwnedBits, nLane | 2 ) << 16 | WaveReadLaneAt( nOwnedBits, nLane | 3 ) << 24;
+			// The copy indexes bytes by group lane, not subgroup lane order.
+			gs_PartOwned[nThread] = nOwnedBits;
+			GroupMemoryBarrierWithGroupSync();
 			if ( ( nThread & 3 ) == 0 )
+			{
+				uint nWord = gs_PartOwned[nThread] | gs_PartOwned[nThread + 1] << 8 | gs_PartOwned[nThread + 2] << 16 | gs_PartOwned[nThread + 3] << 24;
 				g_Large.Store( PartBits( vGroupId.x, nThread ), nWord );
+			}
 			nOwned = GroupSum( countbits( nOwnedBits ), nThread );
 		}
 		else

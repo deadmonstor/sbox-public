@@ -20,25 +20,35 @@ Mode( Default );
 
 DynamicCombo( D_MSAA, 0..1, Sys( ALL ) );
 DynamicCombo( D_MASK_CLEAR, 0..1, Sys( ALL ) );
+DynamicCombo( D_MARK_OWNER, 0..1, Sys( ALL ) );
 
 #if !D_MASK_CLEAR
 	// The vertex bit + 1, then (with normals from the ids) the instance record; a target of one word reads 0 for the second.
 	// Unknown format: Slang would type it Rg32ui, which an R32_UINT view (the default ids target) leaves undefined
 	#if D_MSAA
 		[format( "unknown" )] Texture2DMS<uint2> g_tIds < Attribute( "BorealisIds" ); >;
+		#if D_MARK_OWNER
+			Texture2DMS<float> g_tDepth < Attribute( "BorealisMarkDepth" ); >;
+		#endif
 	#else
 		[format( "unknown" )] Texture2D<uint2> g_tIds < Attribute( "BorealisIds" ); >;
+		#if D_MARK_OWNER
+			Texture2D<float> g_tDepth < Attribute( "BorealisMarkDepth" ); >;
+		#endif
+	#endif
+	#if D_MARK_OWNER
+		RWTexture2D<float> g_OwnerDepth < Attribute( "BorealisMarkOwnerDepth" ); >;
 	#endif
 #endif
 
 RWByteAddressBuffer g_Mask < Attribute( "BorealisCullMask" ); >;
 
-// The mask words the frame's marks set from 0, which the next frame's clear zeroes instead of the whole mask: the clear's
-// dispatch arguments (a group per 64 words), then how many words (past the capacity: too many, every word is cleared),
-// then the words
+// The mask words the frame's marks set from 0: bounded clear dispatch arguments, actual word count, then the words.
+// On overflow, the clear instead walks the two active mask ranges.
 RWByteAddressBuffer g_Dirty < Attribute( "BorealisCullMaskDirty" ); >;
 static const uint DirtyCount = 12;
 static const uint DirtyWords = 16;
+static const uint DirtyClearGroups = 1024;
 
 cbuffer BorealisGpuDrivenMark_t
 {
@@ -50,26 +60,32 @@ cbuffer BorealisGpuDrivenMark_t
 	uint g_nMarkCallFirst;		// its first instance record
 	uint g_nMarkCallInstances;	// and how many; only its own ids are marked (earlier calls marked theirs). 0: every id
 	uint g_nMarkDirtyCapacity;	// words the dirty list holds; 0: none kept (the next clear clears the whole mask)
+	uint g_nMarkOwnerSlot;		// capture only the current call's owner depth, even when marking merged calls
+	uint g_nMarkOwnerFirst;
+	uint g_nMarkOwnerInstances;
+	uint g_nMarkPad;
 };
 
 #if D_MASK_CLEAR
 
-// The last frame's dirty words zeroed, a thread each; where they overflowed the list, every word below the bits in use
+// The last frame's dirty words zeroed. Each group can clear several chunks; overflow walks just the active ranges.
 [numthreads( 64, 1, 1 )]
 [shader( "compute" )] void MainCs( uint3 vThreadId : SV_DispatchThreadID )
 {
 	uint nCount = g_Dirty.Load( DirtyCount );
+	uint nThreads = g_Dirty.Load( 0 ) * 64;
 	if ( nCount <= g_nMarkDirtyCapacity )
 	{
-		if ( vThreadId.x < nCount )
-			g_Mask.Store( g_Dirty.Load( DirtyWords + vThreadId.x * 4 ) * 4, 0 );
+		for ( uint w = vThreadId.x; w < nCount; w += nThreads )
+			g_Mask.Store( g_Dirty.Load( DirtyWords + w * 4 ) * 4, 0 );
 		return;
 	}
 
-	uint nThreads = g_Dirty.Load( 0 ) * 64;
-	uint nWords = ( g_nMarkBits + 31 ) / 32;
-	for ( uint w = vThreadId.x; w < nWords; w += nThreads )
+	// In the clear variant, width is the owners' word count; height and samples are the mesh range's base and count.
+	for ( uint w = vThreadId.x; w < g_nMarkWidth; w += nThreads )
 		g_Mask.Store( w * 4, 0 );
+	for ( uint w = vThreadId.x; w < g_nMarkSamples; w += nThreads )
+		g_Mask.Store( ( g_nMarkHeight + w ) * 4, 0 );
 }
 
 #else
@@ -125,8 +141,8 @@ void MarkWords( uint nWords, uint words[8], uint bits[8] )
 	if ( WaveIsFirstLane() )
 	{
 		g_Dirty.InterlockedAdd( DirtyCount, nTotal, nBase );
-		// The clear's groups: one more for each 64 words the list's count passed
-		uint nGroups = ( nBase + nTotal + 63 ) / 64 - ( nBase + 63 ) / 64;
+		// Counts are reserved atomically, so these capped increments sum to the clear's bounded dispatch width.
+		uint nGroups = min( ( nBase + nTotal + 63 ) / 64, DirtyClearGroups ) - min( ( nBase + 63 ) / 64, DirtyClearGroups );
 		if ( nGroups != 0 )
 			g_Dirty.InterlockedAdd( 0, nGroups );
 	}
@@ -159,6 +175,16 @@ void MarkWords( uint nWords, uint words[8], uint bits[8] )
 		// before the second word, which leaves it as cleared or undefined), is marked whoever drew it
 		uint v = vId.x;
 		bool bRecord = vId.y != 0 && vId.y != 0xffffffffu;
+		#if D_MARK_OWNER
+			if ( s == 0 && bInside && bRecord && ( vId.y >> 22 ) == g_nMarkOwnerSlot && ( vId.y & 0x3fffff ) - g_nMarkOwnerFirst < g_nMarkOwnerInstances )
+			{
+				#if D_MSAA
+					g_OwnerDepth[vPixel] = g_tDepth.Load( vPixel, 0 );
+				#else
+					g_OwnerDepth[vPixel] = g_tDepth.Load( int3( vPixel, 0 ) );
+				#endif
+			}
+		#endif
 		if ( g_nMarkCallInstances != 0 && bRecord && ( ( vId.y >> 22 ) != g_nMarkCallSlot || ( vId.y & 0x3fffff ) - g_nMarkCallFirst >= g_nMarkCallInstances ) )
 			v = 0;
 		uint nBit = v - 1;

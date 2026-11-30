@@ -50,14 +50,16 @@ cbuffer BorealisGpuDrivenCull_t
 	uint g_nCullLodFadeNow;		// this frame's stamp for LOD fades: time in ticks of 1/256 s (bits 0-13) and frame (bits 14-23) (sbox/lod_fade.slangh)
 	uint g_nCullLodFadeTicks;	// how long a LOD fade lasts, in ticks; 0: LODs switch at once
 	uint g_nCullTransforms;	// bindless slot of the frame's transforms (g_TransformBuffer), for a mesh draw's instances against a receiver mask; else None
-	uint g_nCullRowGroups;		// the dispatch's groups a row: a group per batch, in rows within the device's dispatch limits
+	uint g_nCullRowGroups;		// the dispatch's groups per row
 	uint g_nCullPad0;
 	uint g_nCullPad1;
 	uint g_nCullPad2;
+	uint g_nCullTiles;			// (batch, first fragment) per extra tile; the first tile of each batch is implicit
+	uint g_nCullSeen;			// offset of one cleared stats flag per batch (zero where the view doesn't count)
+	uint g_nCullGroups;			// total groups, counting first and extra tiles
+	uint g_nCullPad3;
 };
 
-groupshared uint g_nGroupSurvivors;
-groupshared uint g_nGroupTriangles;
 
 // The draw record of a draw's generated level in this view (view words 38 and 39), or the draw's own: a fragment's or a
 // resident mesh's of a model without LODs, by its bounds and visibility fragment (whose byte keeps its level)
@@ -97,20 +99,30 @@ void WriteDraw( uint nSlot, uint nTransform, uint nDraw, uint nIndexCount, uint 
 	g_Frame.Store( nCommand + 16, g_nCullFirstInstance + nSlot );
 }
 
-// The next slot of multi-draw nRun
+// Lanes that reach the same append share one reservation. In this cull each group owns one batch/run.
+uint TakeWaveSlots( uint nCounter )
+{
+	uint nFirst = 0;
+	uint nCount = WaveActiveCountBits( true );
+	if ( WaveIsFirstLane() ) g_Frame.InterlockedAdd( nCounter, nCount, nFirst );
+	return WaveReadLaneFirst( nFirst ) + WavePrefixCountBits( true );
+}
+
 uint TakeSlot( uint nRun )
 {
-	uint nIndex;
-	g_Frame.InterlockedAdd( g_nCullRuns + nRun * MultiDraw_Size + MultiDraw_Count, 1, nIndex );
+	uint nIndex = TakeWaveSlots( g_nCullRuns + nRun * MultiDraw_Size + MultiDraw_Count );
 	return g_Frame.Load( g_nCullRuns + nRun * MultiDraw_Size + MultiDraw_FirstSlot ) + nIndex;
 }
 
 [numthreads( 64, 1, 1 )]
 [shader( "compute" )] void MainCs( uint3 vGroupId : SV_GroupID, uint nThread : SV_GroupIndex )
 {
-	uint nBatch = vGroupId.y * g_nCullRowGroups + vGroupId.x;
-	if ( nBatch >= g_nCullBatches )
+	uint nGroup = vGroupId.y * g_nCullRowGroups + vGroupId.x;
+	if ( nGroup >= g_nCullGroups )
 		return;
+	uint2 vTile = uint2( nGroup, 0 );
+	if ( nGroup >= g_nCullBatches ) vTile = g_Frame.Load2( g_nCullTiles + ( nGroup - g_nCullBatches ) * 8 );
+	uint nBatch = vTile.x;
 
 	// View record (CullViewRecord): six planes, the camera and the squared size threshold, then whether it's a shadow view
 	float4 vPlanes[6];
@@ -168,19 +180,13 @@ uint TakeSlot( uint nRun )
 
 	// Counted for the draw counters (view flag 16), but not a mesh draw's instances, which the CPU culled and counts
 	bool bCount = ( vViewFlags.x & 16 ) != 0 && !bInstances;
-	uint nSurvivors = 0;
-	uint nTriangles = 0;
-	if ( nThread == 0 )
-	{
-		g_nGroupSurvivors = 0;
-		g_nGroupTriangles = 0;
-	}
-	GroupMemoryBarrierWithGroupSync();
-
-	for ( uint nBase = 0; nBase < vBatch.y; nBase += 64 )
+	bool bReceiverMask = vReceivers.x != None && ( !bInstances || g_nCullTransforms != None );
+	bool bCountReceivers = bReceiverMask && ( vViewFlags.x & 16 ) != 0;
+	bool bWorldBoxes = bReceiverMask && bInstances && g_Frame.Load( vBatch.z - 20 ) != 0;
+	uint nSeenAt = bCount ? g_nCullSeen + nBatch * 4 : 0;
 	{
 
-		uint i = nBase + nThread;
+		uint i = vTile.y + nThread;
 		if ( i < vBatch.y )
 		{
 			bool bVisible = true;
@@ -249,18 +255,21 @@ uint TakeSlot( uint nRun )
 			// its draw's model box, written before the batch's transform slots, moved by its transform. A skinned draw's instances
 			// (base entries, with no transform) have their own world boxes there instead, in instance order, the last's w set; one
 			// whose extents' w is set has no box and is kept
-			if ( bVisible && vReceivers.x != None && ( !bInstances || g_nCullTransforms != None ) )
+			if ( bVisible && bReceiverMask )
 			{
 				bool bTested = true;
 				if ( bInstances )
 				{
-					if ( g_Frame.Load( vBatch.z - 20 ) != 0 )
+					if ( bWorldBoxes )
 					{
 						uint nBoxAt = vBatch.z - ( vBatch.y - i ) * 32;
 						uint4 vExtentsWords = g_Frame.Load4( nBoxAt + 16 );
-						vBoxCenter = asfloat( g_Frame.Load3( nBoxAt ) );
-						vBoxExtents = asfloat( vExtentsWords.xyz );
 						bTested = vExtentsWords.w == 0;
+						if ( bTested )
+						{
+							vBoxCenter = asfloat( g_Frame.Load3( nBoxAt ) );
+							vBoxExtents = asfloat( vExtentsWords.xyz );
+						}
 					}
 					else
 					{
@@ -283,23 +292,37 @@ uint TakeSlot( uint nRun )
 				}
 			}
 
-			// The draw record's first index, index count, base vertex and index page
 			uint nDrawAt = nDrawRecord * DrawRecord_Size;
+			if ( bCountReceivers )
+			{
+				uint nMaskTriangles = 0;
+				if ( bMaskCulled )
+					nMaskTriangles = draws.Load( nDrawAt + DrawRecord_IndexCount ) / 3;
+				uint nMaskCulled = WaveActiveSum( nMaskTriangles );
+				if ( nMaskCulled != 0 && WaveIsFirstLane() )
+					CountMaskCulled( nMaskCulled );
+			}
+			if ( !bVisible && g_nCullRuns != 0 )
+				return;
+
+			// A rejected compacted instance has no draw, so only readers fetch the draw record.
 			uint4 vDraw = uint4( draws.Load( nDrawAt + DrawRecord_FirstIndex ), draws.Load( nDrawAt + DrawRecord_IndexCount ), draws.Load( nDrawAt + DrawRecord_BaseVertex ), draws.Load( nDrawAt + DrawRecord_IndexPage ) );
 			uint nFragment = vVisibility.x != None ? vVisibility.x + i : None;
-
-			// The triangles the receiver mask left out, counted for whether it pays (CullStats slot 0, which no view's counts use)
-			uint nMaskCulled = WaveActiveSum( bMaskCulled ? vDraw.y / 3 : 0u );
-			if ( nMaskCulled != 0 && ( vViewFlags.x & 16 ) != 0 && WaveIsFirstLane() )
-				CountMaskCulled( nMaskCulled );
 			uint nVertexBase = vVisibility.w != None ? vVisibility.w + i * nStride : None;
 
 			// A fragment the view's tests and filter keep, not one left for the Hi-Z's second phase
-			bool bDeferred = g_nCullRuns != 0 && bVisible && HiZDeferred( vViewFlags, vVisibility, vBoxCenter, vBoxExtents, nTransform, nDrawRecord, vDraw.xyz, nVertexBase, nFragment, vBatch.w, true, g_nCullMeshletRuns );
-			if ( bCount && bVisible && !bDeferred )
+			bool bDeferred = g_nCullRuns != 0 && bVisible && HiZDeferred( vViewFlags, vVisibility, vBoxCenter, vBoxExtents, nTransform, nDrawRecord, vDraw.xyz, nVertexBase, nFragment, vBatch.w, true, g_nCullMeshletRuns, nSeenAt );
+			if ( bCount )
 			{
-				nSurvivors++;
-				nTriangles += vDraw.y / 3;
+				bool bSurvivor = bVisible && !bDeferred;
+				uint nSurvivors = WaveActiveCountBits( bSurvivor );
+				uint nTriangles = WaveActiveSum( bSurvivor ? vDraw.y / 3 : 0u );
+				if ( nSurvivors != 0 && WaveIsFirstLane() )
+				{
+					uint nSeen;
+					g_Frame.InterlockedOr( nSeenAt, 1, nSeen );
+					CountSurvivors( vViewFlags.x, nSeen == 0 ? 1u : 0u, nSurvivors, nTriangles );
+				}
 			}
 
 			if ( g_nCullRuns == 0 )
@@ -313,8 +336,7 @@ uint TakeSlot( uint nRun )
 				bool bListed = false;
 				if ( ( vVisibility.z & 2 ) != 0 && nFragment != None && nVertexBase != None && g_Stamps.Load( nFragment * 4 ) == g_nCullFrame )
 				{
-					uint nAt;
-					g_Frame.InterlockedAdd( g_nCullListed, 1, nAt );
+					uint nAt = TakeWaveSlots( g_nCullListed );
 					uint nEntry = g_nCullListed + ListedArguments_Size + nAt * ListedFragment_Size;
 					g_Frame.Store( nEntry + ListedFragment_Transform, nTransform );
 					g_Frame.Store( nEntry + ListedFragment_Draw, nDrawRecord );
@@ -344,8 +366,7 @@ uint TakeSlot( uint nRun )
 				}
 				else if ( bMeshlets )
 				{
-					uint nAt;
-					g_Frame.InterlockedAdd( g_nCullListed, 1, nAt );
+					uint nAt = TakeWaveSlots( g_nCullListed );
 					uint nEntry = g_nCullListed + ListedArguments_Size + nAt * ListedFragment_Size;
 					g_Frame.Store( nEntry + ListedFragment_Transform, nTransform );
 					g_Frame.Store( nEntry + ListedFragment_Draw, nDrawRecord );
@@ -366,10 +387,11 @@ uint TakeSlot( uint nRun )
 					WriteDraw( nSlot, nTransform, nDrawRecord, vDraw.y, 1, vDraw.x, vDraw.z );
 
 					// The prepass's ids: this instance's fragment, and its stamp for forward this frame
-					if ( ( vVisibility.z & 1 ) != 0 && nFragment != None )
+					if ( ( vVisibility.z & 1 ) != 0 && !bShadow )
 					{
-						g_Frame.Store( g_nCullFragmentWords + ( g_nCullFirstInstance + nSlot ) * 4, nVertexBase );
-						g_Stamps.Store( nFragment * 4, g_nCullFrame );
+						g_Frame.Store( g_nCullFragmentWords + ( g_nCullFirstInstance + nSlot ) * 4, nFragment != None ? nVertexBase : None );
+						if ( nFragment != None && nVertexBase != None )
+							g_Stamps.Store( nFragment * 4, g_nCullFrame );
 					}
 				}
 			}
@@ -377,15 +399,6 @@ uint TakeSlot( uint nRun )
 
 	}
 
-	// The group's survivors: one atomic a batch, in the pass kind and slot the view says
-	if ( nSurvivors > 0 )
-	{
-		InterlockedAdd( g_nGroupSurvivors, nSurvivors );
-		InterlockedAdd( g_nGroupTriangles, nTriangles );
-	}
-	GroupMemoryBarrierWithGroupSync();
-	if ( nThread == 0 && g_nGroupSurvivors > 0 )
-		CountSurvivors( vViewFlags.x, 1, g_nGroupSurvivors, g_nGroupTriangles );
 }
 
 #endif // CS

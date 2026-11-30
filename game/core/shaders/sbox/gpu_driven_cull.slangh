@@ -20,8 +20,20 @@ RWByteAddressBuffer g_Frame < Attribute( "BorealisCullFrame" ); >;
 // Generated LODs: the counters of level changes, then the levels views keep, a byte per visibility fragment
 RWByteAddressBuffer g_Levels < Attribute( "BorealisCullLevels" ); >;
 
-// What the culls let through, for the draw counters (Borealis.Backend/CullStats.cs)
 RWByteAddressBuffer g_Stats < Attribute( "BorealisCullStats" ); >;
+
+// A 64-byte slot per render system (view flags bits 8-15), with 16 bytes per pass (forward, depth, shadow).
+void CountSurvivors( uint nViewFlags, uint nBatches, uint nSurvivors, uint nTriangles )
+{
+	uint nKind = ( nViewFlags & 1 ) != 0 ? 2 : ( ( nViewFlags >> 5 ) & 1 );
+	uint nAt = ( ( nViewFlags >> 8 ) & 0xff ) * 64 + nKind * 16;
+	uint nOld;
+	if ( nBatches != 0 ) g_Stats.InterlockedAdd( nAt, nBatches, nOld );
+	g_Stats.InterlockedAdd( nAt + 4, nSurvivors, nOld );
+	g_Stats.InterlockedAdd( nAt + 8, nTriangles, nOld );
+	if ( nOld + nTriangles < nOld )
+		g_Stats.InterlockedAdd( nAt + 12, 1, nOld );
+}
 
 static const uint None = 0xffffffffu;
 
@@ -36,22 +48,6 @@ static const uint BatchNoHiZ = 0x80000000u;
 static const uint BatchWhole = 0x40000000u;
 static const uint BatchStrideMask = 0x3fffffu;
 
-// What the culls let through, counted for the draw counters (Borealis.Backend/CullStats.cs): cumulative words in g_Stats, a
-// slot a render system (view flags bits 8-15) and a kind of pass each (shadow; else depth, view flag 32; else forward): batches
-// with a survivor, survivors, then triangles' low and high words
-static const uint StatsSlotBytes = 64;
-
-void CountSurvivors( uint nViewFlags, uint nBatches, uint nSurvivors, uint nTriangles )
-{
-	uint nKind = ( nViewFlags & 1 ) != 0 ? 2 : ( ( nViewFlags >> 5 ) & 1 );
-	uint nAt = ( ( nViewFlags >> 8 ) & 0xff ) * StatsSlotBytes + nKind * 16;
-	uint nOld;
-	g_Stats.InterlockedAdd( nAt, nBatches, nOld );
-	g_Stats.InterlockedAdd( nAt + 4, nSurvivors, nOld );
-	g_Stats.InterlockedAdd( nAt + 8, nTriangles, nOld );
-	if ( nOld + nTriangles < nOld )
-		g_Stats.InterlockedAdd( nAt + 12, 1, nOld );
-}
 
 // The triangles receiver masks leave out (sbox/receiver_mask.slangh), in slot 0's first two words (low, high), which no
 // view's counts use
@@ -68,23 +64,25 @@ bool Inside( float4 vPlane, float3 vCenter, float3 vExtents )
 	return dot( vPlane.xyz, vCenter ) + vPlane.w + dot( vExtents, abs( vPlane.xyz ) ) >= 0;
 }
 
-// Whether a view keeps a box: inside its six planes, and (bSize) not too small for its size threshold, vCamera.w (the
-// camera's position in xyz): Borealis's size cull, too small for the threshold unless the camera is inside the bounding
-// sphere; a negative threshold is a sun cascade's, by its texel size: the squared radius below which it culls, wherever it is
-bool BoundsKept( float4 vPlanes[6], float4 vCamera, bool bSize, float3 vCenter, float3 vExtents )
+// Perspective stores the scaled clip-W plane; a zero normal selects the fixed-radius orthographic test.
+bool BoundsKept( float4 vPlanes[6], float4 vSizePlane, bool bSize, float3 vCenter, float3 vExtents )
 {
 	bool bKept = true;
 	[unroll]
 	for ( uint p = 0; p < 6; p++ )
 		bKept = bKept && Inside( vPlanes[p], vCenter, vExtents );
 
-	float flRadiusSquared = dot( vExtents, vExtents );
-	float3 vToCamera = vCenter - vCamera.xyz;
-	float flDistanceSquared = dot( vToCamera, vToCamera );
-	if ( bSize && vCamera.w > 0 && flDistanceSquared > flRadiusSquared && flRadiusSquared < vCamera.w * flDistanceSquared )
-		bKept = false;
-	if ( bSize && vCamera.w < 0 && flRadiusSquared < -vCamera.w )
-		bKept = false;
+	if ( bSize )
+	{
+		float radiusSquared = dot( vExtents, vExtents );
+		if ( all( vSizePlane.xyz == 0.0 ) )
+			bKept = bKept && radiusSquared >= -vSizePlane.w;
+		else
+		{
+			float limit = dot( vSizePlane.xyz, vCenter ) + vSizePlane.w - dot( vExtents, abs( vSizePlane.xyz ) );
+			bKept = bKept && !( limit > 0.0 && radiusSquared < limit * limit );
+		}
+	}
 	return bKept;
 }
 
@@ -279,7 +277,7 @@ uint LevelDraw( uint nLodTable, uint nDrawRecord, uint nLevel, out uint2 vRange 
 // clear in the bits at bindless slot vViewFlags.z) is left for the second phase, as a 64-byte candidate at byte offset
 // vViewFlags.w (group count, 1, 1, count, occluded; then from byte 32 the candidates, 256 a group). bMeshlets: the view's
 // prepass would list it for the meshlet pass (a view that culls meshlets, with meshlet runs at bindless slot nMeshletRuns)
-bool HiZDeferred( uint4 vViewFlags, uint4 vVisibility, float3 vCenter, float3 vExtents, uint nTransform, uint nDrawRecord, uint3 vDraw, uint nVertexBase, uint nFragment, uint nRun, bool bMeshletView, uint nMeshletRuns )
+bool HiZDeferred( uint4 vViewFlags, uint4 vVisibility, float3 vCenter, float3 vExtents, uint nTransform, uint nDrawRecord, uint3 vDraw, uint nVertexBase, uint nFragment, uint nRun, bool bMeshletView, uint nMeshletRuns, uint nSeenAt )
 {
 	if ( ( vViewFlags.x & 8 ) == 0 || ( vVisibility.z & 7 ) != 1 || ( vVisibility.z & BatchNoHiZ ) != 0 || nFragment == None || nVertexBase == None )
 		return false;
@@ -310,7 +308,8 @@ bool HiZDeferred( uint4 vViewFlags, uint4 vVisibility, float3 vCenter, float3 vE
 	g_Frame.Store( nEntry + HiZCandidate_Fragment, nFragment );
 	g_Frame.Store( nEntry + HiZCandidate_Run, nRun );
 	g_Frame.Store( nEntry + HiZCandidate_CompactRun, vVisibility.y );
-	g_Frame.Store( nEntry + HiZCandidate_Meshlets, bMeshlets ? 1u : 0u );
+	// The remaining bits hold the four-byte-aligned stats flag address, or zero where the view doesn't count.
+	g_Frame.Store( nEntry + HiZCandidate_Meshlets, nSeenAt | ( bMeshlets ? 1u : 0u ) );
 	return true;
 }
 

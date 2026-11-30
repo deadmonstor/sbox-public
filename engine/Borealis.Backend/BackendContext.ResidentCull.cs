@@ -33,11 +33,6 @@ internal sealed partial class BackendContext
 		/// </summary>
 		public bool FromPrepass;
 
-		/// <summary>
-		/// A prepass whose culling stamps its fragments for its forward pass to read: not where forward lists from its plan's
-		/// records (a forward pass that culls its own without stamps draws its fragments whole).
-		/// </summary>
-		public bool WritesStamps;
 		public int Taken;
 
 		/// <summary>A prepass culled in two phases (<see cref="BackendDevice.HiZOcclusion"/>): its region has a Hi-Z tail.</summary>
@@ -50,9 +45,12 @@ internal sealed partial class BackendContext
 	readonly HashSet<uint> residentIds = new();
 	readonly List<ResidentAssignment> residentWork = new();
 	readonly List<GpuDrivenPlan> residentItems = new();
-	readonly List<ResidentAssignment> residentOrdered = new();
+	readonly Dictionary<int, GpuDrivenPlan> residentIdsByView = new();
 	readonly List<List<ResidentAssignment>> residentGroups = new();
+	readonly List<(long Bytes, long Entries, long Squeezes)> residentGroupLoads = new();
+	long MaxResidentDispatchGroups => Math.Min( (int.MaxValue - 63) / 64, (long)device.CullRowGroups * Gpu.Capabilities.MaxComputeGroups.Y );
 	readonly List<GpuDrivenPlan> residentExpands = new();
+	readonly HashSet<GpuDrivenPlan> residentExpandSet = new();
 	readonly HashSet<BufferHandle> residentStamps = new();
 	ShaderAttributes residentAttributes;
 	byte[] residentConstants;
@@ -72,21 +70,24 @@ internal sealed partial class BackendContext
 	/// record a word per batch is cleared for the cull to set where the batch has a survivor (<see cref="SeenBytes"/>), so
 	/// that its stats count each batch once; the multi-draws follow.
 	/// </summary>
-	static (int Bytes, int Runs, int Listed, int Instances, int FragmentWords, int Commands, int HiZ, int HiZFirstSlot) ResidentRegion( GpuDrivenPlan plan, bool ids, bool lists, bool hiz = false )
+	static (int Bytes, int Runs, int Listed, int Instances, int FragmentWords, int Commands, int HiZ, int HiZFirstSlot, int HiZCommandShift) ResidentRegion( GpuDrivenPlan plan, bool ids, bool lists, bool hiz = false, bool keepCommands = false, long limit = int.MaxValue )
 	{
-		var fragments = plan.Fragments;
-		var slots = plan.Written + plan.CompactUsed;
+		long fragments = plan.Fragments;
+		var slots = plan.Written + (long)plan.CompactUsed;
 		var hizFirstSlot = hiz ? slots : 0;
 		slots += hizFirstSlot;
-		var runs = CullViewBytes + SeenBytes( plan );
-		var listed = (runs + plan.Runs.Length * MultiDraw.Size + 15) & ~15;
+		var runs = CullViewBytes + ((plan.Batches * 4L + 15) & ~15L);
+		var runBytes = plan.Runs.Length * (long)MultiDraw.Size;
+		var listed = (runs + runBytes + 15) & ~15L;
 		var instances = listed + (lists ? ListedArguments.Size + fragments * ListedFragment.Size : 0);
 		var fragmentWords = instances + slots * GpuDrivenTables.InstanceStride;
 		var commands = (fragmentWords + (ids ? slots * 4 : 0) + 15) & ~15;
-		var bytes = (commands + slots * GpuDrivenTables.CommandStride + 15) & ~15;
+		var hizCommandShift = keepCommands ? 0 : hizFirstSlot * GpuDrivenTables.CommandStride;
+		var bytes = (commands + slots * GpuDrivenTables.CommandStride - hizCommandShift + 15) & ~15;
 		var tail = hiz ? bytes : 0;
-		if ( hiz ) bytes += HiZTailBytes( plan.Runs.Length * MultiDraw.Size, fragments );
-		return (bytes, runs, listed, instances, fragmentWords, commands, tail, hizFirstSlot);
+		if ( hiz ) bytes += ((runBytes + 15) & ~15L) + ListedArguments.Size + HiZCandidates.Size + fragments * HiZCandidate.Size;
+		if ( bytes > limit ) return default;
+		return ((int)bytes, (int)runs, (int)listed, (int)instances, (int)fragmentWords, (int)commands, (int)tail, (int)hizFirstSlot, (int)hizCommandShift);
 	}
 
 	/// <summary>
@@ -178,11 +179,6 @@ internal sealed partial class BackendContext
 		return (slice >= 0 ? 3u | (uint)slice << 8 : 1u, scale);
 	}
 
-	/// <summary>
-	/// In setup, after every view has prepared: cull each view's resident plans its calls drew last frame, in one dispatch,
-	/// for the calls to draw from. A forward pass that compacts lists what its prepass draws ids for, from its plan's records;
-	/// one whose records don't name its prepass's plan reads the stamps its prepass's culling wrote, in a second dispatch.
-	/// </summary>
 	/// <summary>The bindless slot of a view's receiver masks' buffer (<c>GpuDrivenCull.ReceiverMasks</c>), or -1 for none.</summary>
 	int ReceiverMaskSlot( in GpuDrivenCull cull ) => cull.Shadow && cull.ReceiverMasks is { Resource: BackendBuffer { Live: true } buffer } ? Gpu.BindlessIndex( buffer.Handle ) : -1;
 
@@ -219,12 +215,12 @@ internal sealed partial class BackendContext
 			if ( levels.IsValid ) ResidentBufferReady( list, levels, compute, shaderReadWrite );
 			if ( stats.IsValid ) ResidentBufferReady( list, stats, compute, shaderReadWrite );
 			cull.Constants.CopyTo( residentConstants, 0 );
-			DispatchResidentShader( cull.Shader, cull.Buffer, default, cull.Entries, cull.LodFade );
+			DispatchResidentShader( cull.Shader, cull.Buffer, cull.Entries, cull.LodFade );
 			if ( cull.SqueezeRuns > 0 )
 			{
 				ResidentBufferReady( list, cull.Buffer, compute, shaderReadWrite );
 				MemoryMarshal.Write( residentConstants, new ResidentCullConstants { Squeeze = cull.SqueezeAt, SqueezeRuns = (uint)cull.SqueezeRuns, Merge = 1 } );
-				DispatchResidentShader( cull.Shader, cull.Buffer, default, cull.SqueezeRuns * 64, default );
+				DispatchResidentShader( cull.Shader, cull.Buffer, cull.SqueezeRuns * 64, default );
 			}
 
 			// What reads each region after it, as the setup's culls publish theirs (RegionReaders): the shadow views' draws, and with
@@ -271,6 +267,7 @@ internal sealed partial class BackendContext
 	{
 		residentDeferred.Clear();
 		if ( !GpuDriven || recording is null || !UsesPlans || !device.GpuDrivenResidentCull || device.ResidentCullShader is not { } shader ) return;
+		if ( !PrepareResidentShader( shader ) ) return;
 
 		var frame = device.GpuDrivenFrame;
 		var culls = device.ResidentCulls;
@@ -280,8 +277,11 @@ internal sealed partial class BackendContext
 		var r = recording;
 		CloseScope( flushClears: false );
 		residentExpands.Clear();
+		residentExpandSet.Clear();
 		residentWork.Clear();
 		residentFound.Clear();
+		residentIdsByView.Clear();
+		var tables = device.GpuDrivenTables;
 		for ( int v = 0; v < views.Length; v++ )
 		{
 			ref readonly var cull = ref views[v];
@@ -295,20 +295,23 @@ internal sealed partial class BackendContext
 			foreach ( var key in residentKeys )
 			{
 				if ( key.Filter != cull.Filter ) continue;
-				var plan = plans.Find( key, cull.PlanVersion, cull.PlanBatches, device.GpuDrivenTables );
-				if ( plan is null || plan.Fragments == 0 || plan.Runs.Length == 0 ) continue;
+				var plan = plans.Find( key, cull.PlanVersion, cull.PlanBatches, tables );
+				if ( plan is null || plan.Fragments == 0 || plan.Runs.Length == 0 || HasRingingMaterials( plan, tables ) ) continue;
+				var regionLimit = tables.MaxRawBytes - plan.Runs.Length * 8L - ResidentItemBytes - ResidentViewBytes - 16;
+				if ( ResidentRegion( plan, key.Ids, key.Lists || key.Meshlets, hiz: key.Ids, keepCommands: Census, limit: regionLimit ).Bytes == 0 ) continue;
 
-				// The visibility-driven pass's state, cleared now rather than before the segments: the prepass's culling stamps it
+				// Clear the view's visibility state before recording any segments.
 				BackendDevice.VisibilityView visibility = null;
 				if ( key.Ids || key.Lists )
 				{
 					visibility = device.ExistingVisibility( cull.View );
 					if ( visibility is null ) continue;
 					BeginGpuDrivenView( cull.View );
-					if ( visibility.ClearedFrame != frame ) continue;
+					if ( !VisibilityReady( visibility ) ) continue;
 				}
 
 				residentFound.Add( (v, plan, key.Lists, visibility) );
+				if ( key.Ids && !key.Lists ) residentIdsByView.TryAdd( v, plan );
 			}
 		}
 
@@ -334,7 +337,6 @@ internal sealed partial class BackendContext
 			assignment.Stamps = visibility?.Stamps ?? default;
 			assignment.Lists = lists;
 			assignment.FromPrepass = prepass is not null && ReferenceEquals( prepass, PrepassOf( v ) );
-			assignment.WritesStamps = false;
 			if ( assignment.FromPrepass ) System.Threading.Interlocked.Increment( ref device.ResidentCullListsFromIds );
 			assignment.Fragments = plan.Fragments;
 			residentWork.Add( assignment );
@@ -342,54 +344,42 @@ internal sealed partial class BackendContext
 
 		// Not kept past the cull: it names views' visibility, which a context kept with its render system would hold on to
 		residentFound.Clear();
+		residentIdsByView.Clear();
 		residentPrepasses.Clear();
-
-		foreach ( var work in residentWork )
-		{
-			if ( work.Lists || !work.Plan.Key.Ids || work.Visibility is null ) continue;
-			work.WritesStamps = true;
-			foreach ( var other in residentWork )
-			{
-				if ( !other.Lists || !ReferenceEquals( other.View, work.View ) ) continue;
-				work.WritesStamps = !other.FromPrepass;
-				if ( work.WritesStamps ) break;
-			}
-		}
 
 		foreach ( var work in residentWork )
 			work.HiZ = !work.Lists && work.Plan.Key.Ids && HiZFor( views[work.ViewIndex], work.Visibility, work.Plan.Fragments );
 
 		if ( residentWork.Count == 0 ) return;
 
-		// Dispatches: those that read no stamps, then those that do (forward lists their prepass's culling stamped); each binds
-		// one view's stamps, and culls that touch none join whichever
+		// A dispatch binds its whole working region. Split it at the raw-byte and workgroup limits.
 		foreach ( var group in residentGroups ) group.Clear();
 		var groups = 0;
 		var deferredFrom = -1;
-		for ( int phase = 0; phase < 3; phase++ )
+		var groupLimit = MaxResidentDispatchGroups;
+		for ( int phase = 0; phase < 2; phase++ )
 		{
-			var phaseStart = groups;
-			if ( phase == 2 ) deferredFrom = groups;
+			var found = -1;
+			if ( phase == 1 ) deferredFrom = groups;
 			foreach ( var work in residentWork )
 			{
-				// Phase 2: sun shadow views culled by receiver masks, dispatched once the masks are made (DispatchDeferredResidentCulls)
-				var deferred = DefersResident( views[work.ViewIndex] );
-				if ( deferred != (phase == 2) ) continue;
-				if ( !deferred && (work.Lists && !work.FromPrepass) != (phase == 1) ) continue;
-				var found = -1;
-				for ( int g = phaseStart; g < groups && found < 0; g++ )
-				{
-					var other = GroupVisibility( residentGroups[g] );
-					var stamps = StampsOf( work );
-					if ( stamps is null || other is null || ReferenceEquals( other, stamps ) ) found = g;
-				}
-
-				if ( found < 0 )
+				if ( DefersResident( views[work.ViewIndex] ) != (phase == 1) ) continue;
+				var bytes = ResidentGroupBytes( work );
+				var entries = (work.Plan.Entries + 63L) & ~63L;
+				var squeezes = InstancesResidentDraws ? work.Plan.Runs.Length : 0;
+				var load = found < 0 ? (Bytes: 16L, Entries: 0L, Squeezes: 0L) : residentGroupLoads[found];
+				if ( found < 0 || load.Bytes + bytes > tables.MaxRawBytes || load.Entries + entries > groupLimit * 64 || load.Squeezes + squeezes > groupLimit )
 				{
 					found = groups++;
-					if ( residentGroups.Count < groups ) residentGroups.Add( new() );
+					if ( residentGroups.Count < groups )
+					{
+						residentGroups.Add( new() );
+						residentGroupLoads.Add( default );
+					}
+					load = (16, 0, 0);
 				}
 
+				residentGroupLoads[found] = (load.Bytes + bytes, load.Entries + entries, load.Squeezes + squeezes);
 				residentGroups[found].Add( work );
 			}
 		}
@@ -425,8 +415,6 @@ internal sealed partial class BackendContext
 		residentStamps.Clear();
 		foreach ( var work in residentWork )
 		{
-			if ( StampsOf( work ) is not null && work.Stamps.IsValid && residentStamps.Add( work.Stamps ) )
-				ResidentBufferReady( r.List, work.Stamps, compute, shaderReadWrite );
 			if ( work.HiZ )
 			{
 				var bits = work.Visibility.HiZVisible[work.Visibility.HiZCurrent ^ 1];
@@ -436,13 +424,7 @@ internal sealed partial class BackendContext
 
 		for ( int g = 0; g < groups; g++ )
 		{
-			if ( g > 0 && ReadsStamps( residentGroups[g][0] ) && !ReadsStamps( residentGroups[g - 1][0] ) )
-			{
-				// Publish the prepass stamps to forward's culls, along with any levels they keep.
-				PublishResidentStamps( r.List, MemoryAccess.ShaderRead );
-				if ( levels.IsValid ) ResidentBufferReady( r.List, levels, compute, shaderReadWrite );
-			}
-			DispatchResident( shader, residentGroups[g], views, frame, defer: deferredFrom >= 0 && g >= deferredFrom );
+			DispatchResident( shader, residentGroups[g], views, defer: deferredFrom >= 0 && g >= deferredFrom );
 		}
 
 		// The later lists read indirect arguments and instance records, not index data, from these regions.
@@ -450,10 +432,9 @@ internal sealed partial class BackendContext
 		{
 			var key = work.Plan.Key;
 			var (stages, access) = RegionReaders( key );
-			var bytes = ResidentRegion( work.Plan, key.Ids, work.Lists || key.Meshlets, work.HiZ ).Bytes;
+			var bytes = ResidentRegion( work.Plan, key.Ids, Listing( work ), work.HiZ, keepCommands: Census ).Bytes;
 			ResidentBufferReady( r.List, work.Region.Buffer, stages, access, work.Region.Offset, bytes );
 		}
-		PublishResidentStamps( r.List, shaderReadWrite );
 		if ( levels.IsValid ) ResidentBufferReady( r.List, levels, compute, shaderReadWrite );
 		if ( stats.IsValid ) ResidentBufferReady( r.List, stats, compute, shaderReadWrite );
 		r.List.Marker( "end Resident cull" );
@@ -492,16 +473,6 @@ internal sealed partial class BackendContext
 		} );
 	}
 
-	void PublishResidentStamps( CommandList list, MemoryAccess access )
-	{
-		residentStamps.Clear();
-		foreach ( var work in residentWork )
-		{
-			if ( work.WritesStamps && work.Stamps.IsValid && residentStamps.Add( work.Stamps ) )
-				ResidentBufferReady( list, work.Stamps, PipelineStage.ComputeShader, access );
-		}
-	}
-
 	/// <summary>
 	/// A plan's multi-draws' first command slots and zeroed counts, as a view's region holds them: a compacted one's slots
 	/// follow the plan's own fragments (<see cref="ResidentRun"/>).
@@ -525,56 +496,25 @@ internal sealed partial class BackendContext
 		return plan.Compacted[i] ? run with { Page = page, First = run.First - plan.CompactBase + plan.Written } : run;
 	}
 
-	static bool ReadsStamps( ResidentAssignment work ) => work.Lists && !work.FromPrepass;
-
 	/// <summary>The prepass plan this setup culls for view <paramref name="view"/> with ids, or null.</summary>
-	GpuDrivenPlan PrepassOf( int view )
-	{
-		foreach ( var (v, plan, lists, _) in residentFound )
-		{
-			if ( v == view && !lists && plan.Key.Ids ) return plan;
-		}
+	GpuDrivenPlan PrepassOf( int view ) => residentIdsByView.GetValueOrDefault( view );
 
-		return null;
-	}
 
-	/// <summary>The visibility whose stamps a cull writes or reads, or null for one that touches none.</summary>
-	static BackendDevice.VisibilityView StampsOf( ResidentAssignment work ) => work.WritesStamps || ReadsStamps( work ) ? work.Visibility : null;
-
-	/// <summary>The visibility whose stamps a group's dispatch binds.</summary>
-	static BackendDevice.VisibilityView GroupVisibility( List<ResidentAssignment> group )
-	{
-		foreach ( var work in group )
-		{
-			if ( StampsOf( work ) is { } stamps ) return stamps;
-		}
-
-		return null;
-	}
+	long ResidentGroupBytes( ResidentAssignment work )
+		=> ResidentRegion( work.Plan, work.Plan.Key.Ids, Listing( work ), work.HiZ, keepCommands: Census ).Bytes + work.Plan.Runs.Length * 8L + ResidentItemBytes + ResidentViewBytes;
 
 	/// <summary>One dispatch over a group's plans: the items, the views, and each view's region, in one allocation.</summary>
-	void DispatchResident( ShaderFile shader, List<ResidentAssignment> group, ReadOnlySpan<GpuDrivenCull> views, uint frame, bool defer = false )
+	void DispatchResident( ShaderFile shader, List<ResidentAssignment> group, ReadOnlySpan<GpuDrivenCull> views, bool defer = false )
 	{
 		var tables = device.GpuDrivenTables;
 
-		// Items by plan, in order of first appearance; a plan's views after one another
+		// One contiguous range of views per plan, without walking every view for every plan.
+		group.Sort( static ( a, b ) => a.Plan.RecordsSlot != b.Plan.RecordsSlot ? a.Plan.RecordsSlot.CompareTo( b.Plan.RecordsSlot ) : a.ViewIndex.CompareTo( b.ViewIndex ) );
 		residentItems.Clear();
 		foreach ( var work in group )
 		{
-			if ( !residentItems.Contains( work.Plan ) ) residentItems.Add( work.Plan );
+			if ( residentItems.Count == 0 || !ReferenceEquals( residentItems[^1], work.Plan ) ) residentItems.Add( work.Plan );
 		}
-
-		residentOrdered.Clear();
-		foreach ( var plan in residentItems )
-		{
-			foreach ( var work in group )
-			{
-				if ( ReferenceEquals( work.Plan, plan ) ) residentOrdered.Add( work );
-			}
-		}
-
-		group.Clear();
-		group.AddRange( residentOrdered );
 
 		// After the items and views: the multi-draws the squeeze pass runs over, a run record and commands offset each. A
 		// listing view's come last: later passes (forward's compaction, the meshlet pass) take slots in its multi-draws by
@@ -600,9 +540,9 @@ internal sealed partial class BackendContext
 		{
 			var ids = work.Plan.Key.Ids;
 			var listing = work.Lists || work.Plan.Key.Meshlets && (work.Visibility is not null || !ids);
-			var layout = ResidentRegion( work.Plan, ids, listing, work.HiZ );
+			var layout = ResidentRegion( work.Plan, ids, listing, work.HiZ, keepCommands: Census );
 			bytes += layout.Bytes;
-			stagedBytes += layout.Listed + (listing ? ListedArguments.Size : 0) - (deviceRegion ? SeenBytes( work.Plan ) : 0) + (work.HiZ ? HiZTailBytes( work.Plan.Runs.Length * MultiDraw.Size, 0 ) : 0);
+			stagedBytes += layout.Listed + (listing ? ListedArguments.Size : 0) + (work.HiZ ? HiZTailBytes( work.Plan.Runs.Length * MultiDraw.Size, 0 ) : 0);
 		}
 
 		var list = recording.List;
@@ -615,7 +555,6 @@ internal sealed partial class BackendContext
 		var squeezeTable = MemoryMarshal.Cast<byte, uint>( data.Slice( squeezeAt, squeezeRuns * 8 ) );
 		var squeezedNow = 0;
 		var squeezedLater = squeezeNow;
-		var visibility = GroupVisibility( group );
 
 		var at = headerBytes;
 		var stagedAt = headerBytes;
@@ -643,26 +582,24 @@ internal sealed partial class BackendContext
 			// shadow views' (it has no visibility)
 			var meshlets = plan.Key.Meshlets && (work.Visibility is not null || !ids);
 			var listing = work.Lists || meshlets;
-			var layout = ResidentRegion( plan, ids, listing, work.HiZ );
-			// Staged for a device region without the survivor flags (the GPU clears those), so what follows them sits earlier
-			var shift = deviceRegion ? SeenBytes( plan ) : 0;
-			var inputBytes = layout.Listed + (listing ? ListedArguments.Size : 0) - shift;
+			var layout = ResidentRegion( plan, ids, listing, work.HiZ, keepCommands: Census );
+			var inputBytes = layout.Listed + (listing ? ListedArguments.Size : 0);
 			var region = deviceRegion ? data.Slice( stagedAt, inputBytes ) : data.Slice( at, layout.Bytes );
 			var (compacted, compacted16) = meshlets ? MeshletCompacted( work.Visibility ) : work.Visibility is { } own ? (own.Compacted, default) : default;
 			var regionOffset = offset + at;
 
 			var runWords = plan.ResidentRunWords ??= ResidentRunWords( plan );
-			runWords.CopyTo( MemoryMarshal.Cast<byte, uint>( region.Slice( layout.Runs - shift, runWords.Length * 4 ) ) );
+			runWords.CopyTo( MemoryMarshal.Cast<byte, uint>( region.Slice( layout.Runs, runWords.Length * 4 ) ) );
 			// A device region stages the Hi-Z tail's arguments after the rest of the view's input
 			var hizHeadBytes = work.HiZ ? HiZTailBytes( plan.Runs.Length * MultiDraw.Size, 0 ) : 0;
 			var hizRuns = MemoryMarshal.Cast<uint, MultiDraw>( runWords.AsSpan() );
 			var hiz = !work.HiZ ? default : deviceRegion ? WriteHiZTail( data.Slice( stagedAt + inputBytes, hizHeadBytes ), 0, hizRuns, layout.HiZFirstSlot, layout.HiZ ) : WriteHiZTail( region, layout.HiZ, hizRuns, layout.HiZFirstSlot );
 			WriteCullView( views[work.ViewIndex], region, plan.Key.NoColor, work.HiZ ? HiZBitsSlot( work.Visibility ) : uint.MaxValue, work.HiZ ? (uint)(regionOffset + hiz.Candidates) : 0, receivers: defer );
-			if ( !deviceRegion ) region.Slice( CullViewBytes, SeenBytes( plan ) ).Clear();
+			if ( CountsOnDevice( views[work.ViewIndex] ) ) region.Slice( CullViewBytes, SeenBytes( plan ) ).Clear();
 
 			if ( listing )
 			{
-				MemoryMarshal.Write( region.Slice( layout.Listed - shift, ListedArguments.Size ), new ListedArguments { GroupsX = 0, GroupsY = 1, GroupsZ = 1, Entries = 0 } );
+				MemoryMarshal.Write( region.Slice( layout.Listed, ListedArguments.Size ), new ListedArguments { GroupsX = 0, GroupsY = 1, GroupsZ = 1, Entries = 0 } );
 			}
 
 			var firstInstance = (uint)((regionOffset + layout.Instances) / GpuDrivenTables.InstanceStride);
@@ -684,7 +621,7 @@ internal sealed partial class BackendContext
 			else squeezedNow += squeezeCount;
 
 			work.Region = new CulledRegion( buffer, slot, regionOffset, layout.Runs, layout.Listed, layout.Instances, layout.FragmentWords, layout.Commands, firstInstance, listing ? compacted : default, meshlets ? compacted16 : default, hiz.Runs2, hiz.Listed2, hiz.Candidates, layout.HiZFirstSlot,
-				listing ? offset + squeezeAt + squeezeFirst * 8 : 0, listing ? squeezeCount : 0 );
+				listing ? offset + squeezeAt + squeezeFirst * 8 : 0, listing ? squeezeCount : 0, layout.HiZCommandShift );
 			viewRecords[w] = new ResidentCullView
 			{
 				View = (uint)regionOffset,
@@ -694,15 +631,11 @@ internal sealed partial class BackendContext
 				FirstInstance = firstInstance,
 				FragmentWords = (uint)(regionOffset + layout.FragmentWords) - firstInstance * 4,
 				Listed = listing ? (uint)(regionOffset + layout.Listed) : 0,
-				Flags = (work.FromPrepass ? 1u : 0u) | (work.WritesStamps ? 2u : 0u) | (meshlets ? 4u : 0u),
+				Flags = (work.FromPrepass ? 1u : 0u) | (meshlets ? 4u : 0u),
 			};
 			if ( deviceRegion )
 			{
-				list.CopyBuffer( upload.Buffer, upload.Offset + stagedAt, buffer, regionOffset, CullViewBytes );
-				list.CopyBuffer( upload.Buffer, upload.Offset + stagedAt + CullViewBytes, buffer, regionOffset + layout.Runs, inputBytes - CullViewBytes );
-
-				// Only views that count read the flags
-				if ( CountsOnDevice( views[work.ViewIndex] ) ) list.FillBuffer( buffer, 0, regionOffset + CullViewBytes, SeenBytes( plan ) );
+				list.CopyBuffer( upload.Buffer, upload.Offset + stagedAt, buffer, regionOffset, inputBytes );
 				if ( work.HiZ ) list.CopyBuffer( upload.Buffer, upload.Offset + stagedAt + inputBytes, buffer, regionOffset + layout.HiZ, hizHeadBytes );
 				stagedAt += inputBytes + hizHeadBytes;
 			}
@@ -721,7 +654,6 @@ internal sealed partial class BackendContext
 			Entries = entries,
 			Fragments = (uint)tables.FragmentSlot,
 			Draws = (uint)slots.Draws,
-			Frame = frame,
 			FrameSlot = (uint)slot,
 			MeshletRuns = device.MeshletStore is { } store ? (uint)store.RunSlotCovering( tables.DrawRecords ) : uint.MaxValue,
 			LodTable = lodTable.Slot >= 0 ? (uint)lodTable.Slot : uint.MaxValue,
@@ -750,20 +682,20 @@ internal sealed partial class BackendContext
 			foreach ( var work in group )
 			{
 				var key = work.Plan.Key;
-				var regionBytes = ResidentRegion( work.Plan, key.Ids, work.Lists || key.Meshlets, work.HiZ ).Bytes;
+				var regionBytes = ResidentRegion( work.Plan, key.Ids, Listing( work ), work.HiZ, keepCommands: Census ).Bytes;
 				var (stages, access) = RegionReaders( key );
 				later.Regions.Add( (work.Region.Buffer, work.Region.Offset, regionBytes, stages, access) );
 			}
 			return;
 		}
 
-		DispatchResidentShader( shader, buffer, visibility?.Stamps ?? default, (int)entries, fades.States );
+		DispatchResidentShader( shader, buffer, (int)entries, fades.States );
 		if ( squeezeNow == 0 ) return;
 
 		// The empty commands the cull's instanced draws left, squeezed out of their multi-draws before anything draws them
 		ResidentBufferReady( list, buffer, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
 		MemoryMarshal.Write( residentConstants, new ResidentCullConstants { Squeeze = (uint)(offset + squeezeAt), SqueezeRuns = (uint)squeezeNow, Merge = 1 } );
-		DispatchResidentShader( shader, buffer, default, squeezeNow * 64, default );
+		DispatchResidentShader( shader, buffer, squeezeNow * 64, default );
 	}
 
 	/// <summary>
@@ -778,7 +710,7 @@ internal sealed partial class BackendContext
 		ResidentBufferReady( recording.List, region.Buffer, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
 		residentConstants ??= new byte[Marshal.SizeOf<ResidentCullConstants>()];
 		MemoryMarshal.Write( residentConstants, new ResidentCullConstants { Squeeze = (uint)region.SqueezeAt, SqueezeRuns = (uint)region.SqueezeRuns, Merge = 1 } );
-		DispatchResidentShader( shader, region.Buffer, default, region.SqueezeRuns * 64, default );
+		DispatchResidentShader( shader, region.Buffer, region.SqueezeRuns * 64, default );
 	}
 
 	/// <summary>Whether the cull lists a view's entries for a later pass (forward's compaction, the meshlet pass).</summary>
@@ -822,12 +754,10 @@ internal sealed partial class BackendContext
 			ExpandMap = (uint)plan.EntryMap,
 			ExpandHeaders = (uint)plan.Headers,
 		} );
-		DispatchResidentShader( shader, plan.Records, default, plan.Entries, default );
-		plan.EntryRecordsWritten = true;
+		plan.EntryRecordsWritten = DispatchResidentShader( shader, plan.Records, plan.Entries, default );
 	}
 
 	const string FrameAttribute = "BorealisCullFrame";
-	const string StampsAttribute = "BorealisCullStamps";
 	const string LevelsAttribute = "BorealisCullLevels";
 	const string StatsAttribute = "BorealisCullStats";
 	internal const string LodFadeAttribute = "BorealisLodFade";
@@ -837,46 +767,50 @@ internal sealed partial class BackendContext
 	PipelineHandle residentPipeline;
 	bool residentGeneric;
 
+	bool PrepareResidentShader( ShaderFile shader )
+	{
+		var variant = ReadyCompute( shader );
+		if ( variant is null ) return false;
+		if ( ReferenceEquals( residentVariant, variant ) && (residentGeneric || residentPipeline.IsValid) ) return true;
+
+		cullDrawer ??= new ShaderDrawer( device );
+		residentShader = shader;
+		residentVariant = variant;
+		residentGeneric = System.Linq.Enumerable.Any( variant.Resources, r => r.Kind == ShaderResourceKind.MaterialConstants );
+		residentPipeline = residentGeneric ? default : cullDrawer.ReflectedComputePipeline( variant );
+		if ( residentPipeline.IsValid ) HandFilledConstants.CheckSize( variant.Compute, ConstantsAttribute, Marshal.SizeOf<ResidentCullConstants>() );
+		return residentGeneric || residentPipeline.IsValid;
+	}
+
 	/// <summary>
 	/// One dispatch of the resident cull's shader over <paramref name="threads"/> threads: its pipeline made once, and its
-	/// transient set filled straight from the frame's region, the stamps (a placeholder for none) and <see cref="residentConstants"/>,
+	/// transient set filled straight from the frame's region and <see cref="residentConstants"/>,
 	/// without the generic binding's attribute lookups (which a variant with material constants still takes).
 	/// </summary>
-	void DispatchResidentShader( ShaderFile shader, BufferHandle frameBuffer, BufferHandle stamps, int threads, BufferHandle lodFade )
+	bool DispatchResidentShader( ShaderFile shader, BufferHandle frameBuffer, int threads, BufferHandle lodFade )
 	{
+		// Setup and any deferred work it publishes use the same selected variant.
+		if ( (!ReferenceEquals( residentShader, shader ) || !residentGeneric && !residentPipeline.IsValid) && !PrepareResidentShader( shader ) ) return false;
+
 		// Its groups in rows within the device's dispatch limits, a row's width in the constants
 		var rowGroups = device.CullRowGroups;
 		var groups = (threads + 63) / 64;
 		var (columns, rows) = (Math.Min( groups, rowGroups ), (groups + rowGroups - 1) / rowGroups);
 		MemoryMarshal.AsRef<ResidentCullConstants>( residentConstants.AsSpan() ).RowGroups = (uint)rowGroups;
 
-		cullDrawer ??= new ShaderDrawer( device );
 		residentAttributes ??= new ShaderAttributes();
 		var levels = device.LodStore?.State ?? default;
 		var stats = device.CullStats?.Buffer ?? default;
-		if ( !ReferenceEquals( residentShader, shader ) )
-		{
-			residentShader = shader;
-			residentVariant = cullDrawer.Variant( shader, residentAttributes );
-			residentPipeline = residentVariant?.Compute?.Bytecode is null ? default : cullDrawer.ReflectedComputePipeline( residentVariant );
-			residentGeneric = residentVariant is not null && System.Linq.Enumerable.Any( residentVariant.Resources, r => r.Kind == ShaderResourceKind.MaterialConstants );
-			if ( residentPipeline.IsValid ) HandFilledConstants.CheckSize( residentVariant.Compute, ConstantsAttribute, residentConstants.Length );
-		}
-
 		if ( residentGeneric )
 		{
 			residentAttributes.Clear();
 			residentAttributes.Set( FrameAttribute, frameBuffer );
-			if ( stamps.IsValid ) residentAttributes.Set( StampsAttribute, stamps );
 			if ( levels.IsValid ) residentAttributes.Set( LevelsAttribute, levels );
 			if ( stats.IsValid ) residentAttributes.Set( StatsAttribute, stats );
 			if ( lodFade.IsValid ) residentAttributes.Set( LodFadeAttribute, lodFade );
 			residentAttributes.SetData( ConstantsAttribute, residentConstants );
-			cullDrawer.Dispatch( recording.List, shader, residentAttributes, columns * 64, rows, 1 );
-			return;
+			return cullDrawer.Dispatch( recording.List, residentVariant, residentAttributes, columns * 64, rows, 1 );
 		}
-
-		if ( !residentPipeline.IsValid ) return;
 
 		var variant = residentVariant;
 		var resources = variant.Resources;
@@ -904,7 +838,6 @@ internal sealed partial class BackendContext
 					bindings[count++] = Binding.Uniform( resource.Binding, allocation.Buffer, allocation.Offset, size );
 				}
 				else if ( resource.Kind == ShaderResourceKind.Buffer && name == FrameAttribute ) bindings[count++] = Binding.Storage( resource.Binding, frameBuffer );
-				else if ( resource.Kind == ShaderResourceKind.Buffer && name == StampsAttribute && stamps.IsValid ) bindings[count++] = Binding.Storage( resource.Binding, stamps );
 				else if ( resource.Kind == ShaderResourceKind.Buffer && name == LevelsAttribute && levels.IsValid ) bindings[count++] = Binding.Storage( resource.Binding, levels );
 				else if ( resource.Kind == ShaderResourceKind.Buffer && name == StatsAttribute && stats.IsValid ) bindings[count++] = Binding.Storage( resource.Binding, stats );
 				else if ( resource.Kind == ShaderResourceKind.Buffer && name == LodFadeAttribute && lodFade.IsValid ) bindings[count++] = Binding.Storage( resource.Binding, lodFade );
@@ -915,6 +848,7 @@ internal sealed partial class BackendContext
 		}
 
 		list.Dispatch( columns, rows, 1 );
+		return true;
 	}
 
 	/// <summary>
@@ -924,15 +858,16 @@ internal sealed partial class BackendContext
 	/// </summary>
 	bool PlanRecords( GpuDrivenPlan plan, GpuDrivenPlan prepass )
 	{
+		var groupLimit = MaxResidentDispatchGroups;
+		if ( (InstancesResidentDraws && plan.Runs.Length > groupLimit) || plan.Entries > groupLimit * 64 ) return false;
+
 		// Written again for a forward plan whose view's prepass now draws with another plan (the old buffer is let go)
 		if ( plan.Records.IsValid && !(plan.Key.Lists && prepass is not null && !ReferenceEquals( plan.IdsFrom, prepass )) )
 		{
 			// Copied by a setup that then culled nothing: its entry records are still to write
-			if ( !plan.EntryRecordsWritten && !residentExpands.Contains( plan ) ) residentExpands.Add( plan );
+			if ( !plan.EntryRecordsWritten && residentExpandSet.Add( plan ) ) residentExpands.Add( plan );
 			return true;
 		}
-
-		if ( plan.Records.IsValid ) device.ResidentCulls.Release( plan.Records, Gpu );
 
 		// The prepass's batches that draw ids, by their first visibility fragment: forward's batch of the same owner, LOD and
 		// draw has the same, and lists its fragments the prepass keeps, which the prepass keeps as forward does
@@ -944,27 +879,27 @@ internal sealed partial class BackendContext
 			{
 				if ( (batch.Flags & 1) != 0 && batch.FirstVisibility != GpuDrivenTables.NoVisibility ) residentIds.Add( batch.FirstVisibility );
 			}
-
-			plan.IdsFrom = prepass;
 		}
 
 		var records = plan.BatchRecords;
 		var batches = records.Length / (CullBatchBytes / 4);
-		var entries = 0;
-		foreach ( var batch in MemoryMarshal.Cast<uint, BatchRecord>( records.AsSpan() ) ) entries += (int)batch.Count;
-		if ( entries == 0 ) return false;
+		long entryCount = 0;
+		foreach ( var batch in MemoryMarshal.Cast<uint, BatchRecord>( records.AsSpan() ) ) entryCount += batch.Count;
+		if ( entryCount == 0 ) return false;
+		if ( entryCount > groupLimit * 64 ) return false;
 
-		var mapOffset = records.Length * 4;
-		var movedOffset = mapOffset + entries * Marshal.SizeOf<ResidentCullEntry>();
-		var entryRecordsOffset = (movedOffset + (plan.Moved?.Length ?? 0) * 4 + 15) & ~15;
-		// The bounds of each group of 64 entries follow the entry records (the expand dispatch writes them; the culls find them
-		// from the entry count), then the batch headers
-		var headersOffset = entryRecordsOffset + entries * Marshal.SizeOf<ResidentCullEntryRecord>() + (entries + 63) / 64 * ResidentGroupBoundsBytes;
-		var bytes = headersOffset + batches * ResidentHeaderBytes;
+		var mapAt = records.LongLength * 4;
+		var movedAt = mapAt + entryCount * ResidentCullEntry.Size;
+		var recordsAt = (movedAt + (plan.Moved?.Length ?? 0) * 4L + 15) & ~15L;
+		var headersAt = recordsAt + entryCount * ResidentCullEntryRecord.Size + (entryCount + 63) / 64 * ResidentGroupBoundsBytes;
+		var bytes = headersAt + batches * (long)ResidentHeaderBytes;
+		var tables = device.GpuDrivenTables;
+		if ( bytes > tables.MaxRawBytes ) return false;
+
+		var (entries, mapOffset, movedOffset, entryRecordsOffset, headersOffset) = ((int)entryCount, (int)mapAt, (int)movedAt, (int)recordsAt, (int)headersAt);
 		var copied = entryRecordsOffset;
-		// Written into the frame's chunk and copied into video memory, before this setup's dispatches
-		var buffer = Gpu.CreateBuffer( new BufferInfo { Size = bytes, Usage = BufferUsage.Storage | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Borealis resident plan" } );
-		var (staging, _, stagingOffset) = device.GpuDrivenTables.Allocate( copied );
+		// Written into the frame's chunk and copied into video memory, before this setup's dispatches.
+		var (staging, _, stagingOffset) = tables.Allocate( copied );
 		var data = Gpu.Map( staging ).Slice( (int)stagingOffset, copied );
 		MemoryMarshal.AsBytes( records.AsSpan() ).CopyTo( data );
 
@@ -988,14 +923,17 @@ internal sealed partial class BackendContext
 			for ( uint e = 0; e < batch.Count; e++ ) map[at++] = new ResidentCullEntry { Batch = (uint)b | ids, Element = e };
 		}
 
+		var (buffer, slot) = tables.CreateRaw( new BufferInfo { Size = bytes, Usage = BufferUsage.Storage | BufferUsage.CopyDestination, Memory = MemoryLocation.Device, Name = "Borealis resident plan" } );
 		recording.List.CopyBuffer( staging, stagingOffset, buffer, 0, copied );
-		plan.RecordsSlot = Gpu.BindlessIndex( buffer );
+		if ( plan.Records.IsValid ) device.ResidentCulls.Release( plan.Records, Gpu );
+		plan.IdsFrom = plan.Key.Lists ? prepass : null;
+		plan.RecordsSlot = slot;
 		plan.Entries = entries;
 		plan.EntryMap = mapOffset;
 		plan.EntryRecords = entryRecordsOffset;
 		plan.Headers = headersOffset;
 		plan.EntryRecordsWritten = false;
-		residentExpands.Add( plan );
+		if ( residentExpandSet.Add( plan ) ) residentExpands.Add( plan );
 		plan.Records = buffer;
 		device.ResidentCulls.Own( plan, buffer );
 		return true;
@@ -1034,7 +972,9 @@ internal sealed partial class BackendContext
 
 			// A prepass whose own batches follow: their call marks these ids with its own
 			markLater = ids && prefix < batches.Length && device.MergedMarks;
-			DrawCulledRegion( cull, assignment.Region, 0, compact, shaders, visibility, ids, lists, meshlets, depth, samples, depthBias, slopeScaledDepthBias, resolver, assignment.Fragments, dispatch: false );
+			var prepassStamp = ids ? (uint)plan.RecordsSlot + 1 : 0;
+			var expectedPrepass = !lists ? 0u : assignment.FromPrepass && plan.IdsFrom is { Records.IsValid: true } prepass ? (uint)prepass.RecordsSlot + 1 : uint.MaxValue;
+			DrawCulledRegion( cull, assignment.Region, 0, compact, shaders, visibility, ids, lists, meshlets, depth, samples, depthBias, slopeScaledDepthBias, resolver, assignment.Fragments, dispatch: false, prepassStamp, expectedPrepass );
 			plan.Drawn.AsSpan().CopyTo( drawn );
 			TimeGpuDriven( start, drawn[..prefix], assignment.Fragments );
 		}

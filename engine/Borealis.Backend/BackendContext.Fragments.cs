@@ -1,5 +1,6 @@
 using Borealis.Culling;
 using Borealis.Gpu;
+using System.Runtime.InteropServices;
 
 namespace Borealis.Backend;
 
@@ -9,8 +10,9 @@ namespace Borealis.Backend;
 /// <see cref="CountBuffer"/>, the GPU says how many of the <see cref="Count"/> to draw; with <see cref="InstanceIds"/>,
 /// instance ids come from there rather than the context's. <see cref="BaseVertexInBuffer"/>: the arguments' base vertex is
 /// 0 (the culler's), so the draw's own goes in the vertex buffer's offset.
+/// A transient stream can instead supply the vertex buffer and byte offset directly.
 /// </summary>
-internal readonly record struct IndirectDraws( BufferHandle Arguments, long Offset, int Count, BackendBuffer InstanceIds = null, BufferHandle CountBuffer = default, long CountOffset = 0, bool BaseVertexInBuffer = false )
+internal readonly record struct IndirectDraws( BufferHandle Arguments, long Offset, int Count, BackendBuffer InstanceIds = null, BufferHandle CountBuffer = default, long CountOffset = 0, bool BaseVertexInBuffer = false, BufferHandle InstanceBuffer = default, long InstanceOffset = 0 )
 {
 	/// <summary>Bytes between one draw's arguments and the next (<c>VkDrawIndexedIndirectCommand</c>).</summary>
 	public static readonly int Stride = System.Runtime.CompilerServices.Unsafe.SizeOf<GpuBuffer.IndirectDrawIndexedArguments>();
@@ -32,6 +34,28 @@ internal sealed partial class BackendContext
 		device.AskTextures( material, textureSize );
 		var indirect = new IndirectDraws( arguments.Handle, (long)firstArg * IndirectDraws.Stride, count );
 		return Draw( material, shaderMode, mesh, draw, firstInstance, 1, depthBias, slopeScaledDepthBias, stripPixelShader, false, indirect );
+	}
+
+	internal override bool DrawModelSlots( GpuMaterial material, StringToken mode, RenderMesh mesh, in RenderMesh.Draw draw, ReadOnlySpan<uint> slots, int depthBias, float slopeBias, bool stripPixelShader, int textureSize )
+	{
+		if ( recording is null || slots.IsEmpty ) return false;
+		var bytes = MemoryMarshal.AsBytes( slots );
+		var upload = List.AllocateUpload( bytes.Length, 16 );
+		bytes.CopyTo( upload.Data );
+		device.AskTextures( material, textureSize );
+		var streams = new IndirectDraws( default, 0, 0, InstanceBuffer: upload.Buffer, InstanceOffset: upload.Offset );
+		return Draw( material, mode, mesh, draw, 0, slots.Length, depthBias, slopeBias, stripPixelShader, false, streams );
+	}
+
+	internal override bool DrawModelFragmentArgs( GpuMaterial material, StringToken mode, RenderMesh mesh, in RenderMesh.Draw draw, int firstInstance, ReadOnlySpan<GpuBuffer.IndirectDrawIndexedArguments> args, int depthBias, float slopeBias, bool stripPixelShader, int textureSize )
+	{
+		if ( recording is null || args.IsEmpty ) return false;
+		var bytes = MemoryMarshal.AsBytes( args );
+		var upload = List.AllocateUpload( bytes.Length, 16 );
+		bytes.CopyTo( upload.Data );
+		device.AskTextures( material, textureSize );
+		var indirect = new IndirectDraws( upload.Buffer, upload.Offset, args.Length );
+		return Draw( material, mode, mesh, draw, firstInstance, 1, depthBias, slopeBias, stripPixelShader, false, indirect );
 	}
 
 	/// <summary>
@@ -70,7 +94,8 @@ internal sealed partial class BackendContext
 		// Diagnostics only: a name a draw, with its counts
 		if ( BackendDevice.DrawMarkers ) list.Marker( $"{BackendDevice.DrawMarkerName( what )} indices {draw.IndexCount} from {draw.StartIndex}, instances {instances}, indirect {indirect.Count}, vertex buffer {device.Gpu.SizeOf( geometry.Vertices )}B stride {geometry.Layout?.Stride} from {geometry.VertexOffset}, base {geometry.BaseVertex}, index buffer {device.Gpu.SizeOf( geometry.Indices )}B from {geometry.IndexOffset} {geometry.IndexFormat}" );
 		list.SetVertexBuffer( 0, geometry.Vertices, geometry.VertexOffset + (indirect.BaseVertexInBuffer ? (long)geometry.BaseVertex * geometry.Layout.Stride : 0) );
-		list.SetVertexBuffer( 1, instanceIds.Handle, firstInstance * 4L );
+		if ( indirect.InstanceBuffer.IsValid ) list.SetVertexBuffer( 1, indirect.InstanceBuffer, indirect.InstanceOffset );
+		else list.SetVertexBuffer( 1, instanceIds.Handle, firstInstance * 4L );
 		list.SetVertexBuffer( 2, device.Defaults.VertexDefaults );
 		BindVertexIds( list );
 		list.SetIndexBuffer( geometry.Indices, geometry.IndexFormat, geometry.IndexOffset );
