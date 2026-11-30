@@ -109,14 +109,20 @@ public sealed class MapEntity
 		return rounded.ToString( decimals == 0 ? "0" : "0." + new string( '#', decimals ), System.Globalization.CultureInfo.InvariantCulture );
 	}
 
+	static readonly uint ClassKey = Hash( "classname" ), OriginKey = Hash( "origin" ), AnglesKey = Hash( "angles" );
+
 	/// <summary>Its class, <c>light_spot</c>.</summary>
-	public string ClassName => String( "classname" );
+	public string ClassName => StringValue( this[ClassKey], null );
 
 	/// <summary>A key's value, or null.</summary>
-	public object this[string key] => values.TryGetValue( Hash( key ), out var value ) ? value : null;
+	public object this[string key] => this[Hash( key )];
+
+	object this[uint key] => values.GetValueOrDefault( key );
 
 	/// <summary>A key's value as a string, or <paramref name="fallback"/>.</summary>
-	public string String( string key, string fallback = null ) => this[key] switch
+	public string String( string key, string fallback = null ) => StringValue( this[key], fallback );
+
+	static string StringValue( object value, string fallback ) => value switch
 	{
 		null => fallback,
 		string s => s,
@@ -124,7 +130,9 @@ public sealed class MapEntity
 	};
 
 	/// <summary>A key's value as a number, or <paramref name="fallback"/>.</summary>
-	public float Float( string key, float fallback = 0 ) => this[key] switch
+	public float Float( string key, float fallback = 0 ) => FloatValue( this[key], fallback );
+
+	static float FloatValue( object value, float fallback ) => value switch
 	{
 		float f => f,
 		double d => (float)d,
@@ -152,7 +160,7 @@ public sealed class MapEntity
 		double d => (int)d,
 		string s when long.TryParse( s, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var l ) => unchecked((int)l),
 		null => fallback,
-		_ => (int)Float( key, fallback ),
+		var value => (int)FloatValue( value, fallback ),
 	};
 
 	/// <summary>A key's value as a bool: true, or a non-zero number.</summary>
@@ -161,21 +169,20 @@ public sealed class MapEntity
 		null => fallback,
 		bool b => b,
 		string s when bool.TryParse( s, out var b ) => b,
-		_ => Float( key, fallback ? 1 : 0 ) != 0,
+		var value => FloatValue( value, fallback ? 1 : 0 ) != 0,
 	};
 
 	/// <summary>A key's value as three numbers (a vector, angles), or <paramref name="fallback"/>.</summary>
-	public Vector3 Vector( string key, Vector3 fallback = default )
+	public Vector3 Vector( string key, Vector3 fallback = default ) => VectorValue( this[key], fallback );
+
+	static Vector3 VectorValue( object value, Vector3 fallback )
 	{
-		switch ( this[key] )
+		switch ( value )
 		{
 			case Vector3 v: return v;
 			case Vector4 v: return new Vector3( v.X, v.Y, v.Z );
 			case string s:
-				var parts = s.Split( ' ', StringSplitOptions.RemoveEmptyEntries );
-				if ( parts.Length < 3 ) return fallback;
-				float P( int i ) => float.Parse( parts[i], System.Globalization.CultureInfo.InvariantCulture );
-				return new Vector3( P( 0 ), P( 1 ), P( 2 ) );
+				return TryComponents( s, 3, out var parsed ) ? new Vector3( parsed.X, parsed.Y, parsed.Z ) : fallback;
 			default: return fallback;
 		}
 	}
@@ -189,29 +196,53 @@ public sealed class MapEntity
 			case Vector3 v: return new Vector4( v, 255 );
 			case Vector4 v: return v;
 			case string s:
-				var parts = s.Split( ' ', StringSplitOptions.RemoveEmptyEntries ).Select( x => float.Parse( x, System.Globalization.CultureInfo.InvariantCulture ) ).ToArray();
-				return parts.Length >= 3 ? new Vector4( parts[0], parts[1], parts[2], parts.Length > 3 ? parts[3] : 255 ) : fallback;
+				return TryComponents( s, 4, out var parsed ) ? parsed : fallback;
 			default: return fallback;
 		}
 	}
 
+	static bool TryComponents( ReadOnlySpan<char> text, int max, out Vector4 value )
+	{
+		Span<float> components = stackalloc float[4];
+		components[3] = 255;
+		var count = 0;
+		foreach ( var range in text.Split( ' ' ) )
+		{
+			var part = text[range];
+			if ( part.IsEmpty ) continue;
+			if ( !float.TryParse( part, System.Globalization.NumberStyles.Float | System.Globalization.NumberStyles.AllowThousands,
+				System.Globalization.CultureInfo.InvariantCulture, out components[count] ) )
+			{
+				value = default;
+				return false;
+			}
+			if ( ++count == max ) break;
+		}
+
+		value = count < 3 ? default : new Vector4( components[0], components[1], components[2], components[3] );
+		return count >= 3;
+	}
+
 	/// <summary>Its position (<c>origin</c>).</summary>
-	public Vector3 Origin => Vector( "origin" );
+	public Vector3 Origin => VectorValue( this[OriginKey], default );
 
 	/// <summary>Its pitch, yaw and roll in degrees (<c>angles</c>).</summary>
-	public Vector3 Angles => Vector( "angles" );
+	public Vector3 Angles => VectorValue( this[AnglesKey], default );
 
 	/// <summary>The hash a key is stored by: MurmurHash2 of its lower-case name, seed <c>0x31415926</c>.</summary>
 	public static uint Hash( string key )
 	{
 		const uint M = 0x5bd1e995;
-		var data = Encoding.UTF8.GetBytes( key.ToLowerInvariant() );
-		var length = data.Length;
+		Span<char> lower = key.Length <= 128 ? stackalloc char[key.Length] : new char[key.Length];
+		var written = key.AsSpan().ToLowerInvariant( lower );
+		var capacity = Encoding.UTF8.GetMaxByteCount( written );
+		Span<byte> data = capacity <= 512 ? stackalloc byte[capacity] : new byte[capacity];
+		var length = Encoding.UTF8.GetBytes( lower[..written], data );
 		var h = 0x31415926u ^ (uint)length;
 		var i = 0;
 		for ( ; length >= 4; i += 4, length -= 4 )
 		{
-			var k = BinaryPrimitives.ReadUInt32LittleEndian( data.AsSpan( i ) ) * M;
+			var k = BinaryPrimitives.ReadUInt32LittleEndian( data[i..] ) * M;
 			k ^= k >> 24;
 			k *= M;
 			h = h * M ^ k;
@@ -230,10 +261,11 @@ public sealed class MapEntity
 	internal static MapEntity Read( byte[] data )
 	{
 		var reader = new ByteReader( data );
-		reader.UInt();
-		var hashed = (int)reader.UInt();
-		var named = (int)reader.UInt();
-		var values = new Dictionary<uint, object>( hashed + named );
+		if ( reader.UInt() != 1 ) throw new InvalidDataException( "Unsupported map entity blob version" );
+		var hashed = reader.UInt();
+		var named = reader.UInt();
+		if ( hashed * 8L + named * 9L > reader.Remaining ) throw new InvalidDataException( "Map entity keys run past the blob" );
+		var values = new Dictionary<uint, object>( (int)(hashed + named) );
 
 		for ( int i = 0; i < hashed; i++ )
 		{
@@ -254,7 +286,10 @@ public sealed class MapEntity
 	internal static MapEntity FromKv3( Dictionary<string, object> kv3 )
 	{
 		var source = kv3.Get( "values" ) as Dictionary<string, object> ?? kv3;
-		return new MapEntity( source.ToDictionary( x => Hash( x.Key ), x => x.Value is object[] a && a.All( v => v is double or float or long or int ) ? Vector3Of( a ) : x.Value ) );
+		var values = new Dictionary<uint, object>( source.Count );
+		foreach ( var (name, value) in source )
+			values[Hash( name )] = value is object[] a && a.All( v => v is double or float or long or int ) ? Vector3Of( a ) : value;
+		return new MapEntity( values );
 	}
 
 	static object Vector3Of( object[] a ) => a.Length switch

@@ -70,11 +70,15 @@ public static class ContentBuffers
 
 		// Per order (a piece of 4 KiB << order), a bit per piece of that size that's free whole
 		public ulong[][] Free;
+		public ulong[] NonemptyWords = new ulong[Orders];
+		public uint NonemptyOrders;
 		public int FreeBytes;
 	}
 
 	static readonly object gate = new();
 	static readonly List<Slab> slabs = [];
+	static readonly Dictionary<byte[], Slab> slabOf = new();
+	static long pendingSlabBytes;
 
 	// Arrays above a slab, per size (32 and 64 MiB)
 	static readonly Stack<byte[]>[] large = [new(), new()];
@@ -149,74 +153,105 @@ public static class ContentBuffers
 		}
 
 		var order = shift - MinShift;
+		var capacity = 1 << shift;
+		bool makeSlab;
 		lock ( gate )
 		{
-			if ( !TryCut( order, out var piece ) )
+			if ( TryCut( order, out var piece ) )
 			{
-				// A new slab while there's room, else an array of its own let go when it comes back
-				if ( HeldBytes + SlabBytes > BusyKeptBytes ) return Made( size, 1 << shift );
-				AddSlab();
-				TryCut( order, out piece );
+				CountOut( capacity );
+				return piece.WithLength( size );
 			}
+			makeSlab = HeldBytes + pendingSlabBytes + SlabBytes <= BusyKeptBytes;
+			if ( makeSlab ) pendingSlabBytes += SlabBytes;
+		}
 
-			CountOut( 1 << shift );
-			return piece.WithLength( size );
+		if ( !makeSlab ) return Made( size, capacity );
+		Slab added;
+		try { added = MakeSlab(); }
+		catch
+		{
+			lock ( gate ) pendingSlabBytes -= SlabBytes;
+			throw;
+		}
+		lock ( gate )
+		{
+			pendingSlabBytes -= SlabBytes;
+			slabs.Add( added );
+			slabOf.Add( added.Array, added );
+			Interlocked.Add( ref madeBytes, SlabBytes );
+			Interlocked.Add( ref slabBytes, SlabBytes );
+			Interlocked.Add( ref freeSlabBytes, SlabBytes );
+			CountOut( capacity );
+			return Cut( added, Orders - 1, order ).WithLength( size );
 		}
 	}
 
 	static ContentBuffer Made( int size, int capacity )
 	{
+		var array = GC.AllocateUninitializedArray<byte>( capacity );
 		Interlocked.Add( ref madeBytes, capacity );
 		CountOut( capacity );
-		return new ContentBuffer( GC.AllocateUninitializedArray<byte>( capacity ), 0, size, capacity );
+		return new ContentBuffer( array, 0, size, capacity );
 	}
 
-	static void AddSlab()
+	static Slab MakeSlab()
 	{
 		var slab = new Slab { Array = GC.AllocateUninitializedArray<byte>( SlabBytes ), Free = new ulong[Orders][], FreeBytes = SlabBytes };
 		for ( int o = 0; o < Orders; o++ ) slab.Free[o] = new ulong[Math.Max( (SlabBytes >> (MinShift + o)) / 64, 1 )];
-		slab.Free[Orders - 1][0] = 1;
-		slabs.Add( slab );
-		Interlocked.Add( ref madeBytes, SlabBytes );
-		Interlocked.Add( ref slabBytes, SlabBytes );
-		Interlocked.Add( ref freeSlabBytes, SlabBytes );
+		SetFree( slab, Orders - 1, 0 );
+		return slab;
+	}
+
+	static void SetFree( Slab slab, int order, int index )
+	{
+		var word = index >> 6;
+		slab.Free[order][word] |= 1UL << (index & 63);
+		slab.NonemptyWords[order] |= 1UL << word;
+		slab.NonemptyOrders |= 1u << order;
+	}
+
+	static void ClearFree( Slab slab, int order, int index )
+	{
+		var word = index >> 6;
+		if ( (slab.Free[order][word] &= ~(1UL << (index & 63))) != 0 ) return;
+		if ( (slab.NonemptyWords[order] &= ~(1UL << word)) == 0 ) slab.NonemptyOrders &= ~(1u << order);
 	}
 
 	// Under gate: the smallest free piece of at least this order in any slab, halved down to it (the halves it doesn't use
 	// left free); earlier slabs first, so later ones drain and can be let go
 	static bool TryCut( int order, out ContentBuffer piece )
 	{
-		for ( int o = order; o < Orders; o++ )
+		Slab best = null;
+		var bestOrder = Orders;
+		foreach ( var slab in slabs )
 		{
-			foreach ( var slab in slabs )
-			{
-				if ( slab.FreeBytes < 1 << (MinShift + o) ) continue;
-				var bits = slab.Free[o];
-				for ( int w = 0; w < bits.Length; w++ )
-				{
-					if ( bits[w] == 0 ) continue;
-					var index = w * 64 + BitOperations.TrailingZeroCount( bits[w] );
-					bits[w] &= bits[w] - 1;
+			var available = slab.NonemptyOrders & (uint.MaxValue << order);
+			var next = BitOperations.TrailingZeroCount( available );
+			if ( next >= bestOrder ) continue;
+			best = slab;
+			bestOrder = next;
+			if ( next == order ) break;
+		}
+		piece = best is null ? default : Cut( best, bestOrder, order );
+		return best is not null;
+	}
 
-					// Split down: keep the first half, free the second, at each order on the way
-					for ( var at = o; at > order; at-- )
-					{
-						index *= 2;
-						var buddy = index + 1;
-						slab.Free[at - 1][buddy >> 6] |= 1UL << (buddy & 63);
-					}
-
-					var bytes = 1 << (MinShift + order);
-					slab.FreeBytes -= bytes;
-					Interlocked.Add( ref freeSlabBytes, -bytes );
-					piece = new ContentBuffer( slab.Array, index << (MinShift + order), bytes, bytes );
-					return true;
-				}
-			}
+	static ContentBuffer Cut( Slab slab, int available, int order )
+	{
+		var word = BitOperations.TrailingZeroCount( slab.NonemptyWords[available] );
+		var index = word * 64 + BitOperations.TrailingZeroCount( slab.Free[available][word] );
+		ClearFree( slab, available, index );
+		for ( var at = available; at > order; at-- )
+		{
+			index *= 2;
+			SetFree( slab, at - 1, index + 1 );
 		}
 
-		piece = default;
-		return false;
+		var bytes = 1 << (MinShift + order);
+		slab.FreeBytes -= bytes;
+		Interlocked.Add( ref freeSlabBytes, -bytes );
+		return new ContentBuffer( slab.Array, index << (MinShift + order), bytes, bytes );
 	}
 
 	/// <summary>A piece from <see cref="Rent"/> is no longer used: its slab's room, or its array kept for the next rent while there's room.</summary>
@@ -230,9 +265,8 @@ public static class ContentBuffers
 		{
 			lock ( gate )
 			{
-				foreach ( var slab in slabs )
+				if ( slabOf.TryGetValue( array, out var slab ) )
 				{
-					if ( !ReferenceEquals( slab.Array, array ) ) continue;
 					Join( slab, buffer.Offset, BitOperations.Log2( (uint)buffer.Capacity ) - MinShift );
 					return;
 				}
@@ -240,12 +274,20 @@ public static class ContentBuffers
 		}
 
 		var shift = BitOperations.Log2( (uint)array.Length );
-		if ( array.Length == buffer.Capacity && BitOperations.IsPow2( array.Length ) && shift > SlabShift && shift <= LargestShift && HeldBytes + array.Length <= BusyKeptBytes )
+		if ( array.Length == buffer.Capacity && BitOperations.IsPow2( array.Length ) && shift > SlabShift && shift <= LargestShift )
 		{
-			var stack = large[shift - SlabShift - 1];
-			Interlocked.Add( ref largeKeptBytes, array.Length );
-			lock ( stack ) stack.Push( array );
-			return;
+			bool keep;
+			lock ( gate )
+			{
+				keep = HeldBytes + pendingSlabBytes + array.Length <= BusyKeptBytes;
+				if ( keep ) Interlocked.Add( ref largeKeptBytes, array.Length );
+			}
+			if ( keep )
+			{
+				var stack = large[shift - SlabShift - 1];
+				lock ( stack ) stack.Push( array );
+				return;
+			}
 		}
 
 		Interlocked.Add( ref droppedBytes, array.Length );
@@ -264,12 +306,12 @@ public static class ContentBuffers
 			var bits = slab.Free[order];
 			var mask = 1UL << (buddy & 63);
 			if ( (bits[buddy >> 6] & mask) == 0 ) break;
-			bits[buddy >> 6] &= ~mask;
+			ClearFree( slab, order, buddy );
 			index >>= 1;
 			order++;
 		}
 
-		slab.Free[order][index >> 6] |= 1UL << (index & 63);
+		SetFree( slab, order, index );
 	}
 
 	/// <summary>
@@ -307,6 +349,7 @@ public static class ContentBuffers
 			for ( int i = slabs.Count - 1; i >= 0 && HeldBytes > keep; i-- )
 			{
 				if ( slabs[i].FreeBytes != SlabBytes ) continue;
+				slabOf.Remove( slabs[i].Array );
 				slabs.RemoveAt( i );
 				Interlocked.Add( ref slabBytes, -SlabBytes );
 				Interlocked.Add( ref freeSlabBytes, -SlabBytes );

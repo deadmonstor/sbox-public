@@ -75,23 +75,28 @@ public static class MeshletCooker
 		var levels = new MemoryStream();
 		var levelIndices = new List<uint>();
 		var levelCount = 0;
-		foreach ( var draw in mesh.DrawCalls )
+		var overlaps = PartialOverlaps( mesh );
+		var cooked = new HashSet<(int Buffer, int Start, int Count)>();
+		Span<byte> entry = stackalloc byte[CookedMeshlets.LevelBytes];
+		for ( int d = 0; d < mesh.DrawCalls.Count; d++ )
 		{
+			if ( overlaps[d] ) continue;
+			var draw = mesh.DrawCalls[d];
 			if ( draw.Primitive != PrimitiveKind.Triangles || draw.IndexCount < 3 || draw.IndexCount % 3 != 0 || draw.VertexBuffers.Count == 0 ) continue;
 			var (vbIndex, vbOffset) = draw.VertexBuffers[0];
 			var (ibIndex, ibOffset) = draw.IndexBuffer;
 			if ( (uint)vbIndex >= (uint)mesh.VertexBuffers.Count || (uint)ibIndex >= (uint)mesh.IndexBuffers.Count ) continue;
 			var vb = mesh.VertexBuffers[vbIndex];
 			var ib = mesh.IndexBuffers[ibIndex];
-			if ( ib.Generated || vb.Stride == 0 || vb.Find( "BLENDINDICES" ) is not null || vb.Find( "POSITION" ) is not { Format: ColorFormat.R32G32B32_FLOAT } position ) continue;
+			if ( ib.Generated || !vb.IsVertexAligned( vbOffset ) || vb.Find( "BLENDINDICES" ) is not null || vb.Find( "POSITION" ) is not { Format: ColorFormat.R32G32B32_FLOAT } position ) continue;
 
 			var start = ibOffset / ib.Size + draw.StartIndex;
 			var baseVertex = vbOffset / vb.Stride + draw.BaseVertex;
 			if ( start < 0 || start + draw.IndexCount > ib.Count ) continue;
 
-			// Each range once, and none over another: reordering one would reorder the other's triangles
-			var end = start + draw.IndexCount;
-			if ( ranges.Exists( r => r.IndexBuffer == ibIndex && r.Start < end && start < r.Start + r.Count ) ) continue;
+			// A sorted pass already ruled out partial overlaps with every draw, even ones we can't cook.
+			var rangeKey = (ibIndex, start, draw.IndexCount);
+			if ( cooked.Contains( rangeKey ) ) continue;
 
 			var data = indexData[ibIndex] ??= (byte[])ib.Data.Clone();
 			var indices = new uint[draw.IndexCount];
@@ -100,6 +105,7 @@ public static class MeshletCooker
 			if ( cut( indices, At, baseVertex ) is not { } made ) continue;
 			var (ordered, cutRecords) = made;
 			if ( ordered.Length != indices.Length || cutRecords.Length == 0 || cutRecords.Length % CookedMeshlets.RecordBytes != 0 ) continue;
+			cooked.Add( rangeKey );
 
 			for ( int k = 0; k < ordered.Length; k++ )
 			{
@@ -126,7 +132,6 @@ public static class MeshletCooker
 						levelRecords = levelCutRecords.Length / CookedMeshlets.RecordBytes;
 					}
 
-					var entry = new byte[CookedMeshlets.LevelBytes].AsSpan();
 					BinaryPrimitives.WriteInt32LittleEndian( entry, levelIndices.Count );
 					BinaryPrimitives.WriteInt32LittleEndian( entry[4..], level.Length );
 					BinaryPrimitives.WriteSingleLittleEndian( entry[8..], errors[k] );
@@ -191,10 +196,42 @@ public static class MeshletCooker
 			BinaryPrimitives.WriteInt32LittleEndian( at[36..], r.LevelCount );
 		}
 
-		records.ToArray().CopyTo( span[recordsAt..] );
-		levels.ToArray().CopyTo( span[levelsAt..] );
-		System.Runtime.InteropServices.MemoryMarshal.AsBytes( levelIndices.ToArray().AsSpan() ).CopyTo( span[levelIndicesAt..] );
+		records.GetBuffer().AsSpan( 0, (int)records.Length ).CopyTo( span[recordsAt..] );
+		levels.GetBuffer().AsSpan( 0, (int)levels.Length ).CopyTo( span[levelsAt..] );
+		System.Runtime.InteropServices.MemoryMarshal.AsBytes( System.Runtime.InteropServices.CollectionsMarshal.AsSpan( levelIndices ) ).CopyTo( span[levelIndicesAt..] );
 		return (indexData, block);
+	}
+
+	static bool[] PartialOverlaps( ModelMesh mesh )
+	{
+		var ranges = new List<(int Buffer, long Start, long End, int Draw)>( mesh.DrawCalls.Count );
+		for ( int i = 0; i < mesh.DrawCalls.Count; i++ )
+		{
+			var draw = mesh.DrawCalls[i];
+			var (slot, offset) = draw.IndexBuffer;
+			if ( draw.IndexCount <= 0 || (uint)slot >= (uint)mesh.IndexBuffers.Count || mesh.IndexBuffers[slot].Size <= 0 ) continue;
+			long start = offset / mesh.IndexBuffers[slot].Size + (long)draw.StartIndex;
+			ranges.Add( (slot, start, start + draw.IndexCount, i) );
+		}
+		ranges.Sort( static ( a, b ) => a.Buffer != b.Buffer ? a.Buffer.CompareTo( b.Buffer ) : a.Start.CompareTo( b.Start ) );
+
+		var overlaps = new bool[mesh.DrawCalls.Count];
+		for ( int first = 0; first < ranges.Count; )
+		{
+			var head = ranges[first];
+			var end = head.End;
+			var hasPartialOverlap = false;
+			int next = first + 1;
+			for ( ; next < ranges.Count && ranges[next].Buffer == head.Buffer && ranges[next].Start < end; next++ )
+			{
+				var range = ranges[next];
+				hasPartialOverlap |= range.Start != head.Start || range.End != head.End;
+				end = Math.Max( end, range.End );
+			}
+			if ( hasPartialOverlap ) for ( int i = first; i < next; i++ ) overlaps[ranges[i].Draw] = true;
+			first = next;
+		}
+		return overlaps;
 	}
 
 	/// <summary>
@@ -203,28 +240,26 @@ public static class MeshletCooker
 	/// </summary>
 	static byte[] Reindexed( ReadOnlySpan<byte> vbib, byte[][] indexData )
 	{
-		var output = new MemoryStream();
-		output.Write( vbib );
-		var bytes = output.GetBuffer();
-		var appended = new List<(int Entry, long At, int Size)>();
+		var length = vbib.Length;
+		foreach ( var data in indexData ) if ( data is not null ) length = checked(Align16( length ) + data.Length);
+		var result = new byte[length];
+		vbib.CopyTo( result );
+		var position = vbib.Length;
 		var indexStart = 8 + BinaryPrimitives.ReadInt32LittleEndian( vbib[8..] );
 		for ( int i = 0; i < indexData.Length; i++ )
 		{
 			if ( indexData[i] is not { } data ) continue;
-			while ( output.Length % 16 != 0 ) output.WriteByte( 0 );
-			appended.Add( (indexStart + i * 24, output.Length, data.Length) );
-			output.Write( data );
+			position = Align16( position );
+			var entry = indexStart + i * 24;
+			BinaryPrimitives.WriteInt32LittleEndian( result.AsSpan( entry + 16 ), position - (entry + 16) );
+			BinaryPrimitives.WriteUInt32LittleEndian( result.AsSpan( entry + 20 ), (uint)data.Length );
+			data.CopyTo( result.AsSpan( position ) );
+			position += data.Length;
 		}
-
-		var result = output.ToArray();
-		foreach ( var (entry, at, size) in appended )
-		{
-			BinaryPrimitives.WriteInt32LittleEndian( result.AsSpan( entry + 16 ), (int)(at - (entry + 16)) );
-			BinaryPrimitives.WriteUInt32LittleEndian( result.AsSpan( entry + 20 ), (uint)size );
-		}
-
 		return result;
 	}
+
+	static int Align16( int value ) => checked(value + 15) & ~15;
 
 	/// <summary>
 	/// A resource's bytes again with blocks replaced or added (a header, the block table, then every block 16-byte aligned),
@@ -234,14 +269,14 @@ public static class MeshletCooker
 	{
 		var tableAt = 8 + BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( 8 ) );
 		var count = BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( 12 ) );
-		var blocks = new List<(string Name, byte[] Bytes)>();
+		var blocks = new List<(string Name, ReadOnlyMemory<byte> Bytes)>( count + changed.Length );
 		for ( int i = 0; i < count; i++ )
 		{
 			var entry = tableAt + i * 12;
 			var name = System.Text.Encoding.ASCII.GetString( data, entry, 4 );
 			var offset = entry + 4 + BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( entry + 4 ) );
 			var size = BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( entry + 8 ) );
-			blocks.Add( (name, data.AsSpan( offset, size ).ToArray()) );
+			blocks.Add( (name, data.AsMemory( offset, size )) );
 		}
 
 		foreach ( var (name, bytes) in changed )
@@ -251,28 +286,25 @@ public static class MeshletCooker
 			else blocks.Add( (name, bytes) );
 		}
 
-		var output = new MemoryStream();
-		var header = new byte[16 + blocks.Count * 12];
-		data.AsSpan( 4, 4 ).CopyTo( header.AsSpan( 4 ) );
-		BinaryPrimitives.WriteInt32LittleEndian( header.AsSpan( 8 ), 8 );
-		BinaryPrimitives.WriteInt32LittleEndian( header.AsSpan( 12 ), blocks.Count );
-		output.Write( header );
-		var placed = new long[blocks.Count];
-		for ( int i = 0; i < blocks.Count; i++ )
-		{
-			while ( output.Length % 16 != 0 ) output.WriteByte( 0 );
-			placed[i] = output.Length;
-			output.Write( blocks[i].Bytes );
-		}
-
-		var result = output.ToArray();
-		BinaryPrimitives.WriteUInt32LittleEndian( result, (uint)result.Length );
+		var headerBytes = checked(16 + blocks.Count * 12);
+		var length = headerBytes;
+		foreach ( var (_, bytes) in blocks ) length = checked(Align16( length ) + bytes.Length);
+		var result = new byte[length];
+		BinaryPrimitives.WriteInt32LittleEndian( result, length );
+		data.AsSpan( 4, 4 ).CopyTo( result.AsSpan( 4 ) );
+		BinaryPrimitives.WriteInt32LittleEndian( result.AsSpan( 8 ), 8 );
+		BinaryPrimitives.WriteInt32LittleEndian( result.AsSpan( 12 ), blocks.Count );
+		var position = headerBytes;
 		for ( int i = 0; i < blocks.Count; i++ )
 		{
 			var entry = 16 + i * 12;
-			System.Text.Encoding.ASCII.GetBytes( blocks[i].Name ).CopyTo( result, entry );
-			BinaryPrimitives.WriteInt32LittleEndian( result.AsSpan( entry + 4 ), (int)(placed[i] - (entry + 4)) );
-			BinaryPrimitives.WriteInt32LittleEndian( result.AsSpan( entry + 8 ), blocks[i].Bytes.Length );
+			var (name, bytes) = blocks[i];
+			position = Align16( position );
+			System.Text.Encoding.ASCII.GetBytes( name, result.AsSpan( entry, 4 ) );
+			BinaryPrimitives.WriteInt32LittleEndian( result.AsSpan( entry + 4 ), position - (entry + 4) );
+			BinaryPrimitives.WriteInt32LittleEndian( result.AsSpan( entry + 8 ), bytes.Length );
+			bytes.Span.CopyTo( result.AsSpan( position ) );
+			position += bytes.Length;
 		}
 
 		return result;

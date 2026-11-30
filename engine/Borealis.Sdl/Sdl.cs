@@ -12,7 +12,7 @@ namespace Borealis.Sdl;
 /// Borealis.Sdl shares the process's one SDL with anything else that uses it, the engine included. It only ever
 /// initialises and quits the video and event subsystems, which SDL counts, so it never shuts down SDL under someone else
 /// (<c>SDL_Quit</c> is never called). Only one side may pump events: a program that owns its loop calls
-/// <see cref="PollEvent"/>; a host that pumps SDL itself passes the raw events it polls to <see cref="Translate"/>.
+/// <see cref="PollEvent"/>; a host that pumps SDL itself can use <see cref="Translate"/> and then <see cref="Dispatch"/>.
 /// </remarks>
 public static unsafe class Sdl
 {
@@ -155,6 +155,7 @@ public static unsafe class Sdl
 	/// </summary>
 	public static bool PollEvent( out SdlEvent e )
 	{
+		RequireInit();
 		SdlRawEvent raw;
 		if ( SDL_PollEvent( &raw ) == 0 )
 		{
@@ -173,6 +174,7 @@ public static unsafe class Sdl
 	/// </summary>
 	public static bool WaitEvent( out SdlEvent e, int timeoutMs )
 	{
+		RequireInit();
 		SdlRawEvent raw;
 		if ( SDL_WaitEventTimeout( &raw, timeoutMs ) == 0 )
 		{
@@ -294,8 +296,8 @@ public static unsafe class Sdl
 		_ => SdlEventKind.Other,
 	};
 
-	/// <summary>Let the windows Borealis.Sdl knows see their own events.</summary>
-	static void Dispatch( in SdlEvent e )
+	/// <summary>Deliver an already-polled event to known windows without polling again. Call on the window thread.</summary>
+	public static void Dispatch( in SdlEvent e )
 	{
 		if ( e.Kind == SdlEventKind.Quit )
 		{
@@ -343,10 +345,16 @@ public static unsafe class Sdl
 			var ids = SDL_GetDisplays( &count );
 			if ( ids == null ) return [];
 
-			var list = new SdlDisplay[count];
-			for ( int i = 0; i < count; i++ ) list[i] = SdlDisplay.From( ids[i] );
-			SDL_free( ids );
-			return list;
+			try
+			{
+				var list = new SdlDisplay[count];
+				for ( int i = 0; i < count; i++ ) list[i] = SdlDisplay.From( ids[i] );
+				return list;
+			}
+			finally
+			{
+				SDL_free( ids );
+			}
 		}
 	}
 

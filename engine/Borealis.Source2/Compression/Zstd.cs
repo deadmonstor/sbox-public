@@ -15,6 +15,49 @@ public static class Zstd
 	const uint SkippableMagicMask = 0xFFFFFFF0;
 	const uint SkippableMagic = 0x184D2A50;
 
+	// A frame's optional checksum is the low word of xxHash64 with seed zero.
+	static uint Checksum( ReadOnlySpan<byte> data )
+	{
+		const ulong P1 = 11400714785074694791UL, P2 = 14029467366897019727UL, P3 = 1609587929392839161UL;
+		const ulong P4 = 9650029242287828579UL, P5 = 2870177450012600261UL;
+		static ulong Round( ulong hash, ulong word ) => BitOperations.RotateLeft( hash + word * P2, 31 ) * P1;
+		static ulong Fold( ulong hash, ulong lane ) => (hash ^ Round( 0, lane )) * P1 + P4;
+
+		var hash = P5;
+		var length = data.Length;
+		if ( length >= 32 )
+		{
+			ulong a = unchecked(P1 + P2), b = P2, c = 0, d = unchecked(0UL - P1);
+			do
+			{
+				a = Round( a, BinaryPrimitives.ReadUInt64LittleEndian( data ) );
+				b = Round( b, BinaryPrimitives.ReadUInt64LittleEndian( data[8..] ) );
+				c = Round( c, BinaryPrimitives.ReadUInt64LittleEndian( data[16..] ) );
+				d = Round( d, BinaryPrimitives.ReadUInt64LittleEndian( data[24..] ) );
+				data = data[32..];
+			} while ( data.Length >= 32 );
+			hash = BitOperations.RotateLeft( a, 1 ) + BitOperations.RotateLeft( b, 7 ) + BitOperations.RotateLeft( c, 12 ) + BitOperations.RotateLeft( d, 18 );
+			hash = Fold( Fold( Fold( Fold( hash, a ), b ), c ), d );
+		}
+		hash += (uint)length;
+		while ( data.Length >= 8 )
+		{
+			hash ^= Round( 0, BinaryPrimitives.ReadUInt64LittleEndian( data ) );
+			hash = BitOperations.RotateLeft( hash, 27 ) * P1 + P4;
+			data = data[8..];
+		}
+		if ( data.Length >= 4 )
+		{
+			hash ^= BinaryPrimitives.ReadUInt32LittleEndian( data ) * P1;
+			hash = BitOperations.RotateLeft( hash, 23 ) * P2 + P3;
+			data = data[4..];
+		}
+		foreach ( var value in data ) hash = BitOperations.RotateLeft( hash ^ value * P5, 11 ) * P1;
+		hash = (hash ^ (hash >> 33)) * P2;
+		hash = (hash ^ (hash >> 29)) * P3;
+		return (uint)(hash ^ (hash >> 32));
+	}
+
 	/// <summary>
 	/// Decompress every frame in <paramref name="source"/> into <paramref name="destination"/>, which must be large
 	/// enough. Returns the bytes written. The data is untrusted (a package's): the decoder reads it through bounds-checked
@@ -31,8 +74,10 @@ public static class Zstd
 				var magic = BinaryPrimitives.ReadUInt32LittleEndian( source );
 				if ( (magic & SkippableMagicMask) == SkippableMagic )
 				{
-					var size = (int)BinaryPrimitives.ReadUInt32LittleEndian( source[4..] );
-					source = source[(8 + size)..];
+					if ( source.Length < 8 ) throw new InvalidDataException( "Zstandard skippable frame has no size" );
+					var size = BinaryPrimitives.ReadUInt32LittleEndian( source[4..] );
+					if ( size > source.Length - 8 ) throw new InvalidDataException( "Zstandard skippable frame runs past its data" );
+					source = source[(8 + (int)size)..];
 					continue;
 				}
 
@@ -70,11 +115,106 @@ public static class Zstd
 	/// </summary>
 	public static byte[] Decompress( ReadOnlySpan<byte> source, int size, ZstdDictionary dictionary = null )
 	{
-		if ( size < 0 ) throw new InvalidDataException( $"Zstandard data of {size} bytes" );
+		if ( size < 0 || size > Array.MaxLength ) throw new InvalidDataException( $"Zstandard data of {size} bytes is out of range" );
+		Preflight( source, size, dictionary );
 		var output = new byte[size];
 		var written = Decompress( source, output, dictionary );
 		if ( written != size ) throw new InvalidDataException( $"Zstandard data held {written} bytes, expected {size}" );
 		return output;
+	}
+
+	// Walk the encoded extents before reserving the destination. Entropy data and checksums still need the decoder.
+	static void Preflight( ReadOnlySpan<byte> source, int size, ZstdDictionary dictionary )
+	{
+		long minimum = 0, maximum = 0;
+		while ( !source.IsEmpty )
+		{
+			if ( source.Length < 4 ) throw new InvalidDataException( "Zstandard frame magic is truncated" );
+			var magic = BinaryPrimitives.ReadUInt32LittleEndian( source );
+			if ( (magic & SkippableMagicMask) == SkippableMagic )
+			{
+				if ( source.Length < 8 ) throw new InvalidDataException( "Zstandard skippable frame has no size" );
+				var skipped = BinaryPrimitives.ReadUInt32LittleEndian( source[4..] );
+				if ( skipped > source.Length - 8 ) throw new InvalidDataException( "Zstandard skippable frame runs past its data" );
+				source = source[(8 + (int)skipped)..];
+				continue;
+			}
+
+			if ( magic != FrameMagic ) throw new InvalidDataException( $"Not a Zstandard frame (magic {magic:X8})" );
+			if ( source.Length < 5 ) throw new InvalidDataException( "Zstandard frame header is truncated" );
+			var descriptor = source[4];
+			if ( (descriptor & 0x08) != 0 ) throw new InvalidDataException( "Zstandard frame uses a reserved bit" );
+			var singleSegment = (descriptor & 0x20) != 0;
+			var sizeFlag = descriptor >> 6;
+			var idBytes = DictionaryIdBytes( descriptor & 3 );
+			var sizeBytes = sizeFlag switch { 0 => singleSegment ? 1 : 0, 1 => 2, 2 => 4, _ => 8 };
+			var idAt = singleSegment ? 5 : 6;
+			var position = idAt + idBytes + sizeBytes;
+			if ( source.Length < position ) throw new InvalidDataException( "Zstandard frame header is truncated" );
+
+			uint dictionaryId = idBytes switch
+			{
+				0 => 0,
+				1 => source[idAt],
+				2 => BinaryPrimitives.ReadUInt16LittleEndian( source[idAt..] ),
+				_ => BinaryPrimitives.ReadUInt32LittleEndian( source[idAt..] ),
+			};
+			if ( dictionaryId != 0 && (dictionary is null || dictionary.Id != dictionaryId) )
+				throw new InvalidDataException( $"Zstandard frame needs dictionary {dictionaryId}" );
+
+			var contentSize = ContentSize( source[(idAt + idBytes)..], sizeFlag, singleSegment );
+			if ( sizeBytes != 0 && (contentSize < 0 || contentSize > size) )
+				throw new InvalidDataException( "Zstandard frame content size is out of range" );
+
+			var window = contentSize;
+			if ( !singleSegment )
+			{
+				var windowDescriptor = source[5];
+				var windowBase = 1L << (10 + (windowDescriptor >> 3));
+				window = windowBase + (windowBase >> 3) * (windowDescriptor & 7);
+			}
+			var blockLimit = (int)Math.Min( window, MaxBlockBytes );
+			long frameMinimum = 0;
+			var compressedBlocks = 0;
+			while ( true )
+			{
+				if ( source.Length - position < 3 ) throw new InvalidDataException( "Zstandard block header is truncated" );
+				var header = source[position] | source[position + 1] << 8 | source[position + 2] << 16;
+				position += 3;
+				var type = (header >> 1) & 3;
+				var blockSize = header >> 3;
+				if ( type == 3 ) throw new InvalidDataException( "Zstandard block of reserved type" );
+				if ( blockSize > blockLimit ) throw new InvalidDataException( $"Zstandard block of {blockSize} bytes exceeds {blockLimit}" );
+				if ( type == 2 && blockSize < 2 ) throw new InvalidDataException( "Zstandard compressed block is missing literals or sequences" );
+				var stored = type == 1 ? 1 : blockSize;
+				if ( stored > source.Length - position ) throw new InvalidDataException( "Zstandard block runs past its data" );
+				position += stored;
+
+				if ( type == 2 ) compressedBlocks++;
+				else frameMinimum += blockSize;
+				if ( (header & 1) != 0 ) break;
+			}
+
+			if ( (descriptor & 0x04) != 0 )
+			{
+				if ( source.Length - position < 4 ) throw new InvalidDataException( "Zstandard frame checksum is truncated" );
+				position += 4;
+			}
+
+			var frameMaximum = frameMinimum + (long)compressedBlocks * blockLimit;
+			if ( contentSize >= 0 )
+			{
+				if ( contentSize < frameMinimum || contentSize > frameMaximum )
+					throw new InvalidDataException( $"Zstandard frame declares {contentSize} bytes but its blocks can hold {frameMinimum} to {frameMaximum}" );
+				frameMinimum = frameMaximum = contentSize;
+			}
+			minimum += frameMinimum;
+			maximum += frameMaximum;
+			if ( minimum > size ) throw new InvalidDataException( $"Zstandard frames need at least {minimum} bytes, expected {size}" );
+			source = source[position..];
+		}
+
+		if ( size > maximum ) throw new InvalidDataException( $"Zstandard frames can hold at most {maximum} bytes, expected {size}" );
 	}
 
 	/// <summary>
@@ -178,6 +318,15 @@ public static class Zstd
 			var contentSize = ContentSize( source[position..], sizeFlag, singleSegment );
 			position += sizeFlag switch { 0 => singleSegment ? 1 : 0, 1 => 2, 2 => 4, _ => 8 };
 			if ( contentSize > destination.Length ) throw new InvalidDataException( $"Zstandard frame holds {contentSize} bytes, more than the {destination.Length} given" );
+			if ( contentSize < 0 && (singleSegment || sizeFlag != 0) ) throw new InvalidDataException( "Zstandard content size is out of range" );
+			long window = contentSize;
+			if ( !singleSegment )
+			{
+				var windowDescriptor = source[5];
+				var windowBase = 1L << (10 + (windowDescriptor >> 3));
+				window = windowBase + (windowBase >> 3) * (windowDescriptor & 7);
+			}
+			var blockLimit = (int)Math.Min( window, MaxBlockBytes );
 
 			var output = 0;
 			while ( true )
@@ -187,6 +336,7 @@ public static class Zstd
 				var last = (header & 1) != 0;
 				var type = (header >> 1) & 3;
 				var size = header >> 3;
+				if ( size > blockLimit ) throw new InvalidDataException( $"Zstandard block of {size} bytes exceeds {blockLimit}" );
 
 				switch ( type )
 				{
@@ -203,7 +353,8 @@ public static class Zstd
 						break;
 
 					case 2:
-						output = DecodeBlock( source.Slice( position, size ), destination, output );
+						var end = output + Math.Min( blockLimit, destination.Length - output );
+						output = DecodeBlock( source.Slice( position, size ), destination[..end], output, window );
 						position += size;
 						break;
 
@@ -214,7 +365,12 @@ public static class Zstd
 				if ( last ) break;
 			}
 
-			if ( checksum ) position += 4;
+			if ( checksum )
+			{
+				if ( BinaryPrimitives.ReadUInt32LittleEndian( source[position..] ) != Checksum( destination[..output] ) )
+					throw new InvalidDataException( "Zstandard frame checksum does not match its decoded data" );
+				position += 4;
+			}
 			if ( contentSize >= 0 && output != contentSize ) throw new InvalidDataException( $"Zstandard frame decoded {output} bytes, its header says {contentSize}" );
 
 			produced = output;
@@ -225,7 +381,7 @@ public static class Zstd
 		// Compressed blocks: literals, then sequences that interleave them with matches
 		//
 
-		int DecodeBlock( ReadOnlySpan<byte> block, Span<byte> output, int position )
+		int DecodeBlock( ReadOnlySpan<byte> block, Span<byte> output, int position, long window )
 		{
 			var used = DecodeLiterals( block, out var literals );
 			var sequences = block[used..];
@@ -240,6 +396,7 @@ public static class Zstd
 
 			if ( count == 0 )
 			{
+				if ( sequences.Length != 1 ) throw new InvalidDataException( "Zstandard empty sequence section has leftover data" );
 				literals.CopyTo( output[position..] );
 				return position + literals.Length;
 			}
@@ -314,21 +471,23 @@ public static class Zstd
 				literal += literalLength;
 				position += literalLength;
 
-				if ( offset == 0 || offset > position + history.Length ) throw new InvalidDataException( $"Zstandard match offset {offset} reaches before the start" );
-
-				var from = position - (int)offset;
+				var from = position - (long)offset;
+				// A dictionary may extend beyond the window only until the output has grown past that window.
+				if ( offset == 0 || from < -history.Length || offset > window && (from >= 0 || position > window) )
+					throw new InvalidDataException( $"Zstandard match offset {offset} is outside the window" );
 				if ( from >= 0 && offset >= matchLength )
 				{
-					output.Slice( from, matchLength ).CopyTo( output[position..] );
+					output.Slice( (int)from, matchLength ).CopyTo( output[position..] );
 					position += matchLength;
 					continue;
 				}
 
 				for ( int j = 0; j < matchLength; j++, from++ )
 				{
-					output[position++] = from < 0 ? history[history.Length + from] : output[from];
+					output[position++] = from < 0 ? history[(int)(history.Length + from)] : output[(int)from];
 				}
 			}
+			if ( bits.Remaining != 0 ) throw new InvalidDataException( "Zstandard sequence bitstream did not end exactly" );
 
 			literals[literal..].CopyTo( output[position..] );
 			return position + literals.Length - literal;

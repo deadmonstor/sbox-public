@@ -1,6 +1,7 @@
 using Borealis.Gpu;
 using System.Buffers.Binary;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Borealis.Source2.Shaders;
@@ -72,10 +73,9 @@ public sealed class SpirvReflection
 	/// <summary>Reflect a SPIR-V module.</summary>
 	public static SpirvReflection Read( ReadOnlySpan<byte> spirv )
 	{
-		if ( spirv.Length < 20 || BinaryPrimitives.ReadUInt32LittleEndian( spirv ) != 0x07230203 ) throw new InvalidDataException( "Not SPIR-V" );
+		if ( spirv.Length < 20 || spirv.Length % 4 != 0 || BinaryPrimitives.ReadUInt32LittleEndian( spirv ) != 0x07230203 ) throw new InvalidDataException( "Not SPIR-V" );
 
-		var words = new uint[spirv.Length / 4];
-		for ( int i = 0; i < words.Length; i++ ) words[i] = BinaryPrimitives.ReadUInt32LittleEndian( spirv[(i * 4)..] );
+		var words = ReadWords( spirv );
 
 		var types = new Dictionary<uint, (int Op, int Start, int Count)>();
 		var constants = new Dictionary<uint, uint>();
@@ -94,17 +94,27 @@ public sealed class SpirvReflection
 			var op = (int)(words[i] & 0xFFFF);
 			var count = (int)(words[i] >> 16);
 			if ( count == 0 || i + count > words.Length ) throw new InvalidDataException( "Malformed SPIR-V instruction" );
+			var minimum = op switch
+			{
+				OpEntryPoint or OpMemberName or OpMemberDecorate or OpConstant or OpVariable => 4,
+				OpName or OpDecorate or OpTypeFloat or OpTypeSampledImage or OpTypeRuntimeArray => 3,
+				OpTypeInt or OpTypeVector or OpTypeMatrix or OpTypeArray or OpTypePointer => 4,
+				OpTypeImage => 9,
+				OpTypeVoid or OpTypeBool or OpTypeSampler or OpTypeStruct => 2,
+				_ => 1,
+			};
+			if ( count < minimum ) throw new InvalidDataException( $"Incomplete SPIR-V instruction {op}" );
 
 			switch ( op )
 			{
 				case OpEntryPoint:
-					entryPoints.Add( ReadString( words, i + 3, i + count ) );
+					entryPoints.Add( ReadString( spirv, i + 3, i + count ) );
 					break;
 				case OpName:
-					names[words[i + 1]] = ReadString( words, i + 2, i + count );
+					names[words[i + 1]] = ReadString( spirv, i + 2, i + count );
 					break;
 				case OpMemberName:
-					memberNames[(words[i + 1], (int)words[i + 2])] = ReadString( words, i + 3, i + count );
+					memberNames[(words[i + 1], (int)words[i + 2])] = ReadString( spirv, i + 3, i + count );
 					break;
 				case OpMemberDecorate when count > 4 && words[i + 3] == DecorationOffset:
 					memberOffsets[(words[i + 1], (int)words[i + 2])] = words[i + 4];
@@ -115,13 +125,16 @@ public sealed class SpirvReflection
 				case OpDecorate:
 					var target = words[i + 1];
 					var decoration = (int)words[i + 2];
+					if ( count < 4 && decoration is DecorationSpecId or DecorationArrayStride or DecorationBuiltIn or DecorationLocation or DecorationBinding or DecorationDescriptorSet )
+						throw new InvalidDataException( $"SPIR-V decoration {decoration} has no operand" );
 					if ( !decorations.TryGetValue( target, out var set ) ) decorations[target] = set = new();
 					set[decoration] = count > 3 ? words[i + 3] : 1;
 					if ( decoration == DecorationSpecId ) specialization.Add( words[i + 3] );
 					break;
 				case OpTypeVoid or OpTypeBool or OpTypeInt or OpTypeFloat or OpTypeVector or OpTypeMatrix or OpTypeImage or OpTypeSampler
 					or OpTypeSampledImage or OpTypeArray or OpTypeRuntimeArray or OpTypeStruct or OpTypePointer:
-					types[words[i + 1]] = (op, i + 2, count - 2);
+					var id = words[i + 1];
+					if ( id == 0 || id >= words[3] || !types.TryAdd( id, (op, i + 2, count - 2) ) ) throw new InvalidDataException( $"Invalid SPIR-V type ID {id}" );
 					break;
 				case OpConstant:
 					constants[words[i + 2]] = words[i + 3];
@@ -145,7 +158,9 @@ public sealed class SpirvReflection
 		foreach ( var (id, pointerType, storage) in variables )
 		{
 			decorations.TryGetValue( id, out var decorated );
-			var pointee = words[types[pointerType].Start + 1];
+			if ( !types.TryGetValue( pointerType, out var pointer ) || pointer.Op != OpTypePointer )
+				throw new InvalidDataException( $"Invalid SPIR-V pointer type {pointerType}" );
+			var pointee = words[pointer.Start + 1];
 
 			if ( storage == StorageInput )
 			{
@@ -168,12 +183,14 @@ public sealed class SpirvReflection
 			// Arrays: a length, or 0 for a runtime (bindless) array
 			var arrayCount = 1;
 			var element = pointee;
-			var (elementOp, elementStart, _) = types[element];
+			if ( !types.TryGetValue( element, out var typeInfo ) ) throw new InvalidDataException( $"Invalid SPIR-V binding type {element}" );
+			var (elementOp, elementStart, _) = typeInfo;
 			if ( elementOp is OpTypeArray or OpTypeRuntimeArray )
 			{
 				arrayCount = elementOp == OpTypeArray ? (int)constants.GetValueOrDefault( words[elementStart + 1] ) : 0;
 				element = words[elementStart];
-				(elementOp, elementStart, _) = types[element];
+				if ( !types.TryGetValue( element, out var declared ) ) throw new InvalidDataException( $"Invalid SPIR-V array element type {element}" );
+				(elementOp, elementStart, _) = declared;
 			}
 
 			BindingType type;
@@ -237,9 +254,9 @@ public sealed class SpirvReflection
 	}
 
 	/// <summary>A member type's size in bytes as laid out: scalars by width, vectors by count, matrices by stride, arrays by stride; 0 if unknown.</summary>
-	static int SizeOf( uint type, Dictionary<uint, (int Op, int Start, int Count)> types, uint[] words, Dictionary<uint, uint> constants, Dictionary<uint, Dictionary<int, uint>> decorations, uint matrixStride )
+	static int SizeOf( uint type, Dictionary<uint, (int Op, int Start, int Count)> types, ReadOnlySpan<uint> words, Dictionary<uint, uint> constants, Dictionary<uint, Dictionary<int, uint>> decorations, uint matrixStride, int depth = 0 )
 	{
-		if ( !types.TryGetValue( type, out var t ) ) return 0;
+		if ( depth >= 64 || !types.TryGetValue( type, out var t ) ) throw new InvalidDataException( $"Invalid or deeply nested SPIR-V uniform type {type}" );
 		switch ( t.Op )
 		{
 			case OpTypeBool:
@@ -247,27 +264,34 @@ public sealed class SpirvReflection
 			case OpTypeInt or OpTypeFloat:
 				return (int)words[t.Start] / 8;
 			case OpTypeVector:
-				return SizeOf( words[t.Start], types, words, constants, decorations, 0 ) * (int)words[t.Start + 1];
+				if ( !types.TryGetValue( words[t.Start], out var scalar ) || scalar.Op is not (OpTypeBool or OpTypeInt or OpTypeFloat) )
+					throw new InvalidDataException( "SPIR-V vector has a non-scalar element type" );
+				return SizeOf( words[t.Start], types, words, constants, decorations, 0, depth + 1 ) * (int)words[t.Start + 1];
 			case OpTypeMatrix:
 				var columns = (int)words[t.Start + 1];
-				return matrixStride != 0 ? (int)matrixStride * columns : SizeOf( words[t.Start], types, words, constants, decorations, 0 ) * columns;
+				if ( !types.TryGetValue( words[t.Start], out var column ) || column.Op != OpTypeVector )
+					throw new InvalidDataException( "SPIR-V matrix has a non-vector column type" );
+				return matrixStride != 0 ? (int)matrixStride * columns : SizeOf( words[t.Start], types, words, constants, decorations, 0, depth + 1 ) * columns;
 			case OpTypeArray:
 				var length = (int)constants.GetValueOrDefault( words[t.Start + 1] );
-				var stride = decorations.TryGetValue( type, out var arrayDecorations ) && arrayDecorations.TryGetValue( DecorationArrayStride, out var s ) ? (int)s : SizeOf( words[t.Start], types, words, constants, decorations, matrixStride );
+				var stride = decorations.TryGetValue( type, out var arrayDecorations ) && arrayDecorations.TryGetValue( DecorationArrayStride, out var s ) ? (int)s : SizeOf( words[t.Start], types, words, constants, decorations, matrixStride, depth + 1 );
 				return stride * length;
 			default:
 				return 0;
 		}
 	}
 
-	static SpirvInput Input( int location, uint type, Dictionary<uint, (int Op, int Start, int Count)> types, uint[] words )
+	static SpirvInput Input( int location, uint type, Dictionary<uint, (int Op, int Start, int Count)> types, ReadOnlySpan<uint> words )
 	{
-		var (op, start, _) = types[type];
+		if ( !types.TryGetValue( type, out var info ) ) throw new InvalidDataException( $"Invalid SPIR-V input/output type {type}" );
+		var (op, start, _) = info;
 		var components = 1;
 		if ( op == OpTypeVector )
 		{
 			components = (int)words[start + 1];
-			(op, start, _) = types[words[start]];
+			if ( !types.TryGetValue( words[start], out var scalar ) || scalar.Op is not (OpTypeBool or OpTypeInt or OpTypeFloat) )
+				throw new InvalidDataException( "SPIR-V input vector has a non-scalar element type" );
+			(op, start, _) = scalar;
 		}
 
 		var kind = op switch
@@ -412,20 +436,19 @@ public sealed class SpirvReflection
 		return bytes;
 	}
 
-	static string ReadString( uint[] words, int start, int end )
+	static ReadOnlySpan<uint> ReadWords( ReadOnlySpan<byte> source )
 	{
-		var bytes = new List<byte>();
-		for ( int i = start; i < end; i++ )
-		{
-			for ( int b = 0; b < 4; b++ )
-			{
-				var c = (byte)(words[i] >> (8 * b));
-				if ( c == 0 ) return Encoding.UTF8.GetString( bytes.ToArray() );
-				bytes.Add( c );
-			}
-		}
+		if ( BitConverter.IsLittleEndian ) return MemoryMarshal.Cast<byte, uint>( source );
+		var words = new uint[source.Length / 4];
+		for ( int i = 0; i < words.Length; i++ ) words[i] = BinaryPrimitives.ReadUInt32LittleEndian( source[(i * 4)..] );
+		return words;
+	}
 
-		return Encoding.UTF8.GetString( bytes.ToArray() );
+	static string ReadString( ReadOnlySpan<byte> source, int start, int end )
+	{
+		var bytes = source[(start * 4)..(end * 4)];
+		var terminator = bytes.IndexOf( (byte)0 );
+		return Encoding.UTF8.GetString( terminator < 0 ? bytes : bytes[..terminator] );
 	}
 }
 

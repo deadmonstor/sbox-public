@@ -164,30 +164,35 @@ public sealed unsafe class SdlWindow : IDisposable
 		if ( !OperatingSystem.IsWindows() ) throw new PlatformNotSupportedException( "SdlWindow.Adopt takes a Win32 window" );
 		Sdl.Init();
 
-		nint window;
-		var properties = SDL_CreateProperties();
+		nint window = 0;
 		try
 		{
-			fixed ( byte* name = Utf8( "SDL.window.create.win32.hwnd" ) ) SDL_SetPointerProperty( properties, name, hwnd );
-			fixed ( byte* name = Utf8( "SDL.window.create.borderless" ) ) SDL_SetBooleanProperty( properties, name, 1 );
-			fixed ( byte* name = Utf8( "SDL.window.create.vulkan" ) ) SDL_SetBooleanProperty( properties, name, 1 );
-			window = SDL_CreateWindowWithProperties( properties );
-		}
-		finally
-		{
-			SDL_DestroyProperties( properties );
-		}
+			if ( Sdl.VideoDriver != "windows" ) throw new SdlException( "Adopting a Win32 window requires the SDL windows video driver" );
+			var properties = SDL_CreateProperties();
+			if ( properties == 0 ) throw new SdlException( $"SDL_CreateProperties failed: {LastError}" );
+			try
+			{
+				fixed ( byte* name = Utf8( "SDL.window.create.win32.hwnd" ) ) Check( SDL_SetPointerProperty( properties, name, hwnd ), "SDL_SetPointerProperty" );
+				fixed ( byte* name = Utf8( "SDL.window.create.borderless" ) ) Check( SDL_SetBooleanProperty( properties, name, 1 ), "SDL_SetBooleanProperty" );
+				fixed ( byte* name = Utf8( "SDL.window.create.vulkan" ) ) Check( SDL_SetBooleanProperty( properties, name, 1 ), "SDL_SetBooleanProperty" );
+				window = SDL_CreateWindowWithProperties( properties );
+				if ( window == 0 ) throw new SdlException( $"SDL couldn't adopt window 0x{hwnd:x}: {LastError}" );
+			}
+			finally
+			{
+				SDL_DestroyProperties( properties );
+			}
 
-		if ( window == 0 )
+			var adopted = new SdlWindow( window, owned: true );
+			Sdl.Register( adopted );
+			return adopted;
+		}
+		catch
 		{
-			var error = LastError;
+			if ( window != 0 ) SDL_DestroyWindow( window );
 			Sdl.Quit();
-			throw new SdlException( $"SDL couldn't adopt window 0x{hwnd:x}: {error}" );
+			throw;
 		}
-
-		var adopted = new SdlWindow( window, owned: true );
-		Sdl.Register( adopted );
-		return adopted;
 	}
 
 	void Require()
@@ -234,7 +239,7 @@ public sealed unsafe class SdlWindow : IDisposable
 		set
 		{
 			Require();
-			fixed ( byte* title = Utf8( value ?? "" ) ) SDL_SetWindowTitle( handle, title );
+			fixed ( byte* title = Utf8( value ?? "" ) ) Check( SDL_SetWindowTitle( handle, title ), "SDL_SetWindowTitle" );
 		}
 	}
 
@@ -290,15 +295,23 @@ public sealed unsafe class SdlWindow : IDisposable
 	/// </summary>
 	public void SetPixelSize( int width, int height )
 	{
+		if ( ChangePixelSize( width, height ) ) SyncWindow();
+	}
+
+	/// <summary>Request a drawable size without waiting; observe <see cref="SdlEventKind.WindowPixelSizeChanged"/>.</summary>
+	public void RequestPixelSize( int width, int height ) => ChangePixelSize( width, height );
+
+	bool ChangePixelSize( int width, int height )
+	{
 		Require();
 		var density = PixelDensity;
 		var w = Math.Max( (int)MathF.Round( width / density ), 1 );
 		var h = Math.Max( (int)MathF.Round( height / density ), 1 );
 		var (currentW, currentH) = Size;
-		if ( w == currentW && h == currentH ) return;
+		if ( w == currentW && h == currentH ) return false;
 
 		Check( SDL_SetWindowSize( handle, w, h ), "SDL_SetWindowSize" );
-		SDL_SyncWindow( handle );
+		return true;
 	}
 
 	/// <summary>
@@ -310,11 +323,19 @@ public sealed unsafe class SdlWindow : IDisposable
 		get => (Flags & FlagFullscreen) != 0;
 		set
 		{
-			Require();
-			Check( SDL_SetWindowFullscreen( handle, value ? (byte)1 : (byte)0 ), "SDL_SetWindowFullscreen" );
-			SDL_SyncWindow( handle );
+			RequestFullscreen( value );
+			SyncWindow();
 		}
 	}
+
+	/// <summary>Request fullscreen or windowed mode without waiting for the window system.</summary>
+	public void RequestFullscreen( bool enabled )
+	{
+		Require();
+		Check( SDL_SetWindowFullscreen( handle, enabled ? (byte)1 : (byte)0 ), "SDL_SetWindowFullscreen" );
+	}
+
+	void SyncWindow() => Check( SDL_SyncWindow( handle ), "SDL_SyncWindow" );
 
 	/// <summary>Fullscreen from now on means exclusive, in the current mode of the display it's on.</summary>
 	void ExclusiveMode()
@@ -356,25 +377,43 @@ public sealed unsafe class SdlWindow : IDisposable
 	/// <summary>Minimise it.</summary>
 	public void Minimize()
 	{
+		RequestMinimize();
+		SyncWindow();
+	}
+
+	/// <summary>Request minimisation without waiting for the window system.</summary>
+	public void RequestMinimize()
+	{
 		Require();
 		Check( SDL_MinimizeWindow( handle ), "SDL_MinimizeWindow" );
-		SDL_SyncWindow( handle );
 	}
 
 	/// <summary>Maximise it.</summary>
 	public void Maximize()
 	{
+		RequestMaximize();
+		SyncWindow();
+	}
+
+	/// <summary>Request maximisation without waiting for the window system.</summary>
+	public void RequestMaximize()
+	{
 		Require();
 		Check( SDL_MaximizeWindow( handle ), "SDL_MaximizeWindow" );
-		SDL_SyncWindow( handle );
 	}
 
 	/// <summary>Restore it from minimised or maximised.</summary>
 	public void Restore()
 	{
+		RequestRestore();
+		SyncWindow();
+	}
+
+	/// <summary>Request restoration without waiting for the window system.</summary>
+	public void RequestRestore()
+	{
 		Require();
 		Check( SDL_RestoreWindow( handle ), "SDL_RestoreWindow" );
-		SDL_SyncWindow( handle );
 	}
 
 	/// <summary>The display it's mostly on, or null.</summary>

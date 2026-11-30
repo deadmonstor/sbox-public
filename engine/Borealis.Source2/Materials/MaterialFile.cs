@@ -1,6 +1,7 @@
 using Borealis.Source2.Resources;
 using System.IO;
 using System.Linq;
+using Projection = Borealis.Source2.Resources.Kv3.Projection;
 
 namespace Borealis.Source2.Materials;
 
@@ -58,11 +59,28 @@ public sealed class MaterialFile
 	/// </summary>
 	public int ShaderVersion { get; init; }
 
+	static Projection PairProjection( string value, Projection projection ) => Projection.Array( Projection.Object(
+		("m_name", Projection.Scalar), (value, projection) ) );
+
+	static readonly Projection VectorProjection = Projection.Array( Projection.Scalar, 4 );
+	static readonly Projection DataProjection = Projection.Object(
+		("m_materialName", Projection.Scalar), ("m_shaderName", Projection.Scalar), ("m_shaderVersion", Projection.Scalar),
+		("m_intParams", PairProjection( "m_nValue", Projection.Scalar )),
+		("m_floatParams", PairProjection( "m_flValue", Projection.Scalar )),
+		("m_vectorParams", PairProjection( "m_value", VectorProjection )),
+		("m_textureParams", PairProjection( "m_pValue", Projection.Scalar )),
+		("m_intAttributes", PairProjection( "m_nValue", Projection.Scalar )),
+		("m_floatAttributes", PairProjection( "m_flValue", Projection.Scalar )),
+		("m_vectorAttributes", PairProjection( "m_value", VectorProjection )),
+		("m_textureAttributes", PairProjection( "m_pValue", Projection.Scalar )),
+		("m_stringAttributes", PairProjection( "m_value", Projection.Scalar )),
+		("m_renderAttributesUsed", Projection.Array( Projection.Scalar )) );
+
 	/// <summary>Read a material from its <c>.vmat_c</c> bytes.</summary>
 	public static MaterialFile Read( byte[] data )
 	{
 		var resource = ResourceFile.Read( data );
-		if ( Kv3.Read( resource.Block( "DATA" ) ) is not Dictionary<string, object> root ) throw new InvalidDataException( "Material DATA isn't an object" );
+		var root = Kv3.ReadObject( resource.Block( "DATA" ), DataProjection ) ?? throw new InvalidDataException( "Material DATA isn't an object" );
 
 		var material = new MaterialFile
 		{

@@ -18,6 +18,7 @@ namespace Borealis.Source2.Materials;
 public sealed class TextureFile
 {
 	const int FlagCube = 0x10, FlagVolume = 0x20, FlagArray = 0x40;
+	const long MaxDecodedBytes = 1L << 30;
 
 	// VTEX_Format_t's PNG_RGBA8888 and PNG_DXT5: a PNG file in place of the mips
 	const int PngRgba8888 = 16, PngDxt5 = 18;
@@ -62,6 +63,11 @@ public sealed class TextureFile
 	ContentBuffer[] pooledMips;
 	int[] mipOffsets, filePositions, fileStored;
 	int compression;
+	StoredMipLayout storedLayout;
+
+	// An upgrade can leave the GPU-resident suffix out of its CPU payload.
+	internal int StoredEndMip { get; private init; } = int.MaxValue;
+	internal StoredMipState StoredState => storedLayout is null ? default : new( storedLayout, mipHashes );
 
 	/// <summary>Bytes of the arrays its mips are held in, until <see cref="Release"/> for a pooled read.</summary>
 	public long HeldBytes
@@ -84,6 +90,7 @@ public sealed class TextureFile
 	/// <summary>A read mip's bytes, every slice; decoded now if <see cref="ReadPooled"/> left it to be.</summary>
 	public ReadOnlySpan<byte> Mip( int mip )
 	{
+		if ( mip >= StoredEndMip ) throw new InvalidDataException( $"Mip {mip} is only resident on the GPU" );
 		if ( MipData[mip] is null && !file.IsNull && mip >= TopMip ) DecodeMip( mip );
 		return MipData[mip].AsSpan( mipOffsets?[mip] ?? 0, MipBytes( mip ) );
 	}
@@ -114,7 +121,7 @@ public sealed class TextureFile
 	public void Decode()
 	{
 		if ( file.IsNull ) return;
-		for ( int mip = TopMip; mip < Mips; mip++ )
+		for ( int mip = TopMip, end = Math.Min( Mips, StoredEndMip ); mip < end; mip++ )
 		{
 			if ( MipData[mip] is null ) DecodeMip( mip );
 		}
@@ -122,13 +129,15 @@ public sealed class TextureFile
 		LetFileGo();
 	}
 
-	void DecodeMip( int mip )
+	void DecodeMip( int mip ) => DecodeStoredMip( mip, file.Span.Slice( filePositions[mip], fileStored[mip] ) );
+
+	void DecodeStoredMip( int mip, ReadOnlySpan<byte> source )
 	{
 		var size = MipBytes( mip );
 		var piece = ContentBuffers.Rent( size );
 		try
 		{
-			Decompress( file.Span.Slice( filePositions[mip], fileStored[mip] ), piece.Span, compression );
+			Decompress( source, piece.Span, compression );
 		}
 		catch
 		{
@@ -146,7 +155,7 @@ public sealed class TextureFile
 	void LetFileGo()
 	{
 		if ( file.IsNull ) return;
-		for ( int mip = TopMip; mip < Mips; mip++ )
+		for ( int mip = TopMip, end = Math.Min( Mips, StoredEndMip ); mip < end; mip++ )
 		{
 			if ( pooledMips[mip].IsNull ) return;
 		}
@@ -236,10 +245,13 @@ public sealed class TextureFile
 	/// copies the mips it holds on the GPU and needs only the finer ones decoded.
 	/// </summary>
 	public static TextureFile ReadPooledUndecodedFrom( ContentBuffer file, int top, int undecodedFrom )
+		=> ReadStreamedPrefix( file, top, undecodedFrom, default );
+
+	internal static TextureFile ReadStreamedPrefix( ContentBuffer file, int top, int undecodedFrom, ContentFiles.ReadRevision revision )
 	{
 		try
 		{
-			return Read( file.Span, top, true, file, undecodedFrom, hash: true );
+			return Read( file.Span, top, true, file, undecodedFrom, hash: true, revision );
 		}
 		catch
 		{
@@ -248,10 +260,121 @@ public sealed class TextureFile
 		}
 	}
 
-	static TextureFile Read( ReadOnlySpan<byte> data, int top, bool pooled, ContentBuffer owned, int undecodedFrom, bool hash )
+	internal sealed record StoredMipLayout( ContentFiles.ReadRevision Revision, long[] Boundaries, int Compression,
+		int Width, int Height, int Depth, int Slices, int SourceFormat, Format Format, TextureDimension Dimension, int TailTop );
+
+	internal readonly record struct StoredMipState( StoredMipLayout Layout, long[] Hashes )
+	{
+		internal long HashFrom( int mip ) => HashSuffix( Hashes, mip );
+	}
+
+	static StoredMipLayout KeepLayout( Header header, ContentFiles.ReadRevision revision )
+	{
+		if ( !revision.Stable || header.Png || header.GpuFormat == Format.Unknown ) return null;
+		var boundaries = new long[header.Mips + 1];
+		boundaries[^1] = header.HeaderBytes;
+		try
+		{
+			for ( int mip = header.Mips - 1; mip >= 0; mip-- )
+			{
+				var stored = header.Stored( mip );
+				if ( header.Compression == 0 && stored < header.Size( mip ) ) return null;
+				boundaries[mip] = boundaries[mip + 1] + stored;
+			}
+		}
+		catch ( InvalidDataException )
+		{
+			// A coarser prefix may still be usable when metadata for a finer mip is malformed.
+			return null;
+		}
+		return new( revision, boundaries, header.Compression, header.Width, header.Height, header.Volume ? Math.Max( header.Depth, 1 ) : 1,
+			header.Slices, header.SourceFormat, header.GpuFormat, DimensionOf( header ), header.TailTop );
+	}
+
+	static TextureDimension DimensionOf( Header header )
+		=> header.Volume ? TextureDimension.Texture3D : header.Cube ? (header.Array ? TextureDimension.TextureCubeArray : TextureDimension.TextureCube) : header.Array ? TextureDimension.Texture2DArray : TextureDimension.Texture2D;
+
+	internal static bool TryReadUpgrade( ContentFiles.OpenedSource source, int top, int residentTop, long residentHash, StoredMipState resident,
+		Action<string, int> beforeRead, out TextureFile file )
+	{
+		file = null;
+		var layout = resident.Layout;
+		if ( layout is null || layout.Revision != source.Revision || top < 0 || top >= residentTop
+			|| residentHash == 0 || resident.HashFrom( residentTop ) != residentHash ) return false;
+
+		var bounds = layout.Boundaries;
+		var start = bounds[residentTop];
+		var end = bounds[top];
+		if ( end > source.Revision.Length || end > ContentFiles.MaxPrefixBytes ) return true;
+
+		var length = (int)(end - start);
+		beforeRead?.Invoke( source.Path, 1 );
+		var data = ContentBuffers.Rent( length );
+		try
+		{
+			if ( !source.ReadAt( start, data.Span ) ) return true;
+			var mips = bounds.Length - 1;
+			var hashes = new long[mips];
+			resident.Hashes.AsSpan( residentTop ).CopyTo( hashes.AsSpan( residentTop ) );
+			var read = new TextureFile
+			{
+				Width = layout.Width,
+				Height = layout.Height,
+				Depth = layout.Depth,
+				Slices = layout.Slices,
+				Mips = mips,
+				SourceFormat = layout.SourceFormat,
+				Format = layout.Format,
+				Dimension = layout.Dimension,
+				TopMip = top,
+				TailTop = layout.TailTop,
+				StoredEndMip = residentTop,
+				Pooled = true,
+				MipData = new byte[mips][],
+				pooledMips = new ContentBuffer[mips],
+				mipOffsets = new int[mips],
+				file = data,
+				compression = layout.Compression,
+				mipHashes = hashes,
+				storedLayout = layout,
+			};
+			data = default;
+			try
+			{
+				for ( int mip = residentTop - 1; mip >= top; mip-- )
+				{
+					var at = (int)(bounds[mip + 1] - start);
+					var stored = (int)(bounds[mip] - bounds[mip + 1]);
+					var bytes = read.file.Span.Slice( at, stored );
+					hashes[mip] = Hash( bytes );
+					if ( stored == read.MipBytes( mip ) || layout.Compression == 0 )
+					{
+						read.MipData[mip] = read.file.Array;
+						read.mipOffsets[mip] = read.file.Offset + at;
+					}
+					else read.DecodeStoredMip( mip, bytes );
+				}
+				read.LetFileGo();
+				file = read;
+			}
+			catch
+			{
+				read.Release();
+				throw;
+			}
+			return true;
+		}
+		finally
+		{
+			ContentBuffers.Return( data );
+		}
+	}
+
+	static TextureFile Read( ReadOnlySpan<byte> data, int top, bool pooled, ContentBuffer owned, int undecodedFrom, bool hash, ContentFiles.ReadRevision revision = default )
 	{
 		var header = new Header( data );
 		top = Math.Clamp( top < 0 ? header.TailTop : top, 0, header.Mips - 1 );
+		var layout = KeepLayout( header, revision );
 
 		var mipData = new byte[header.Mips][];
 		var hashes = new long[header.Mips];
@@ -262,11 +385,12 @@ public sealed class TextureFile
 		if ( header.Png )
 		{
 			if ( header.HeaderBytes > data.Length ) throw new InvalidDataException( $"Texture's PNG starts at {header.HeaderBytes}, past {data.Length}" );
-			var (width, height, rgba) = Png.Decode( data[header.HeaderBytes..] );
-			if ( width != header.Width || height != header.Height ) throw new InvalidDataException( $"Texture's PNG is {width}x{height}, not {header.Width}x{header.Height}" );
-			mipData[0] = rgba;
-			for ( int mip = 1; mip < header.Mips; mip++ ) mipData[mip] = Halve( mipData[mip - 1], Math.Max( width >> (mip - 1), 1 ), Math.Max( height >> (mip - 1), 1 ) );
-			top = 0;
+			var pixels = Png.Decode( data[header.HeaderBytes..], header.Width, header.Height );
+			for ( int mip = 0; mip < header.Mips; mip++ )
+			{
+				if ( mip >= top ) mipData[mip] = pixels;
+				if ( mip + 1 < header.Mips ) pixels = Halve( pixels, Math.Max( header.Width >> mip, 1 ), Math.Max( header.Height >> mip, 1 ) );
+			}
 			pooled = false;
 		}
 		else if ( header.GpuFormat != Format.Unknown )
@@ -366,7 +490,7 @@ public sealed class TextureFile
 			Mips = header.Mips,
 			SourceFormat = header.SourceFormat,
 			Format = header.GpuFormat,
-			Dimension = header.Volume ? TextureDimension.Texture3D : header.Cube ? (header.Array ? TextureDimension.TextureCubeArray : TextureDimension.TextureCube) : header.Array ? TextureDimension.Texture2DArray : TextureDimension.Texture2D,
+			Dimension = DimensionOf( header ),
 			MipData = mipData,
 			TopMip = header.GpuFormat == Format.Unknown ? 0 : top,
 			TailTop = header.TailTop,
@@ -378,6 +502,7 @@ public sealed class TextureFile
 			fileStored = storedSizes,
 			compression = header.Compression,
 			mipHashes = hashes,
+			storedLayout = layout,
 			DecodedBytes = decoded,
 		};
 	}
@@ -400,17 +525,19 @@ public sealed class TextureFile
 	/// as it was read; this process's only): two reads of a texture give the same one for the same mips unless the file
 	/// changed between them. 0 when they weren't all read, are a PNG's, or the read didn't hash (only <see cref="ReadPooledUndecodedFrom"/>'s do).
 	/// </summary>
-	public long ContentHash( int from )
+	public long ContentHash( int from ) => from < TopMip ? 0 : HashSuffix( mipHashes, from );
+
+	static long HashSuffix( long[] hashes, int from )
 	{
-		if ( mipHashes is null || from < TopMip || from >= Mips ) return 0;
+		if ( hashes is null || (uint)from >= (uint)hashes.Length ) return 0;
 		var hash = new HashCode();
-		for ( int mip = from; mip < Mips; mip++ )
+		for ( int mip = from; mip < hashes.Length; mip++ )
 		{
-			if ( mipHashes[mip] == 0 ) return 0;
-			hash.Add( mipHashes[mip] );
+			if ( hashes[mip] == 0 ) return 0;
+			hash.Add( hashes[mip] );
 		}
 
-		return (long)(uint)hash.ToHashCode() << 32 | (uint)(Mips - from) | 1L << 31;
+		return (long)(uint)hash.ToHashCode() << 32 | (uint)(hashes.Length - from) | 1L << 31;
 	}
 
 	/// <summary>
@@ -424,7 +551,7 @@ public sealed class TextureFile
 	public static long PrefixNeeded( ReadOnlySpan<byte> prefix, int top )
 	{
 		if ( prefix.Length < 16 ) return 16;
-		var headerSize = BinaryPrimitives.ReadUInt32LittleEndian( prefix );
+		var headerSize = TextureHeader.BytesNeeded( prefix );
 		if ( prefix.Length < headerSize ) return headerSize;
 
 		var header = new Header( prefix );
@@ -435,6 +562,56 @@ public sealed class TextureFile
 		for ( int mip = top; mip < header.Mips; mip++ ) bytes += header.Stored( mip );
 		return bytes;
 	}
+
+	internal static long MetadataNeeded( ReadOnlySpan<byte> prefix, int _ )
+		=> prefix.Length < 16 ? 16 : TextureHeader.BytesNeeded( prefix );
+
+	// Determine the shape and charge for a read-ahead prefix without allocating or decoding any mips.
+	internal static (TextureInfo Info, int Top, long Prefix, long Charge) AheadBytes( ReadOnlySpan<byte> metadata, bool tail, long fileLength )
+	{
+		var header = new Header( metadata );
+		var dimension = DimensionOf( header );
+		var info = new TextureInfo
+		{
+			Width = header.Width,
+			Height = header.Height,
+			Depth = header.Volume ? header.Depth : 1,
+			Layers = header.Cube ? header.Slices / 6 : header.Slices,
+			Mips = header.Mips,
+			Samples = 1,
+			Dimension = dimension,
+			Format = header.GpuFormat,
+			Usage = TextureUsage.Sampled | TextureUsage.CopyDestination | TextureUsage.CopySource,
+		};
+		var top = tail && dimension == TextureDimension.Texture2D && header.GpuFormat != Format.Unknown ? header.TailTop : 0;
+		long prefix = header.Png ? fileLength : header.HeaderBytes;
+		long decoded = header.Png ? 16L * header.Width + 4096 : 0; // PNG scanlines and small working state
+		if ( header.GpuFormat != Format.Unknown )
+		{
+			for ( int mip = header.Png ? 0 : top; mip < header.Mips; mip++ )
+			{
+				var size = header.Size( mip );
+				if ( header.Png )
+				{
+					decoded += size; // Even a PNG tail needs the largest mip to build it.
+					continue;
+				}
+				var stored = header.Stored( mip );
+				if ( header.Compression == 0 && stored < size )
+					throw new InvalidDataException( $"Uncompressed mip {mip} held {stored} bytes, expected {size}" );
+				prefix += stored;
+				if ( header.Compression != 0 && stored != size ) decoded += AheadCapacity( size );
+			}
+		}
+		var input = AheadCapacity( Math.Max( prefix, metadata.Length ) );
+		var headerBuffer = AheadCapacity( metadata.Length );
+		// The source and old prefix can briefly overlap while growing; decompression starts after the old prefix is returned.
+		var extra = Math.Max( decoded, input > headerBuffer ? headerBuffer : 0 );
+		return (info, top, prefix, input > long.MaxValue - extra ? long.MaxValue : input + extra);
+	}
+
+	static long AheadCapacity( long bytes ) => bytes > ContentBuffers.LargestPooled
+		? bytes : System.Numerics.BitOperations.RoundUpToPowerOf2( (uint)Math.Max( 4096, bytes ) );
 
 	/// <summary>The <c>VTEX_Header_t</c>, and each mip's stored size, read from the file's bytes as they're needed.</summary>
 	readonly ref struct Header
@@ -448,10 +625,13 @@ public sealed class TextureFile
 
 		public Header( ReadOnlySpan<byte> data )
 		{
-			var (headerBytes, offset, dataSize) = ResourceFile.FindBlock( data, "DATA"u8 );
+			_ = TextureHeader.BytesNeeded( data );
+			var (headerBytes, offset, dataSize) = ResourceFile.FindMetadataBlock( data, "DATA"u8 );
 			if ( dataSize < 40 ) throw new InvalidDataException( $"Texture header of {dataSize} bytes" );
 			HeaderBytes = headerBytes;
-			var header = data[offset..];
+			var header = data.Slice( offset, dataSize );
+			var version = BinaryPrimitives.ReadUInt16LittleEndian( header );
+			if ( version != 1 ) throw new InvalidDataException( $"Texture header version {version}, expected 1" );
 			var flags = BinaryPrimitives.ReadUInt16LittleEndian( header[2..] );
 			Width = BinaryPrimitives.ReadUInt16LittleEndian( header[20..] );
 			Height = BinaryPrimitives.ReadUInt16LittleEndian( header[22..] );
@@ -459,53 +639,76 @@ public sealed class TextureFile
 			SourceFormat = header[26];
 			Mips = Math.Max( (int)header[27], 1 );
 			Png = SourceFormat is PngRgba8888 or PngDxt5;
-			var extraStart = offset + 32;
-			var extraOffset = BinaryPrimitives.ReadInt32LittleEndian( header[32..] );
+			var extraStart = 32L + BinaryPrimitives.ReadInt32LittleEndian( header[32..] );
 			var extraCount = BinaryPrimitives.ReadInt32LittleEndian( header[36..] );
-			if ( extraCount < 0 || extraCount > data.Length / 12 ) throw new InvalidDataException( $"Texture has {extraCount} extra data entries" );
+			if ( extraCount < 0 || extraCount != 0 && (extraStart < 40 || extraCount * 12L > header.Length - extraStart) )
+				throw new InvalidDataException( $"Texture has an invalid metadata table of {extraCount} extra data entries" );
 
 			Cube = (flags & FlagCube) != 0;
 			Array = (flags & FlagArray) != 0;
 			Volume = (flags & FlagVolume) != 0;
 			Slices = (Array ? Math.Max( Depth, 1 ) : 1) * (Cube ? 6 : 1);
 			GpuFormat = Png ? Format.RGBA8Unorm : FormatOf( SourceFormat );
+			if ( Width <= 0 || Height <= 0 || Volume && (Cube || Array || Depth == 0) || Cube && Width != Height
+				|| Png && (Slices != 1 || Volume) )
+				throw new InvalidDataException( $"Invalid compiled texture shape {Width}x{Height}x{Depth}, flags {flags:X}" );
+			var fullMips = System.Numerics.BitOperations.Log2( (uint)Math.Max( Math.Max( Width, Height ), Volume ? Depth : 1 ) ) + 1;
+			if ( Mips > fullMips ) throw new InvalidDataException( $"Texture has {Mips} mips but its shape supports at most {fullMips}" );
 
 			// The PNG is the first mip, the rest made from it (all the way down where the header lists one, as Source 2 mips
 			// it on load); one image only
-			if ( Png ) Mips = Slices > 1 || Volume ? 1 : Mips > 1 ? Mips : System.Numerics.BitOperations.Log2( (uint)Math.Max( Math.Max( Width, Height ), 1 ) ) + 1;
+			if ( Png && Mips == 1 ) Mips = fullMips;
 
 			// Compressed mip sizes, if any
 			compressedSizes = default;
 			Compression = 0;
 			for ( int i = 0; i < extraCount; i++ )
 			{
-				var entry = Within( data, (long)extraStart + extraOffset + i * 12L, 12 );
-				var type = BinaryPrimitives.ReadInt32LittleEndian( data[entry..] );
+				var entry = (int)extraStart + i * 12;
+				var type = BinaryPrimitives.ReadInt32LittleEndian( header[entry..] );
 				if ( type != 4 ) continue;
 
-				var start = Within( data, entry + 4L + BinaryPrimitives.ReadInt32LittleEndian( data[(entry + 4)..] ), 12 );
-				Compression = BinaryPrimitives.ReadInt32LittleEndian( data[start..] );
-				var sizeCount = BinaryPrimitives.ReadInt32LittleEndian( data[(start + 8)..] );
-				if ( sizeCount < 0 ) throw new InvalidDataException( $"Texture lists {sizeCount} compressed mip sizes" );
-				var sizesStart = Within( data, start + 4L + BinaryPrimitives.ReadInt32LittleEndian( data[(start + 4)..] ), sizeCount * 4L );
-				compressedSizes = data.Slice( sizesStart, sizeCount * 4 );
+				var length = BinaryPrimitives.ReadInt32LittleEndian( header[(entry + 8)..] );
+				var start = Within( header, entry + 4L + BinaryPrimitives.ReadInt32LittleEndian( header[(entry + 4)..] ), length );
+				if ( length < 12 ) throw new InvalidDataException( "Texture compression metadata is too short" );
+				CheckStructuralOverlap( start, length, extraStart, extraCount );
+				var sizes = header.Slice( start, length );
+				Compression = BinaryPrimitives.ReadInt32LittleEndian( sizes );
+				var sizeCount = BinaryPrimitives.ReadInt32LittleEndian( sizes[8..] );
+				if ( sizeCount < 0 || sizeCount > Mips ) throw new InvalidDataException( $"Texture lists {sizeCount} compressed mip sizes" );
+				// The extra entry describes the compression record, not the mip-size array its relative offset points to.
+				var sizesStart = Within( header, start + 4L + BinaryPrimitives.ReadInt32LittleEndian( sizes[4..] ), sizeCount * 4L );
+				if ( sizeCount != 0 )
+				{
+					CheckStructuralOverlap( sizesStart, sizeCount * 4, extraStart, extraCount );
+					if ( sizesStart < start + 12 && sizesStart + sizeCount * 4 > start )
+						throw new InvalidDataException( "Texture mip sizes overlap their compression record's fields" );
+				}
+				compressedSizes = header.Slice( sizesStart, sizeCount * 4 );
 			}
 
 			TailTop = Mips - 1;
-			if ( GpuFormat == Format.Unknown || Png ) return;
+			if ( GpuFormat == Format.Unknown ) return;
 
 			long tail = 0;
 			for ( int mip = Mips - 1; mip >= 0; mip-- )
 			{
 				tail += Size( mip );
 				if ( tail <= TailBytes ) TailTop = mip;
+				if ( tail > MaxDecodedBytes ) throw new InvalidDataException( $"Texture's mip chain exceeds {MaxDecodedBytes} decoded bytes" );
 			}
+		}
+
+		static void CheckStructuralOverlap( int start, int length, long table, int count )
+		{
+			if ( start < 40 || (start < table + count * 12L && start + (long)length > table) )
+				throw new InvalidDataException( "Texture compression metadata overlaps its header or extra data descriptors" );
 		}
 
 		/// <summary>Where <paramref name="length"/> bytes at <paramref name="at"/> start, when they're all in the data.</summary>
 		static int Within( ReadOnlySpan<byte> data, long at, long length )
 		{
-			if ( at < 0 || at + length > data.Length ) throw new InvalidDataException( $"Texture header field of {length} bytes at {at} runs past {data.Length}" );
+			if ( length < 0 || at < 0 || length > data.Length - at ) throw new InvalidDataException( $"Texture header field of {length} bytes at {at} runs past {data.Length}" );
 			return (int)at;
 		}
 
@@ -516,6 +719,12 @@ public sealed class TextureFile
 			if ( mip * 4 >= compressedSizes.Length ) return Size( mip );
 			var stored = BinaryPrimitives.ReadUInt32LittleEndian( compressedSizes[(mip * 4)..] );
 			if ( stored > int.MaxValue ) throw new InvalidDataException( $"Mip {mip} of {stored} bytes" );
+			if ( Compression != 0 )
+			{
+				var size = Size( mip );
+				var possible = Compression == 1 ? stored * 255L + 64 : stored * 32768L;
+				if ( stored == 0 || size > possible ) throw new InvalidDataException( $"Mip {mip} cannot expand from {stored} to {size} bytes" );
+			}
 			return (int)stored;
 		}
 
@@ -587,10 +796,13 @@ public sealed class TextureFile
 	/// </summary>
 	public TextureHandle Create( Device gpu, string name )
 	{
+		var deferred = gpu.HasDeferredUploads;
+		if ( deferred ) Decode(); // Do not record a partial texture if the compressed data is invalid.
 		var texture = CreateEmpty( gpu, name );
 		try
 		{
-			for ( int mip = TopMip; mip < Mips; mip++ ) Write( gpu, texture, mip );
+			if ( deferred ) Upload( gpu.DeferredTextureTransfer( texture ) );
+			else for ( int mip = TopMip; mip < Mips; mip++ ) Write( gpu, texture, mip );
 		}
 		catch
 		{
@@ -605,11 +817,11 @@ public sealed class TextureFile
 	/// A sampled texture of the mips read (<see cref="TopMip"/> its first), nothing written yet: fill each with
 	/// <see cref="Write"/>.
 	/// </summary>
-	public TextureHandle CreateEmpty( Device gpu, string name )
+	public TextureHandle CreateEmpty( Device gpu, string name, bool replacement = false )
 	{
 		if ( Format == Format.Unknown ) throw new NotSupportedException( $"{name}: VTEX format {SourceFormat} has no Borealis.Gpu form" );
 
-		return gpu.CreateTexture( new TextureInfo
+		var info = new TextureInfo
 		{
 			Width = Math.Max( Width >> TopMip, 1 ),
 			Height = Math.Max( Height >> TopMip, 1 ),
@@ -622,7 +834,8 @@ public sealed class TextureFile
 			Usage = TextureUsage.Sampled | TextureUsage.CopyDestination | TextureUsage.CopySource,
 			Name = name,
 			Content = true,
-		} );
+		};
+		return replacement ? gpu.CreateTextureReplacement( info ) : gpu.CreateTexture( info );
 	}
 
 	/// <summary>Where each mip is stored in a texture's file, how many bytes it's stored in and how many it decodes to; for tests.</summary>
@@ -685,23 +898,27 @@ public sealed class TextureFile
 
 	/// <summary>
 	/// As <see cref="Create(Device, string)"/>, with every mip and slice written by <paramref name="list"/> instead of a
-	/// submission that waits: readable (<see cref="ImageLayout.ShaderRead"/>) once the list has run.
+	/// submission that waits: readable (<see cref="ImageLayout.ShaderRead"/>) once the list has run. A preparation
+	/// failure leaves the list's recording unchanged.
 	/// </summary>
 	public TextureHandle Create( Device gpu, string name, CommandList list )
 	{
+		Decode();
 		var texture = CreateEmpty( gpu, name );
-		list.Barrier( TextureBarrier.Transition( texture, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
-		for ( int mip = TopMip; mip < Mips; mip++ )
+		try
 		{
-			var data = Mip( mip );
-			var size = data.Length / Slices;
-			int width = Math.Max( Width >> mip, 1 ), height = Math.Max( Height >> mip, 1 );
-			for ( int slice = 0; slice < Slices; slice++ ) list.UpdateTexture( texture, data.Slice( slice * size, size ), mip - TopMip, slice, width, height );
+			Upload( new Device.TextureTransfer( list, texture ) );
+			return texture;
 		}
-
-		list.Barrier( TextureBarrier.Transition( texture, ImageLayout.CopyDestination, ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.ShaderRead ) );
-		return texture;
+		catch
+		{
+			gpu.Destroy( texture );
+			throw;
+		}
 	}
+
+	void Upload( Device.TextureTransfer transfer )
+		=> transfer.Initialize( MipData.AsSpan( TopMip ), mipOffsets is null ? default : mipOffsets.AsSpan( TopMip ) );
 
 	/// <summary>Bytes <see cref="Stage"/> writes: every mip read, each slice from a 16-byte boundary.</summary>
 	public long StagedBytes
@@ -712,7 +929,7 @@ public sealed class TextureFile
 			for ( int mip = TopMip; mip < Mips; mip++ )
 			{
 				var size = MipBytes( mip ) / Slices;
-				for ( int slice = 0; slice < Slices; slice++ ) at = Staged( at ) + size;
+				at = Staged( at ) + (Slices - 1) * Staged( size ) + size;
 			}
 
 			return at;
@@ -736,12 +953,14 @@ public sealed class TextureFile
 
 	/// <summary>
 	/// Copy every mip read and slice into <paramref name="staging"/>, an upload buffer of at least <see cref="StagedBytes"/>,
-	/// for <see cref="CopyStaged"/> to copy into <see cref="CreateEmpty"/>'s texture later. Any thread: what reads a big
+	/// for <see cref="CopyStaged(CommandList, BufferHandle, TextureHandle)"/> to copy into <see cref="CreateEmpty"/>'s texture later. Any thread: what reads a big
 	/// texture ahead stages it too, so the frame that makes it only records copies. Mips <see cref="ReadPooled"/> left
 	/// compressed are decoded straight into it where it's mapped and their slices lie end to end there.
 	/// </summary>
 	public void Stage( Device gpu, BufferHandle staging )
 	{
+		ArgumentOutOfRangeException.ThrowIfGreaterThan( StagedBytes, gpu.SizeOf( staging ), nameof( staging ) );
+
 		long at = 0;
 		var mapped = !file.IsNull ? Mapped( gpu, staging ) : default;
 		for ( int mip = TopMip; mip < Mips; mip++ )
@@ -784,8 +1003,12 @@ public sealed class TextureFile
 	/// list has run.
 	/// </summary>
 	public void CopyStaged( CommandList list, BufferHandle staging, TextureHandle texture )
+		=> CopyStaged( new Device.TextureTransfer( list, texture ), staging );
+
+	/// <summary>Upload all staged mips and slices through a texture transfer recorder.</summary>
+	public void CopyStaged( Device.TextureTransfer transfer, BufferHandle staging )
 	{
-		list.Barrier( TextureBarrier.Transition( texture, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
+		transfer.Barrier( TextureBarrier.Transition( default, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
 		long at = 0;
 		for ( int mip = TopMip; mip < Mips; mip++ )
 		{
@@ -794,11 +1017,11 @@ public sealed class TextureFile
 			for ( int slice = 0; slice < Slices; slice++ )
 			{
 				at = Staged( at );
-				list.CopyBufferToTexture( staging, at, texture, mip - TopMip, slice, width, height );
+				transfer.CopyFrom( staging, at, mip - TopMip, slice, width, height );
 				at += size;
 			}
 		}
 
-		list.Barrier( TextureBarrier.Transition( texture, ImageLayout.CopyDestination, ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.ShaderRead ) );
+		transfer.Barrier( TextureBarrier.Transition( default, ImageLayout.CopyDestination, ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.ShaderRead ) );
 	}
 }

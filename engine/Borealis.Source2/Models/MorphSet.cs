@@ -61,7 +61,7 @@ public sealed class MorphSet
 		var width = Math.Min( RuntimeRowLength, vertexCount );
 		var height = (vertexCount - 1) / width + 1;
 		var atlasHeight = (long)height * morphs.Count * 2;
-		if ( atlasHeight > short.MaxValue ) return null;
+		if ( height > 1022 || atlasHeight > short.MaxValue ) return null;
 
 		var datas = new MorphData[morphs.Count];
 		var scales = new (float Offset, float Step)[morphs.Count * 2 * 3];
@@ -227,7 +227,7 @@ public sealed class MorphSet
 							break;
 						}
 
-					case FlexOpCode.Dominate when k >= op.Index + 1:
+					case FlexOpCode.Dominate when op.Index > 0 && op.Index < k:
 						{
 							var km = k - op.Index;
 							var dv = stack[km];

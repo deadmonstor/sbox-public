@@ -70,6 +70,9 @@ public sealed class ShaderVariant
 	/// <summary>Whether its stages were compiled from the shader's module (<see cref="IShaderModules"/>) rather than its programs.</summary>
 	public bool FromModule { get; }
 
+	/// <summary>Whether the source generation this variant came from is still current.</summary>
+	public bool HasCurrentPassSource => (Vertex ?? Pixel ?? Compute ?? Task ?? Mesh)?.Generation?.IsCurrent != false;
+
 	/// <summary>
 	/// How its vertex stage expands the draw's primitives, where the <c>.shader</c> had a geometry stage; none for a
 	/// stage that draws the vertices it's given.
@@ -89,17 +92,11 @@ public sealed class ShaderVariant
 
 		// Bindings, each from the SPIR-V and given its meaning by the stage's variables
 		var resources = new List<ShaderResource>();
-		foreach ( var stage in new[] { vertex, pixel, compute, task, mesh } )
+		var stages = new[] { vertex, pixel, compute, task, mesh };
+		foreach ( var stage in stages )
 		{
 			if ( stage?.Bytecode is null ) continue;
-			var flags = stage.Type switch
-			{
-				ShaderProgramType.Vertex => ShaderStages.Vertex,
-				ShaderProgramType.Pixel => ShaderStages.Fragment,
-				ShaderProgramType.Task => ShaderStages.Task,
-				ShaderProgramType.Mesh => ShaderStages.Mesh,
-				_ => ShaderStages.Compute,
-			};
+			var flags = StageFlags( stage );
 
 			foreach ( var binding in stage.Reflection.Bindings )
 			{
@@ -110,17 +107,43 @@ public sealed class ShaderVariant
 				if ( binding.Set >= ShaderAbi.BindlessSet ) continue;
 				if ( binding.Dimension is SpirvImageDimension.Buffer or SpirvImageDimension.SubpassData )
 					throw new InvalidDataException( $"{shader.Name}: binding {binding.Set}.{binding.Binding} is a texel buffer or input attachment, which Borealis.Gpu doesn't bind" );
+				if ( binding.Count != 1 )
+					throw new InvalidDataException( $"{shader.Name}: binding {binding.Set}.{binding.Binding} is a descriptor array; Borealis draws bind one resource per ordinary slot. Use the bindless set instead." );
 
+				var described = stage.Describe( binding, flags );
 				var existing = resources.FindIndex( r => r.Set == binding.Set && r.Binding == binding.Binding );
 				if ( existing >= 0 )
 				{
-					resources[existing] = resources[existing] with { Stages = resources[existing].Stages | flags };
+					var first = resources[existing];
+					if ( first.Type != described.Type || first.Count != described.Count || first.Dimension != described.Dimension
+						|| first.Kind != ShaderResourceKind.Unknown && described.Kind != ShaderResourceKind.Unknown
+							&& (first.Kind != described.Kind || first.Variable?.Source != described.Variable?.Source
+								|| !string.Equals( first.Name, described.Name, StringComparison.OrdinalIgnoreCase )
+								|| first.Kind == ShaderResourceKind.Sampler && !first.Sampler.Equals( described.Sampler )) )
+						throw new InvalidDataException( $"{shader.Name}: binding {binding.Set}.{binding.Binding} disagrees between {first.Stages} and {flags}" );
+					var known = first.Kind == ShaderResourceKind.Unknown ? described : first;
+					resources[existing] = known with { Stages = first.Stages | flags };
 					continue;
 				}
 
-				resources.Add( stage.Describe( binding, flags ) );
+				resources.Add( described );
 			}
 		}
+		foreach ( var resource in resources )
+		{
+			var flags = (int)resource.Stages;
+			if ( resource.Kind != ShaderResourceKind.MaterialConstants || (flags & (flags - 1)) == 0 ) continue;
+
+			// MaterialLayout.StageOf writes one stage's buffer for the entire set, not a union of the shared declarations.
+			var writer = resource.Set == ShaderAbi.FragmentSet ? pixel : compute ?? vertex ?? mesh;
+			foreach ( var stage in stages )
+			{
+				if ( stage?.Bytecode is null || (resource.Stages & StageFlags( stage )) == 0 ) continue;
+				if ( writer is null || !writer.CoversMaterialConstants( stage, resource.Set, resource.Binding ) )
+					throw new InvalidDataException( $"{shader.Name}: shared binding {resource.Set}.{resource.Binding} has incompatible material constants for {stage.Type} (written by {writer?.Type})" );
+			}
+		}
+
 
 		resources.Sort( ( a, b ) => a.Set != b.Set ? a.Set.CompareTo( b.Set ) : a.Binding.CompareTo( b.Binding ) );
 		this.resources = [.. resources];
@@ -149,6 +172,15 @@ public sealed class ShaderVariant
 		VertexInputs = inputs;
 		State = ShaderPipelineState.Resolve( pixel );
 	}
+
+	static ShaderStages StageFlags( ShaderStage stage ) => stage.Type switch
+	{
+		ShaderProgramType.Vertex => ShaderStages.Vertex,
+		ShaderProgramType.Pixel => ShaderStages.Fragment,
+		ShaderProgramType.Task => ShaderStages.Task,
+		ShaderProgramType.Mesh => ShaderStages.Mesh,
+		_ => ShaderStages.Compute,
+	};
 
 	/// <summary>
 	/// A graphics pipeline description for this variant into targets of these formats, with vertex inputs fed by
@@ -188,6 +220,8 @@ public sealed class ShaderVariant
 			StencilWriteMask = state.StencilWriteMask,
 			Blend = state.Blend,
 			AlphaToCoverage = state.AlphaToCoverage && samples > 1,
+			SampleMask = state.SampleMask,
+			MultisampleLines = state.MultisampleLines,
 			ColorFormats = colors,
 			DepthFormat = depth,
 			Samples = samples,
@@ -284,13 +318,14 @@ public sealed class ShaderStage
 	const uint LegacySpecializedConstantsBakedId = 68;
 	const uint LegacyGpuDrivenMaterialPerDrawId = 120;
 
-	bool LegacySpecializationIds => Program.VcsVersion is > 0 and < ShaderFile.ReservedSpecializationIdsVcsVersion;
+	static bool UsesLegacySpecializationIds( ShaderProgram program ) => program.VcsVersion is > 0 and < ShaderFile.ReservedSpecializationIdsVcsVersion;
+	static uint BakedIdFor( ShaderProgram program ) => UsesLegacySpecializationIds( program ) ? LegacySpecializedConstantsBakedId : SpecializedConstantsBakedId;
 
 	/// <summary><c>SpecializedConstantsBaked</c>'s id in this stage's file.</summary>
-	public uint BakedId => LegacySpecializationIds ? LegacySpecializedConstantsBakedId : SpecializedConstantsBakedId;
+	public uint BakedId => BakedIdFor( Program );
 
 	/// <summary>The GPU-driven pixel switch's id in this stage's file (<see cref="GpuDrivenMaterialPerDrawId"/>).</summary>
-	public uint MaterialPerDrawId => LegacySpecializationIds ? LegacyGpuDrivenMaterialPerDrawId : GpuDrivenMaterialPerDrawId;
+	public uint MaterialPerDrawId => UsesLegacySpecializationIds( Program ) ? LegacyGpuDrivenMaterialPerDrawId : GpuDrivenMaterialPerDrawId;
 
 	readonly ShaderVariable[] variables;
 	readonly Dictionary<(int Set, int Register), SamplerInfo> samplers = new();
@@ -316,6 +351,11 @@ public sealed class ShaderStage
 
 	/// <summary>Its module on the device; default when it has no shader.</summary>
 	public ShaderHandle Module { get; }
+
+	internal IShaderModuleGeneration Generation { get; }
+
+	/// <summary>Whether this stage's tracked pass source still selects it for new work.</summary>
+	public bool HasCurrentPassSource => Generation?.IsCurrent != false;
 
 	/// <summary>Its SPIR-V's bindings and inputs.</summary>
 	public SpirvReflection Reflection { get; }
@@ -346,12 +386,10 @@ public sealed class ShaderStage
 
 	readonly bool gpuDrivenModule;
 
-	internal ShaderStage( ShaderLibrary library, ShaderProgramType type, ShaderProgram program, StaticCombo combo, DynamicCombo dynamic, Func<string, int?> attributes, ReadOnlySpan<int> features )
+	internal ShaderStage( ShaderLibrary library, ShaderProgramType type, ShaderProgram program, StaticCombo combo, DynamicCombo dynamic, ReadOnlySpan<CompiledOverride> overrides )
 	{
-		ShaderExpressionContext expressions = null;
 		var filters = new Dictionary<(int Set, int Register), int>();
-		var evaluatedRenderStates = new Dictionary<ShaderVariable, float>( ReferenceEqualityComparer.Instance );
-		EvaluatedRenderStates = evaluatedRenderStates;
+		Dictionary<ShaderVariable, float> evaluatedRenderStates = null;
 		Type = type;
 		Program = program;
 		Static = combo;
@@ -361,19 +399,27 @@ public sealed class ShaderStage
 
 		if ( Bytecode is not null )
 		{
-			Module = library.Module( Bytecode, $"{program.Shader.Name} {type}" );
-			library.Remember( program, combo.Id, dynamic.Id );
 			Reflection = library.Reflect( Bytecode );
+			Module = library.Module( Bytecode, $"{program.Shader.Name} {type}", program.Shader );
+			library.Remember( program, combo.Id, dynamic.Id );
 		}
 
-		var constants = new List<SpecializationConstant>( Bytecode?.Constants ?? [] );
-		var specialized = false;
+		var specializationCount = 0;
+		while ( specializationCount < overrides.Length && overrides[specializationCount].Key >= 0 ) specializationCount++;
+		var defaults = Bytecode?.Constants ?? [];
+		var constantCount = defaults.Length + specializationCount;
+		Constants = constantCount == 0 ? [] : new SpecializationConstant[constantCount];
+		defaults.AsSpan().CopyTo( Constants );
+		for ( int i = 0; i < specializationCount; i++ )
+			Constants[defaults.Length + i] = new( (uint)overrides[i].Key, overrides[i].Value );
+		var expressions = overrides[specializationCount..];
 		var materialConstants = new List<(ShaderVariable, int)>();
 		var renderStates = new List<(int, ShaderVariable)>();
 		var recordTextures = new List<(ShaderVariable, int)>();
 
-		foreach ( var binding in dynamic.Variables )
+		for ( int i = 0; i < dynamic.Variables.Length; i++ )
 		{
+			var binding = dynamic.Variables[i];
 			var variable = variables[binding.Variable];
 			if ( variable.Register == RegisterType.Texture && binding.Offset >= ShaderLibrary.GpuDrivenTextureRegister )
 			{
@@ -387,20 +433,13 @@ public sealed class ShaderStage
 					materialConstants.Add( (variable, binding.Offset * 4) );
 					break;
 
-				case RegisterType.Specialization:
-					specialized = true;
-					var value = variable.Source == VariableSource.Attribute ? attributes?.Invoke( variable.Attribute ) : null;
-					if ( value is { } v && !constants.Exists( c => c.Id == (uint)binding.Offset ) ) constants.Add( new SpecializationConstant( (uint)binding.Offset, (uint)v ) );
-					break;
-
 				case RegisterType.SamplerState:
 					var key = (binding.Set, binding.Offset);
 					var state = variable.IntDefault[0];
-					if ( variable.Source is VariableSource.Expression or VariableSource.MaterialAndExpression )
+					if ( !expressions.IsEmpty && expressions[0].Key == ~i )
 					{
-						expressions ??= ExpressionContext( combo, dynamic, features );
-						state = Evaluate( variable, expressions );
-						ExpressionStates += $"{binding.Set}.{binding.Offset}.{variable.RenderStateId}={state};";
+						state = (int)expressions[0].Value;
+						expressions = expressions[1..];
 					}
 
 					samplers[key] = ApplySampler( samplers.TryGetValue( key, out var sampler ) ? sampler : DefaultSampler, variable, state );
@@ -409,10 +448,10 @@ public sealed class ShaderStage
 
 				case RegisterType.RenderState:
 					renderStates.Add( (variable.RenderStateId, variable) );
-					if ( EvaluateRenderState( variable, ref expressions, combo, dynamic, features ) is { } evaluated )
+					if ( !expressions.IsEmpty && expressions[0].Key == ~i )
 					{
-						evaluatedRenderStates[variable] = evaluated;
-						ExpressionStates += $"r{variable.RenderStateId}={evaluated};";
+						(evaluatedRenderStates ??= new( ReferenceEqualityComparer.Instance ))[variable] = BitConverter.UInt32BitsToSingle( expressions[0].Value );
+						expressions = expressions[1..];
 					}
 
 					break;
@@ -452,13 +491,7 @@ public sealed class ShaderStage
 			samplers[key] = sampler;
 		}
 
-		// A SpecializedConstant() also stays a constant buffer member, which a pipeline reads unless SpecializedConstantsBaked
-		// says its specialization constants hold the values (VFX_SPECIALIZED_CONSTANTS_BAKED_ID): every pipeline here is made with them
-		var baked = BakedId;
-		if ( specialized && !constants.Exists( c => c.Id == baked ) ) constants.Add( new SpecializationConstant( baked, 1 ) );
-
-
-		Constants = [.. constants];
+		EvaluatedRenderStates = evaluatedRenderStates;
 		MaterialConstants = materialConstants;
 		RenderStates = renderStates;
 		RecordTextures = recordTextures;
@@ -472,9 +505,10 @@ public sealed class ShaderStage
 	/// variables, one static and one dynamic combo, its <c>$Globals</c> as the material constants, its render states as
 	/// literals over the defaults.
 	/// </summary>
-	internal ShaderStage( ShaderLibrary library, ShaderFile shader, ModuleStage stage )
+	internal ShaderStage( ShaderLibrary library, ShaderFile shader, ModuleStage stage, IShaderModuleGeneration generation )
 	{
 		EvaluatedRenderStates = new Dictionary<ShaderVariable, float>( ReferenceEqualityComparer.Instance );
+		Generation = generation;
 		Type = stage.Type;
 
 		var all = new List<ShaderVariable>();
@@ -504,7 +538,7 @@ public sealed class ShaderStage
 		Dynamic = new DynamicCombo { Id = 0, Shader = Bytecode, Variables = [], ConstantBuffer = (-1, -1), RenderState = new ShaderRenderState() };
 		if ( Bytecode is not null )
 		{
-			Module = library.Module( Bytecode, stage.Name ?? $"{shader.Name} {stage.Type}" );
+			Module = library.Module( Bytecode, stage.Name ?? $"{shader.Name} {stage.Type}", (object)generation ?? shader );
 			Reflection = library.Reflect( Bytecode );
 		}
 
@@ -583,6 +617,75 @@ public sealed class ShaderStage
 		_ => 0,
 	};
 
+	// The descriptor range comes from this stage. Another stage can read a subset, but only if this stage fills it.
+	internal bool CoversMaterialConstants( ShaderStage reader, int set, int binding )
+	{
+		var (writerSet, writerBinding, size) = MaterialBuffer;
+		var (readerSet, readerBinding, requiredSize) = reader.MaterialBuffer;
+		if ( writerSet != set || writerBinding != binding || readerSet != set || readerBinding != binding
+			|| requiredSize <= 0 || size < requiredSize ) return false;
+		if ( ReferenceEquals( this, reader ) || reader.MaterialConstants.Count == 0 ) return true;
+
+		var members = new Dictionary<int, ShaderVariable>( MaterialConstants.Count );
+		for ( int i = 0; i < MaterialConstants.Count; i++ )
+		{
+			var (variable, offset) = MaterialConstants[i];
+			var bytes = Components( variable.Type ) * 4;
+			if ( bytes > 0 && offset >= 0 && offset <= size - bytes && !members.TryAdd( offset, variable ) ) return false;
+		}
+
+		for ( int i = 0; i < reader.MaterialConstants.Count; i++ )
+		{
+			var (variable, offset) = reader.MaterialConstants[i];
+			var components = Components( variable.Type );
+			if ( components == 0 || offset < 0 || offset > requiredSize - components * 4
+				|| !members.TryGetValue( offset, out var written ) || !SameMaterialConstant( written, reader, variable, components ) )
+				return false;
+		}
+
+		return true;
+	}
+
+	bool SameMaterialConstant( ShaderVariable written, ShaderStage reader, ShaderVariable read, int components )
+	{
+		const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
+		if ( written.Type != read.Type || written.Source != read.Source ) return false;
+
+		switch ( read.Source )
+		{
+			case VariableSource.Material or VariableSource.MaterialAndExpression or VariableSource.FeatureToInt or VariableSource.FeatureToBool or VariableSource.FeatureToFloat:
+				if ( !string.Equals( written.Name, read.Name, comparison ) ) return false;
+				break;
+			case VariableSource.Attribute:
+				if ( !string.Equals( written.Attribute, read.Attribute, comparison ) ) return false;
+				break;
+			case VariableSource.TextureDimensions or VariableSource.InvTextureDimensions or VariableSource.TextureDimensionsLog2:
+				var a = SourceVariable( written.SourceIndex );
+				var b = reader.SourceVariable( read.SourceIndex );
+				if ( !string.Equals( a?.Name, b?.Name, comparison ) || !string.Equals( a?.Attribute, b?.Attribute, comparison ) ) return false;
+				break;
+		}
+
+		// Matrix defaults are identity and feature values ignore defaults.
+		if ( components > 4 || read.Source is VariableSource.FeatureToInt or VariableSource.FeatureToBool or VariableSource.FeatureToFloat ) return true;
+		for ( int i = 0; i < components; i++ )
+		{
+			if ( read.Type is >= VariableType.Bool and <= VariableType.Bool4 )
+			{
+				if ( (written.IntDefault[i] != 0) != (read.IntDefault[i] != 0) ) return false;
+			}
+			else if ( read.Type is >= VariableType.Int and <= VariableType.Int4 )
+			{
+				if ( written.IntDefault[i] != read.IntDefault[i] ) return false;
+			}
+			else if ( BitConverter.SingleToInt32Bits( written.FloatDefault[i] ) != BitConverter.SingleToInt32Bits( read.FloatDefault[i] ) ) return false;
+		}
+
+		return true;
+	}
+
+	ShaderVariable SourceVariable( int index ) => (uint)index < (uint)variables.Length ? variables[index] : null;
+
 	/// <summary>
 	/// A sampler's state before its own states apply: native's <c>DefaultSamplerStateDesc</c>, anisotropic and wrapped, so a
 	/// sampler declared without a filter (<c>g_sDefault</c>) filters anisotropically.
@@ -592,12 +695,69 @@ public sealed class ShaderStage
 	/// <summary><c>RsFilter_t</c> ANISOTROPIC.</summary>
 	const int AnisotropicFilter = 0x55;
 
-	/// <summary>
-	/// Sampler states set by expressions, with their values (<c>Material.CommonInputs.hlsl</c>'s <c>TextureFiltering</c> picks
-	/// its filter by <c>F_TEXTURE_FILTERING</c>); empty when none are. Materials that share combos but evaluate these
-	/// differently don't share a variant.
-	/// </summary>
-	internal string ExpressionStates { get; } = "";
+	// Nonnegative keys are specialization ids; negative keys are complemented expression binding indices.
+	internal readonly record struct CompiledOverride( int Key, uint Value );
+
+	internal static int ResolveOverrides( StaticCombo combo, DynamicCombo dynamic, ReadOnlySpan<int> features, Span<CompiledOverride> overrides,
+		Func<string, int?> readAttribute, ReadOnlySpan<string> names, ReadOnlySpan<int?> attributes )
+	{
+		var program = combo.Program;
+		var defaults = dynamic.Shader?.Constants ?? [];
+		ShaderExpressionContext expressions = null;
+		var count = 0;
+		var specialized = false;
+		for ( int i = 0; i < dynamic.Variables.Length; i++ )
+		{
+			var binding = dynamic.Variables[i];
+			var variable = program.Variables[binding.Variable];
+			switch ( variable.Register )
+			{
+				case RegisterType.Specialization:
+					specialized = true;
+					if ( variable.Source != VariableSource.Attribute ) break;
+					var value = readAttribute is not null ? readAttribute( variable.Attribute )
+						: names.IsEmpty ? null : attributes[names.IndexOf( variable.Attribute )];
+					if ( value is { } v && !HasConstant( defaults, overrides[..count], binding.Offset ) )
+						overrides[count++] = new( binding.Offset, (uint)v );
+					break;
+
+				case RegisterType.SamplerState when variable.Source is VariableSource.Expression or VariableSource.MaterialAndExpression:
+					expressions ??= ExpressionContext( combo, dynamic, features );
+					overrides[count++] = new( ~i, (uint)Evaluate( variable, expressions ) );
+					break;
+
+				case RegisterType.RenderState:
+					if ( EvaluateRenderState( variable, ref expressions, combo, dynamic, features ) is { } evaluated )
+						overrides[count++] = new( ~i, BitConverter.SingleToUInt32Bits( evaluated ) );
+					break;
+			}
+		}
+
+		// SpecializedConstant() stays a constant buffer member unless SpecializedConstantsBaked is set.
+		if ( specialized )
+		{
+			var baked = (int)BakedIdFor( program );
+			if ( !HasConstant( defaults, overrides[..count], baked ) ) overrides[count++] = new( baked, 1 );
+		}
+
+		// Constants are identified by id, not by which binding supplied them. Expressions retain binding order.
+		if ( count > 1 )
+			overrides[..count].Sort( static ( a, b ) => a.Key >= 0 && b.Key >= 0 ? a.Key.CompareTo( b.Key ) : b.Key.CompareTo( a.Key ) );
+		return count;
+	}
+
+	static bool HasConstant( ReadOnlySpan<SpecializationConstant> defaults, ReadOnlySpan<CompiledOverride> overrides, int id )
+	{
+		foreach ( var value in defaults )
+		{
+			if ( value.Id == (uint)id ) return true;
+		}
+		foreach ( var value in overrides )
+		{
+			if ( value.Key == id ) return true;
+		}
+		return false;
+	}
 
 	/// <summary>Render-state variables given by expressions that evaluated for this material, with their values.</summary>
 	internal IReadOnlyDictionary<ShaderVariable, float> EvaluatedRenderStates { get; }
@@ -856,6 +1016,9 @@ public sealed class ShaderPipelineState
 	public int StencilReference { get; init; }
 	public BlendState[] Blend { get; init; }
 	public bool AlphaToCoverage { get; init; }
+	public uint? SampleMask { get; init; }
+	public bool? MultisampleLines { get; init; }
+
 	public bool Translucent => Blend.Length > 0 && Blend[0].Enable;
 #pragma warning restore CS1591
 
@@ -903,6 +1066,7 @@ public sealed class ShaderPipelineState
 		DepthClip = DepthClip,
 		DepthBiasConstant = DepthBiasConstant,
 		DepthBiasSlope = DepthBiasSlope,
+		DepthBiasClamp = DepthBiasClamp,
 		DepthTest = DepthTest,
 		DepthWrite = DepthWrite,
 		DepthCompare = DepthCompare,
@@ -914,6 +1078,8 @@ public sealed class ShaderPipelineState
 		StencilReference = StencilReference,
 		Blend = Blend,
 		AlphaToCoverage = AlphaToCoverage,
+		SampleMask = SampleMask,
+		MultisampleLines = MultisampleLines,
 	};
 
 	internal static ShaderPipelineState Resolve( ShaderStage pixel ) => Resolve( pixel?.Dynamic.RenderState, pixel?.RenderStates, pixel?.EvaluatedRenderStates );
@@ -926,8 +1092,10 @@ public sealed class ShaderPipelineState
 	{
 		var rasterizer = fixedState?.Rasterizer ?? RasterizerDesc.Default;
 		var depthStencil = fixedState?.DepthStencil ?? DepthStencilDesc.Default;
+		bool? multisampleLines = fixedState?.Rasterizer?.Multisample;
 		var blend = fixedState?.Blend?.Clone() ?? BlendDesc.Default;
 		var stencilReference = 0;
+		uint? sampleMask = null;
 
 		foreach ( var (state, variable) in renderStates ?? [] )
 		{
@@ -958,6 +1126,8 @@ public sealed class ShaderPipelineState
 				case 3 when fixedState?.Rasterizer is null: rasterizer.SlopeScaledDepthBias = floatValue; break;
 				case 4 when fixedState?.Rasterizer is null: rasterizer.DepthBiasClamp = floatValue; break;
 				case 5 when fixedState?.Rasterizer is null: rasterizer.DepthClip = value != 0; break;
+				case 6 when fixedState?.Rasterizer is null: multisampleLines = value != 0; break;
+				case 7: sampleMask = unchecked((uint)value); break;
 				case 16 when fixedState?.DepthStencil is null: depthStencil.DepthTest = value != 0; break;
 				case 17 when fixedState?.DepthStencil is null: depthStencil.DepthWrite = value != 0; break;
 				case 18 when fixedState?.DepthStencil is null: depthStencil.DepthFunc = (byte)value; break;
@@ -1022,6 +1192,8 @@ public sealed class ShaderPipelineState
 			StencilReference = stencilReference,
 			Blend = targets,
 			AlphaToCoverage = blend.AlphaToCoverage,
+			SampleMask = sampleMask,
+			MultisampleLines = multisampleLines,
 		};
 	}
 
@@ -1038,7 +1210,7 @@ public sealed class ShaderPipelineState
 		7 => BlendFactor.OneMinusDestinationAlpha,
 		8 => BlendFactor.DestinationColor,
 		9 => BlendFactor.OneMinusDestinationColor,
-		10 => BlendFactor.SourceAlpha,
+		10 => BlendFactor.SourceAlphaSaturate,
 		_ => BlendFactor.One,
 	};
 }

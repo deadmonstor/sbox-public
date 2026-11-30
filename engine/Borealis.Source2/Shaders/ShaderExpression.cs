@@ -35,6 +35,7 @@ internal static class ShaderExpression
 	}
 
 	const int StackSize = 32;
+	const int InstructionLimit = 65_536;
 
 	/// <summary>The result, or false when the program is malformed or reads something the context can't answer.</summary>
 	public static bool TryEvaluate( ReadOnlySpan<byte> code, ShaderExpressionContext context, out Vector4 result )
@@ -45,10 +46,17 @@ internal static class ShaderExpression
 		Span<int> returns = stackalloc int[StackSize];
 		int top = 0, returnTop = 0, pc = 0;
 
-		while ( pc < code.Length )
+		Span<byte> instructionStarts = stackalloc byte[(Math.Min( code.Length, ushort.MaxValue + 1 ) + 7) / 8];
+		var haveStarts = false;
+		for ( int executed = 0; executed < InstructionLimit && (uint)pc < (uint)code.Length; executed++ )
 		{
 			var op = (Op)code[pc];
-			if ( op == Op.Stop ) break;
+			if ( op == Op.Stop )
+			{
+				if ( top != 1 || returnTop != 0 ) return false;
+				result = stack[0];
+				return true;
+			}
 			pc++;
 
 			switch ( op )
@@ -57,12 +65,12 @@ internal static class ShaderExpression
 					break;
 
 				case Op.Jump:
-					if ( !U16( code, pc, out var target ) ) return false;
+					if ( !U16( code, pc, out var target ) || !IsTarget( code, target, instructionStarts, ref haveStarts ) ) return false;
 					pc = target;
 					break;
 
 				case Op.Call:
-					if ( !U16( code, pc, out var call ) || returnTop >= StackSize ) return false;
+					if ( returnTop >= StackSize || !U16( code, pc, out var call ) || !IsTarget( code, call, instructionStarts, ref haveStarts ) ) return false;
 					returns[returnTop++] = pc + 2;
 					pc = call;
 					break;
@@ -70,10 +78,10 @@ internal static class ShaderExpression
 				case Op.ConditionalJump:
 					{
 						// Two targets: the first when the popped value's x is non-zero, else the second
-						if ( top < 1 ) return false;
-						var taken = stack[--top].X != 0;
-						if ( !U16( code, taken ? pc : pc + 2, out var branch ) ) return false;
-						pc = branch;
+						if ( top < 1 || pc > code.Length - 4 ) return false;
+						if ( !U16( code, pc, out var yes ) || !U16( code, pc + 2, out var no )
+							|| !IsTarget( code, yes, instructionStarts, ref haveStarts ) || !IsTarget( code, no, instructionStarts, ref haveStarts ) ) return false;
+						pc = stack[--top].X != 0 ? yes : no;
 						break;
 					}
 
@@ -89,7 +97,7 @@ internal static class ShaderExpression
 					break;
 
 				case Op.Literal:
-					if ( pc + 4 > code.Length || top >= StackSize ) return false;
+					if ( pc > code.Length - 4 || top >= StackSize ) return false;
 					stack[top++] = new Vector4( BinaryPrimitives.ReadSingleLittleEndian( code[pc..] ) );
 					pc += 4;
 					break;
@@ -139,7 +147,7 @@ internal static class ShaderExpression
 				case Op.LoadVariable:
 				case Op.AttributeExists:
 					{
-						if ( pc + 4 > code.Length || top >= StackSize ) return false;
+						if ( pc > code.Length - 4 || top >= StackSize ) return false;
 						var hash = BinaryPrimitives.ReadUInt32LittleEndian( code[pc..] );
 						pc += 4;
 						var value = (op == Op.LoadVariable ? context.Variables : context.Attributes)?.Invoke( hash );
@@ -178,7 +186,7 @@ internal static class ShaderExpression
 					}
 
 				case Op.LoadVector4:
-					if ( pc + 16 > code.Length || top >= StackSize ) return false;
+					if ( pc > code.Length - 16 || top >= StackSize ) return false;
 					stack[top++] = new Vector4(
 						BinaryPrimitives.ReadSingleLittleEndian( code[pc..] ), BinaryPrimitives.ReadSingleLittleEndian( code[(pc + 4)..] ),
 						BinaryPrimitives.ReadSingleLittleEndian( code[(pc + 8)..] ), BinaryPrimitives.ReadSingleLittleEndian( code[(pc + 12)..] ) );
@@ -191,14 +199,41 @@ internal static class ShaderExpression
 			}
 		}
 
-		if ( top != 1 ) return false;
-		result = stack[0];
-		return true;
+		return false;
+	}
+
+	static bool IsTarget( ReadOnlySpan<byte> code, int target, Span<byte> starts, ref bool haveStarts )
+	{
+		if ( (uint)target >= (uint)code.Length ) return false;
+		if ( !haveStarts )
+		{
+			starts.Clear();
+			var end = Math.Min( code.Length, ushort.MaxValue + 1 );
+			for ( int pc = 0; pc < end; )
+			{
+				int size = (Op)code[pc] switch
+				{
+					Op.Jump or Op.Call or Op.Function => 3,
+					Op.ConditionalJump or Op.Literal or Op.LoadAttribute or Op.LoadVariable or Op.AttributeExists => 5,
+					Op.Store or Op.LoadTemp or Op.LoadFeature or Op.LoadStaticCombo or Op.LoadDynamicCombo or Op.Swizzle => 2,
+					Op.LoadVector4 => 17,
+					Op.Stop or Op.Nop or Op.Return or (>= Op.Or and <= Op.Neg) => 1,
+					_ => 0,
+				};
+				if ( size == 0 || pc > code.Length - size ) return false;
+				starts[pc >> 3] |= (byte)(1 << (pc & 7));
+				pc += size;
+			}
+
+			haveStarts = true;
+		}
+
+		return (starts[target >> 3] & (1 << (target & 7))) != 0;
 	}
 
 	static bool U16( ReadOnlySpan<byte> code, int at, out int value )
 	{
-		value = at + 2 <= code.Length ? BinaryPrimitives.ReadUInt16LittleEndian( code[at..] ) : -1;
+		value = at <= code.Length - 2 ? BinaryPrimitives.ReadUInt16LittleEndian( code[at..] ) : -1;
 		return value >= 0;
 	}
 

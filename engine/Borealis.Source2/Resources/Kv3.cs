@@ -1,7 +1,6 @@
 using Borealis.Source2.Compression;
 using System.Buffers.Binary;
 using System.IO;
-using System.Linq;
 using System.Text;
 
 namespace Borealis.Source2.Resources;
@@ -21,129 +20,236 @@ namespace Borealis.Source2.Resources;
 public static class Kv3
 {
 	const uint Version2 = 0x4B563302;
+	const uint Trailer = 0xFFEEDD00;
 
-	/// <summary>The most a block decompresses to: what's bigger is corrupt, rather than an allocation of the world.</summary>
-	const int MaxSize = 1 << 30;
+	// One budget per KV3 block, including its logical decoded payload and conservative managed allocation charges.
+	const int MaxResourceBytes = 128 << 20;
 
 	/// <summary>Arrays and objects nested deeper than this are corrupt; reading them would run the stack out.</summary>
 	const int MaxDepth = 256;
 
-	/// <summary>A header field that's a size or a count: from 0 to <see cref="MaxSize"/>.</summary>
-	static int Size( ByteReader header, string name )
+	// Typed constant arrays can consume no value-stream bytes per entry.
+	const int MaxEntries = 4_194_304;
+
+	/// <summary>A header field that's a size or a count: from 0 to <see cref="MaxResourceBytes"/>.</summary>
+	static int Size( ReadOnlySpan<byte> header, int at, string name )
 	{
-		var value = header.UInt();
-		if ( value > MaxSize ) throw new InvalidDataException( $"KV3 {name} {value} is out of range" );
+		var value = BinaryPrimitives.ReadUInt32LittleEndian( header[at..] );
+		if ( value > MaxResourceBytes ) throw new InvalidDataException( $"KV3 {name} {value} is out of range" );
 		return (int)value;
 	}
 
 	/// <summary>Read a KV3 block's root value. A corrupt block throws <see cref="InvalidDataException"/>.</summary>
-	public static object Read( ReadOnlySpan<byte> block )
+	public static object Read( ReadOnlySpan<byte> block ) => Read( block, null );
+
+	internal static Dictionary<string, object> ReadObject( ReadOnlySpan<byte> block, Projection projection )
+		=> Read( block, projection ) as Dictionary<string, object>;
+
+	static object Read( ReadOnlySpan<byte> block, Projection projection )
 	{
-		if ( block.Length < 4 ) throw new InvalidDataException( "KV3 block is too short" );
+		if ( block.Length < 64 ) throw new InvalidDataException( "KV3 block is too short" );
 		var magic = BinaryPrimitives.ReadUInt32LittleEndian( block );
 		if ( magic != Version2 ) throw new InvalidDataException( $"KV3 format {magic:X8} isn't supported (only version 2)" );
 
-		var header = new ByteReader( block[4..].ToArray() );
-		header.Skip( 16 );
-		var compression = header.UInt();
-		header.UShort();
-		var frameSize = (int)header.UShort();
-		var byteCount = Size( header, "byte count" );
-		var intCount = Size( header, "int count" );
-		var eightCount = Size( header, "eight-byte count" );
-		var stringsAndTypes = Size( header, "string and type size" );
-		header.UShort();
-		header.UShort();
-		var size = Size( header, "size" );
-		var packed = Size( header, "compressed size" );
-		var blockCount = Size( header, "blob count" );
-		var blockTotal = Size( header, "blob size" );
+		var compression = BinaryPrimitives.ReadUInt32LittleEndian( block[20..] );
+		var frameSize = (int)BinaryPrimitives.ReadUInt16LittleEndian( block[26..] );
+		var byteCount = Size( block, 28, "byte count" );
+		var intCount = Size( block, 32, "int count" );
+		var eightCount = Size( block, 36, "eight-byte count" );
+		var stringsAndTypes = Size( block, 40, "string and type size" );
+		var size = Size( block, 48, "size" );
+		var packed = Size( block, 52, "compressed size" );
+		var blockCount = Size( block, 56, "blob count" );
+		var blockTotal = Size( block, 60, "blob size" );
+		var decodedSize = (long)size + blockTotal;
+		if ( decodedSize > MaxResourceBytes ) throw new InvalidDataException( $"KV3 data and blobs of {decodedSize} bytes exceed {MaxResourceBytes}" );
+		if ( blockCount == 0 && blockTotal != 0 ) throw new InvalidDataException( "KV3 declares blob bytes without any blobs" );
+		var layout = new Layout( byteCount, intCount, eightCount, stringsAndTypes, size, blockCount );
 
-		var body = block[(4 + header.Position)..];
-		byte[] data;
-		byte[] blobSource;
+		var body = block[64..];
+		ReadOnlySpan<byte> data, blobSource;
 		switch ( compression )
 		{
 			case 0:
 				if ( size > body.Length ) throw new InvalidDataException( $"KV3 data of {size} bytes runs past the block" );
-				data = body[..size].ToArray();
-				blobSource = body[size..].ToArray();
+				data = body[..size];
+				blobSource = body[size..];
 				break;
 			case 1:
 				// LZ4 expands a byte to 255 at the most
 				if ( packed > body.Length || size > packed * 255L + 64 ) throw new InvalidDataException( $"KV3 LZ4 data of {packed} bytes to {size}" );
 				data = Lz4.Decompress( body[..packed], size );
-				blobSource = body[packed..].ToArray();
+				blobSource = body[packed..];
 				break;
 			case 2:
-				// One frame for the main section and the blobs after it
-				if ( packed > body.Length || (long)size + blockTotal > MaxSize ) throw new InvalidDataException( $"KV3 zstd data of {packed} bytes to {(long)size + blockTotal}" );
-				var all = Zstd.Decompress( body[..packed], size + blockTotal );
-				if ( all.Length < size ) throw new InvalidDataException( $"KV3 zstd data held {all.Length} bytes, expected {size}" );
-				data = all[..size];
-				blobSource = all[size..];
+				// The packed bytes include the main and blob frames; a blob stream also has an outer trailer.
+				if ( packed > body.Length ) throw new InvalidDataException( $"KV3 zstd data of {packed} bytes run past the block" );
+				if ( blockCount > 0 ) RequireTrailer( body[packed..], "packed blob stream" );
+				var all = Zstd.Decompress( body[..packed], (int)decodedSize );
+				data = all.AsSpan( 0, size );
+				blobSource = all.AsSpan( size );
 				break;
 			default:
 				throw new InvalidDataException( $"KV3 compression {compression}" );
 		}
 
-		var parser = new Parser( data, byteCount, intCount, eightCount );
-		if ( blockCount > 0 ) parser.Blobs = Blobs( data, (long)parser.StringsStart + stringsAndTypes, blockCount, compression, frameSize, blobSource );
-		return parser.Root();
+		var lengths = data[layout.TypesEnd..];
+		var blobs = BlobData( lengths, blockCount, blockTotal, compression, frameSize, blobSource );
+		var parser = new Parser( data, layout, lengths[..(blockCount * 4)], blobs, (int)(MaxResourceBytes - decodedSize), projection is not null );
+
+		return parser.Root( projection );
 	}
 
-	/// <summary>The binary blobs, from their lengths after the types and the data after the main section.</summary>
-	static byte[][] Blobs( byte[] data, long lengthsStart, int count, uint compression, int frameSize, byte[] source )
+	readonly struct Layout
 	{
-		if ( lengthsStart > data.Length || count > (data.Length - lengthsStart) / 4 ) throw new InvalidDataException( $"KV3 has {count} blob lengths past its data" );
-		var reader = new ByteReader( data, (int)lengthsStart );
-		var lengths = new int[count];
+		public readonly int ByteCount, IntCount, EightCount;
+		public readonly int IntsStart, EightsStart, StringsStart, TypesEnd;
+
+		public Layout( int byteCount, int intCount, int eightCount, int stringsAndTypes, int size, int blobCount )
+		{
+			long ints = (byteCount + 3L) & ~3L;
+			long eights = (ints + intCount * 4L + 7) & ~7L;
+			long strings = eights + eightCount * 8L;
+			var typesEnd = strings + stringsAndTypes;
+			var minimum = typesEnd + blobCount * 4L + 4; // length table and main trailer
+			if ( intCount == 0 || stringsAndTypes == 0 || blobCount > MaxEntries || minimum > size )
+				throw new InvalidDataException( $"KV3 sections of at least {minimum} bytes do not fit the declared layout of {size} bytes" );
+
+			ByteCount = byteCount;
+			IntCount = intCount;
+			EightCount = eightCount;
+			IntsStart = (int)ints;
+			EightsStart = (int)eights;
+			StringsStart = (int)strings;
+			TypesEnd = (int)typesEnd;
+		}
+	}
+
+	static void RequireTrailer( ReadOnlySpan<byte> tail, string section )
+	{
+		if ( tail.Length < 4 || BinaryPrimitives.ReadUInt32LittleEndian( tail ) != Trailer )
+			throw new InvalidDataException( $"KV3 {section} is not followed by its trailer" );
+	}
+
+	// Validate the entire blob stream, but keep its data contiguous and copy only blobs returned by the public reader.
+	static ReadOnlySpan<byte> BlobData( ReadOnlySpan<byte> lengths, int count, int expectedBytes, uint compression, int frameSize, ReadOnlySpan<byte> source )
+	{
+		var lengthsEnd = count * 4;
+		RequireTrailer( lengths[lengthsEnd..], "main section" );
+		var chunks = lengths[(lengthsEnd + 4)..];
+		if ( count == 0 || compression != 1 )
+		{
+			if ( !chunks.IsEmpty ) throw new InvalidDataException( "KV3 has extra data after its main trailer" );
+			if ( count == 0 ) return default;
+		}
 		long total = 0;
 		for ( int i = 0; i < count; i++ )
 		{
-			var length = reader.UInt();
+			var length = BlobLength( lengths, i );
 			total += length;
-			if ( total > MaxSize ) throw new InvalidDataException( $"KV3 blobs of {total} bytes" );
-			lengths[i] = (int)length;
+			if ( total > expectedBytes ) throw new InvalidDataException( $"KV3 blobs of {total} bytes exceed {expectedBytes} declared" );
 		}
 
-		if ( reader.UInt() != 0xFFEEDD00 ) throw new InvalidDataException( "KV3 blob lengths aren't followed by their trailer" );
+		if ( total != expectedBytes ) throw new InvalidDataException( $"KV3 blobs of {total} bytes instead of {expectedBytes} declared" );
 
-		var blobs = new byte[count][];
-		var at = 0;
 		if ( compression != 1 )
 		{
 			if ( total > source.Length ) throw new InvalidDataException( $"KV3 blobs of {total} bytes run past their {source.Length}" );
-			for ( int i = 0; i < count; i++ )
-			{
-				blobs[i] = source.AsSpan( at, lengths[i] ).ToArray();
-				at += lengths[i];
-			}
-
-			return blobs;
+			if ( compression == 0 ) RequireTrailer( source[expectedBytes..], "raw blob stream" );
+			return source[..expectedBytes];
 		}
 
 		// LZ4: one stream, in chunks of up to a frame each; a chunk expands 255 times at the most
-		if ( total > source.Length * 255L + 64 ) throw new InvalidDataException( $"KV3 LZ4 blobs of {source.Length} bytes to {total}" );
+		if ( (chunks.Length & 1) != 0 ) throw new InvalidDataException( "KV3 compressed blob chunk lengths are truncated" );
+		var packedLength = 0;
+		for ( int i = 0; i < chunks.Length; i += 2 )
+		{
+			var chunk = BinaryPrimitives.ReadUInt16LittleEndian( chunks[i..] );
+			if ( chunk == 0 || chunk > source.Length - packedLength ) throw new InvalidDataException( $"KV3 blob chunk of {chunk} bytes is invalid" );
+			packedLength += chunk;
+		}
+
+		RequireTrailer( source[packedLength..], "compressed blob stream" );
+		if ( (packedLength == 0 && total != 0) || total > packedLength * 255L + 64 )
+			throw new InvalidDataException( $"KV3 LZ4 blobs of {packedLength} bytes to {total}" );
 		var output = new byte[total];
+		var at = 0;
 		var position = 0;
 		for ( int i = 0; i < count; i++ )
 		{
-			var end = position + lengths[i];
+			var end = position + (int)BlobLength( lengths, i );
 			while ( position < end )
 			{
-				var chunk = reader.UShort();
-				if ( chunk > source.Length - at ) throw new InvalidDataException( $"KV3 blob chunk of {chunk} bytes runs past the blobs" );
-				var written = Lz4.Decompress( source.AsSpan( at, chunk ), output.AsSpan( 0, Math.Min( end, position + Math.Max( frameSize, 1 ) ) ), position );
+				if ( chunks.Length < 2 ) throw new InvalidDataException( "KV3 is missing a compressed blob chunk length" );
+				var chunk = BinaryPrimitives.ReadUInt16LittleEndian( chunks );
+				chunks = chunks[2..];
+				var written = Lz4.Decompress( source.Slice( at, chunk ), output.AsSpan( 0, position + Math.Min( end - position, Math.Max( frameSize, 1 ) ) ), position );
 				at += chunk;
 				if ( written <= position ) throw new InvalidDataException( "KV3 blob chunk decompressed to nothing" );
 				position = written;
 			}
+		}
+		if ( !chunks.IsEmpty ) throw new InvalidDataException( "KV3 has unused compressed blob chunks" );
 
-			blobs[i] = output[(end - lengths[i])..end];
+		return output;
+	}
+
+	static uint BlobLength( ReadOnlySpan<byte> lengths, int index ) => BinaryPrimitives.ReadUInt32LittleEndian( lengths[(index * 4)..] );
+
+	// A static selection describes what the typed resource readers inspect. Non-selected contents are still validated.
+	internal sealed class Projection
+	{
+		internal static readonly Projection Scalar = new( keepScalar: true );
+		internal static readonly Projection Presence = new();
+		internal static readonly Projection AnyObject = new();
+		internal static readonly Projection Skip = new();
+
+		internal readonly Dictionary<string, Projection> Members;
+		internal readonly Projection Element;
+		internal readonly int Limit;
+		internal readonly bool KeepScalar;
+		readonly int maxMemberLength;
+
+		Projection( Dictionary<string, Projection> members = null, Projection element = null, int limit = int.MaxValue, bool keepScalar = false, int maxMemberLength = 0 )
+		{
+			Members = members;
+			Element = element;
+			Limit = limit;
+			KeepScalar = keepScalar;
+			this.maxMemberLength = maxMemberLength;
 		}
 
-		return blobs;
+		internal static Projection Object( params (string Name, Projection Projection)[] fields )
+		{
+			var members = new Dictionary<string, Projection>( fields.Length, StringComparer.Ordinal );
+			var longest = 0;
+			foreach ( var (name, projection) in fields )
+			{
+				members.Add( name, projection );
+				longest = Math.Max( longest, name.Length );
+			}
+
+			return new( members: members, maxMemberLength: longest );
+		}
+
+		internal static Projection Array( Projection element, int limit = int.MaxValue ) => new( element: element, limit: limit );
+		internal static Projection ScalarOrArray( Projection element, int limit ) => new( element: element, limit: limit, keepScalar: true );
+
+		internal bool TryMember( ReadOnlySpan<byte> key, out string name, out Projection projection )
+		{
+			// At most three bytes per UTF-16 code unit, including invalid UTF-8 decoded as replacement characters.
+			// Bound the stack buffer by the schema, not the input, and reuse the schema's spelling of matching keys.
+			if ( key.Length <= 3L * maxMemberLength )
+			{
+				Span<char> chars = stackalloc char[key.Length];
+				var length = Encoding.UTF8.GetChars( key, chars );
+				return Members.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue( chars[..length], out name, out projection );
+			}
+
+			name = null;
+			projection = null;
+			return false;
+		}
 	}
 
 	/// <summary>A member of an object, or null.</summary>
@@ -153,55 +259,95 @@ public static class Kv3
 	/// Reads the values from their sections: bytes, ints, eight-byte values, strings, then the types. Every read is checked
 	/// against its section, so a corrupt index or count throws <see cref="InvalidDataException"/>.
 	/// </summary>
-	sealed class Parser
+	ref struct Parser
 	{
-		readonly byte[] data;
-		readonly int bytesStart, intsStart, eightsStart, typesStart;
+		readonly ReadOnlySpan<byte> data;
+		readonly int intsStart, eightsStart, typesStart;
 		readonly int byteCount, intCount, eightCount;
 		readonly string[] strings;
-		int nextByte, nextInt, nextEight, nextType, nextBlob, depth;
+		readonly int[] stringOffsets;
+		int nextByte, nextInt, nextEight, nextType, nextBlob, nextBlobOffset, depth, entries, remainingBytes;
 
-		/// <summary>Where the strings start (the types follow them).</summary>
-		public readonly int StringsStart;
+		// Projected type mismatches retain nullness and runtime shape without retaining any discarded contents.
+		static readonly object Present = true;
+		static readonly Dictionary<string, object> EmptyObject = new( StringComparer.Ordinal );
 
-		/// <summary>The binary blobs, in the order their values come.</summary>
-		public byte[][] Blobs = [];
+		/// <summary>Where the strings and types section ends and any blob lengths begin.</summary>
+		public readonly int EndOfTypes;
 
-		public Parser( byte[] data, int byteCount, int intCount, int eightCount )
+		readonly ReadOnlySpan<byte> BlobLengths;
+		readonly ReadOnlySpan<byte> BlobData;
+		int BlobCount => BlobLengths.Length / 4;
+
+		public Parser( ReadOnlySpan<byte> data, Layout layout, ReadOnlySpan<byte> lengths, ReadOnlySpan<byte> blobs, int budget, bool selective )
 		{
 			this.data = data;
-			this.byteCount = byteCount;
-			this.intCount = intCount;
-			this.eightCount = eightCount;
-			bytesStart = 0;
-			long ints = (byteCount + 3L) & ~3L;
-			long eights = (ints + intCount * 4L + 7) & ~7L;
-			long stringsStart = eights + eightCount * 8L;
-			if ( stringsStart > data.Length ) throw new InvalidDataException( $"KV3 sections of {stringsStart} bytes run past its {data.Length}" );
-			intsStart = (int)ints;
-			eightsStart = (int)eights;
-			StringsStart = (int)stringsStart;
+			byteCount = layout.ByteCount;
+			intCount = layout.IntCount;
+			eightCount = layout.EightCount;
+			intsStart = layout.IntsStart;
+			eightsStart = layout.EightsStart;
+			EndOfTypes = layout.TypesEnd;
+			BlobLengths = lengths;
+			BlobData = blobs;
+			remainingBytes = budget;
 
 			// The first integer is the string count; each string takes a byte at least
 			nextInt = 0;
-			strings = new string[Count( data.Length - StringsStart )];
-			var position = StringsStart;
+			var position = layout.StringsStart;
+			var count = TakeEntries( Count( EndOfTypes - position ) );
+			Charge( 24 + 8L * count );
+			strings = new string[count];
+			if ( selective )
+			{
+				Charge( AlignedBytes( 24 + 4L * (count + 1) ) );
+				stringOffsets = new int[count + 1];
+			}
 			for ( int i = 0; i < strings.Length; i++ )
 			{
-				var end = Array.IndexOf( data, (byte)0, position );
-				if ( end < 0 ) throw new InvalidDataException( $"KV3 string {i} isn't terminated" );
-				strings[i] = Encoding.UTF8.GetString( data, position, end - position );
-				position = end + 1;
+				var length = data[position..EndOfTypes].IndexOf( (byte)0 );
+				if ( length < 0 ) throw new InvalidDataException( $"KV3 string {i} isn't terminated" );
+				if ( selective ) stringOffsets[i] = position;
+				else strings[i] = DecodeString( data.Slice( position, length ) );
+				position += length + 1;
 			}
 
+			if ( selective ) stringOffsets[^1] = position;
 			typesStart = position;
 		}
 
-		int Int()
+		static long AlignedBytes( long bytes ) => (bytes + 7) & ~7L;
+
+		void Charge( long bytes )
 		{
-			if ( nextInt >= intCount ) throw new InvalidDataException( $"KV3 reads int {nextInt} of {intCount}" );
-			return BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( intsStart + 4 * nextInt++ ) );
+			if ( bytes > remainingBytes ) throw new InvalidDataException( $"KV3 exceeds its {MaxResourceBytes}-byte decoded and materialized budget" );
+			remainingBytes -= (int)bytes;
 		}
+
+		string DecodeString( ReadOnlySpan<byte> bytes )
+		{
+			// UTF-8 can't expand to more UTF-16 code units than its encoded length.
+			if ( bytes.IsEmpty ) return "";
+			Charge( AlignedBytes( 26 + 2L * bytes.Length ) );
+			return Encoding.UTF8.GetString( bytes );
+		}
+
+		Dictionary<string, object> AllocateObject( int capacity )
+		{
+			// Cover the 64-bit dictionary, buckets and entries, including prime-capacity rounding.
+			Charge( 128 + 72L * capacity );
+			return new( capacity, StringComparer.Ordinal );
+		}
+
+		static int Take( ref int next, int count, int bound, string lane )
+		{
+			var at = next;
+			if ( count > bound - at ) throw new InvalidDataException( $"KV3 reads {lane} {at} of {bound}" );
+			next += count;
+			return at;
+		}
+
+		int Int() => BinaryPrimitives.ReadInt32LittleEndian( data[(intsStart + 4 * Take( ref nextInt, 1, intCount, "int" ))..] );
 
 		/// <summary>An int that counts something, each taking at least a byte of the <paramref name="most"/> there are.</summary>
 		int Count( int most )
@@ -211,43 +357,73 @@ public static class Kv3
 			return count;
 		}
 
-		ReadOnlySpan<byte> Eight()
+		int TakeEntries( int count )
 		{
-			if ( nextEight >= eightCount ) throw new InvalidDataException( $"KV3 reads eight-byte value {nextEight} of {eightCount}" );
-			return data.AsSpan( eightsStart + 8 * nextEight++, 8 );
+			if ( count > MaxEntries - entries ) throw new InvalidDataException( $"KV3 exceeds {MaxEntries} entries" );
+			entries += count;
+			return count;
 		}
 
-		byte Byte()
+		ReadOnlySpan<byte> Eight() => data.Slice( eightsStart + 8 * Take( ref nextEight, 1, eightCount, "eight-byte value" ), 8 );
+
+		byte Byte() => data[Take( ref nextByte, 1, byteCount, "byte" )];
+
+		ReadOnlySpan<byte> Blob( int count )
 		{
-			if ( nextByte >= byteCount ) throw new InvalidDataException( $"KV3 reads byte {nextByte} of {byteCount}" );
-			return data[bytesStart + nextByte++];
+			if ( count > BlobCount - nextBlob ) throw new InvalidDataException( "KV3 blob value without a blob" );
+			var at = nextBlobOffset;
+			var end = nextBlob + count;
+			while ( nextBlob < end ) nextBlobOffset += (int)BlobLength( BlobLengths, nextBlob++ );
+			return BlobData.Slice( at, nextBlobOffset - at );
 		}
 
 		byte Type()
 		{
-			if ( typesStart + nextType >= data.Length ) throw new InvalidDataException( "KV3 types run past its data" );
+			if ( typesStart + nextType >= EndOfTypes ) throw new InvalidDataException( "KV3 types run past their section" );
 			var type = data[typesStart + nextType++];
-			if ( (type & 0x80) != 0 ) nextType++;
+			if ( (type & 0x80) != 0 )
+			{
+				if ( typesStart + nextType >= EndOfTypes ) throw new InvalidDataException( "KV3 type has no flag byte" );
+				nextType++;
+			}
 			return (byte)(type & 0x7F);
+		}
+
+		void CheckString( int index )
+		{
+			if ( index >= strings.Length ) throw new InvalidDataException( $"KV3 string {index} of {strings.Length}" );
+		}
+
+		ReadOnlySpan<byte> StringBytes( int index )
+		{
+			CheckString( index );
+			return index < 0 ? [] : data.Slice( stringOffsets[index], stringOffsets[index + 1] - stringOffsets[index] - 1 );
 		}
 
 		string String( int index )
 		{
 			if ( index < 0 ) return "";
-			if ( index >= strings.Length ) throw new InvalidDataException( $"KV3 string {index} of {strings.Length}" );
-			return strings[index];
+			CheckString( index );
+			return strings[index] ??= DecodeString( data.Slice( stringOffsets[index], stringOffsets[index + 1] - stringOffsets[index] - 1 ) );
 		}
 
-		public object Root() => Value( Type() );
+		public object Root( Projection projection )
+		{
+			var root = Value( Type(), projection );
+			// V2 aligns the value lanes, not the strings/types section: its declared length ends before the trailer.
+			if ( typesStart + nextType != EndOfTypes ) throw new InvalidDataException( "KV3 has unused type bytes after its root" );
+			if ( nextBlob != BlobCount ) throw new InvalidDataException( "KV3 has unused blobs after its root" );
+			return root;
+		}
 
-		object Value( byte type )
+		object Value( byte type, Projection projection )
 		{
 			if ( type is 8 or 9 or 10 )
 			{
 				if ( ++depth > MaxDepth ) throw new InvalidDataException( $"KV3 values nested deeper than {MaxDepth}" );
 				try
 				{
-					return Container( type );
+					return Container( type, projection );
 				}
 				finally
 				{
@@ -255,6 +431,13 @@ public static class Kv3
 				}
 			}
 
+			if ( projection is { KeepScalar: false } )
+			{
+				SkipScalars( type, 1 );
+				return type == 1 || projection == Projection.Skip || projection == Projection.AnyObject ? null : Present;
+			}
+
+			if ( type is >= 2 and <= 5 or >= 11 and <= 19 ) Charge( 24 ); // boxed scalar
 			switch ( type )
 			{
 				case 1: return null;
@@ -264,8 +447,10 @@ public static class Kv3
 				case 5: return BinaryPrimitives.ReadDoubleLittleEndian( Eight() );
 				case 6: return String( Int() );
 				case 7:
-					if ( nextBlob >= Blobs.Length ) throw new InvalidDataException( "KV3 blob value without a blob" );
-					return Blobs[nextBlob++];
+					var blob = Blob( 1 );
+					if ( projection is not null || blob.IsEmpty ) return Array.Empty<byte>();
+					Charge( AlignedBytes( 24L + blob.Length ) );
+					return blob.ToArray();
 				case 11: return Int();
 				case 12: return (uint)Int();
 				case 13: return true;
@@ -279,31 +464,135 @@ public static class Kv3
 			}
 		}
 
-		// Arrays and objects: an array's members take a type each, an object's a name; a typed array's may take nothing at
-		// all, so its count is held to the data's size
-		object Container( byte type )
+		// Arrays and objects consume a type per member; typed arrays instead consume their element's value stream.
+		object Container( byte type, Projection projection )
 		{
 			switch ( type )
 			{
 				case 8:
-					var array = new object[Count( data.Length - typesStart )];
-					for ( int i = 0; i < array.Length; i++ ) array[i] = Value( Type() );
-					return array;
+					return ReadArray( TakeEntries( Count( EndOfTypes - typesStart - nextType ) ), -1, projection );
 				case 9:
-					var count = Count( intCount );
-					var obj = new Dictionary<string, object>( count, StringComparer.Ordinal );
-					for ( int i = 0; i < count; i++ )
-					{
-						var name = String( Int() );
-						obj[name] = Value( Type() );
-					}
-
-					return obj;
+					return ReadObject( TakeEntries( Count( Math.Min( intCount - nextInt - 1, EndOfTypes - typesStart - nextType ) ) ), projection );
 				default:
-					var typed = new object[Count( data.Length )];
+					var length = Count( MaxEntries );
 					var elementType = Type();
-					for ( int i = 0; i < typed.Length; i++ ) typed[i] = Value( elementType );
-					return typed;
+					var remaining = elementType switch
+					{
+						2 => byteCount - nextByte,
+						3 or 4 or 5 => eightCount - nextEight,
+						7 => BlobCount - nextBlob,
+						6 or 8 or 9 or 10 or 11 or 12 or 19 => intCount - nextInt,
+						_ => MaxEntries - entries,
+					};
+					if ( length > remaining ) throw new InvalidDataException( "KV3 typed array exceeds its element stream" );
+					return ReadArray( TakeEntries( length ), elementType, projection );
+			}
+		}
+
+		object ReadObject( int count, Projection projection )
+		{
+			if ( projection is null )
+			{
+				var full = AllocateObject( count );
+				for ( int i = 0; i < count; i++ )
+				{
+					var name = String( Int() );
+					full[name] = Value( Type(), null );
+				}
+
+				return full;
+			}
+
+			if ( projection.Members is null )
+			{
+				for ( int i = 0; i < count; i++ )
+				{
+					CheckString( Int() );
+					Skip( Type() );
+				}
+
+				return projection == Projection.Skip || projection == Projection.AnyObject ? null : EmptyObject;
+			}
+
+			var result = AllocateObject( Math.Min( count, projection.Members.Count ) );
+			for ( int i = 0; i < count; i++ )
+			{
+				if ( projection.TryMember( StringBytes( Int() ), out var name, out var member ) ) result[name] = Value( Type(), member );
+				else Skip( Type() );
+			}
+
+			return result;
+		}
+
+		object ReadArray( int count, int elementType, Projection projection )
+		{
+			if ( projection == Projection.AnyObject )
+			{
+				// Only direct object elements count; nevertheless validate all elements, including those after a match.
+				if ( elementType >= 0 )
+				{
+					SkipArray( count, elementType );
+					return count > 0 && elementType == 9 ? Present : null;
+				}
+
+				var any = false;
+				for ( int i = 0; i < count; i++ )
+				{
+					var type = Type();
+					any |= type == 9;
+					Skip( type );
+				}
+
+				return any ? Present : null;
+			}
+
+			if ( projection is { Element: null } )
+			{
+				SkipArray( count, elementType );
+				return projection == Projection.Skip ? null : Array.Empty<object>();
+			}
+
+			var kept = Math.Min( count, projection?.Limit ?? count );
+			Charge( 24 + 8L * kept );
+			var result = new object[kept];
+			var element = projection?.Element;
+			for ( int i = 0; i < kept; i++ ) result[i] = Value( elementType < 0 ? Type() : (byte)elementType, element );
+			SkipArray( count - kept, elementType );
+			return result;
+		}
+
+		void Skip( byte type ) => Value( type, Projection.Skip );
+
+		void SkipArray( int count, int elementType )
+		{
+			if ( count == 0 ) return;
+			if ( elementType < 0 )
+			{
+				for ( int i = 0; i < count; i++ ) Skip( Type() );
+			}
+			else if ( elementType is 8 or 9 or 10 )
+			{
+				for ( int i = 0; i < count; i++ ) Skip( (byte)elementType );
+			}
+			else
+			{
+				SkipScalars( (byte)elementType, count );
+			}
+		}
+
+		void SkipScalars( byte type, int count )
+		{
+			switch ( type )
+			{
+				case 1 or 13 or 14 or 15 or 16 or 17 or 18: break;
+				case 2: Take( ref nextByte, count, byteCount, "byte" ); break;
+				case 3 or 4 or 5: Take( ref nextEight, count, eightCount, "eight-byte value" ); break;
+				case 6:
+					for ( int i = 0; i < count; i++ ) CheckString( Int() );
+					break;
+				case 7: Blob( count ); break;
+				case 11 or 12 or 19: Take( ref nextInt, count, intCount, "int" ); break;
+				default: throw new InvalidDataException( $"KV3 value type {type} isn't supported" );
 			}
 		}
 	}

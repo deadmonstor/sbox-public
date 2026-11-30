@@ -3,6 +3,7 @@ using Borealis.Source2.Resources;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using Projection = Borealis.Source2.Resources.Kv3.Projection;
 
 namespace Borealis.Source2.World;
 
@@ -33,33 +34,71 @@ public sealed class WorldFile
 	public (Vector3 Mins, Vector3 Maxs) Bounds => Nodes.Count == 0 ? default
 		: (Nodes.Select( x => x.Mins ).Aggregate( Vector3.Min ), Nodes.Select( x => x.Maxs ).Aggregate( Vector3.Max ));
 
+	static readonly Projection LightingInfo = Projection.Object(
+		("m_vLightmapUvScale", Projection.Array( Projection.Scalar, 2 )), ("m_lightMaps", Projection.Array( Projection.Scalar )) );
+	static readonly Projection LightingProjection = Projection.Object( ("m_worldLightingInfo", LightingInfo) );
+	static readonly Projection BoundsVector = Projection.Array( Projection.Scalar, 3 );
+	static readonly Projection DataProjection = Projection.Object(
+		("m_worldNodes", Projection.Array( Projection.Object(
+			("m_worldNodePrefix", Projection.Scalar), ("m_vMinBounds", BoundsVector), ("m_vMaxBounds", BoundsVector) ) )),
+		("m_entityLumps", Projection.Array( Projection.Scalar )), ("m_worldLightingInfo", LightingInfo) );
+
 	/// <summary>
 	/// Read a world and its nodes from <paramref name="content"/> (a map's VPK added with
 	/// <see cref="ContentFiles.AddPackage"/>, usually).
 	/// </summary>
 	public static WorldFile Load( ContentFiles content, string path )
 	{
-		var root = Data( content.Read( path ), path );
-		var nodes = new List<WorldNode>();
-		foreach ( var node in Kv.Objects( root.Get( "m_worldNodes" ) ) )
+		var root = Data( content.Read( path ), path, DataProjection );
+		var descriptions = root.Get( "m_worldNodes" ) as object[] ?? [];
+		var count = 0;
+		foreach ( var entry in descriptions ) if ( entry is Dictionary<string, object> ) count++;
+		var nodes = new WorldNode[count];
+		if ( count == descriptions.Length && count > 1 )
 		{
-			var prefix = (node.Get( "m_worldNodePrefix" ) as string ?? "").Replace( '\\', '/' );
-			nodes.Add( WorldNode.Read( Data( content.Read( prefix + ".vwnod" ), prefix ), prefix, Kv.Vector3( node.Get( "m_vMinBounds" ) ), Kv.Vector3( node.Get( "m_vMaxBounds" ) ) ) );
+			System.Threading.Tasks.Parallel.For( 0, count, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min( Environment.ProcessorCount, 4 ) },
+				i => nodes[i] = ReadNode( content, (Dictionary<string, object>)descriptions[i] ) );
+		}
+		else
+		{
+			var index = 0;
+			foreach ( var node in descriptions )
+				if ( node is Dictionary<string, object> description ) nodes[index++] = ReadNode( content, description );
 		}
 
-		var lighting = root.Get( "m_worldLightingInfo" ) as Dictionary<string, object>;
+		var (lightmaps, scale) = Lighting( root );
 		return new WorldFile
 		{
 			Name = path,
 			Nodes = nodes,
 			EntityLumps = Kv.Strings( root.Get( "m_entityLumps" ) ),
-			Lightmaps = Kv.Strings( lighting?.Get( "m_lightMaps" ) ),
-			LightmapUvScale = lighting?.Get( "m_vLightmapUvScale" ) is object[] { Length: >= 2 } scale ? new Vector2( (float)Kv.Number( scale[0] ), (float)Kv.Number( scale[1] ) ) : Vector2.One,
+			Lightmaps = lightmaps,
+			LightmapUvScale = scale,
 		};
 	}
 
-	static Dictionary<string, object> Data( byte[] bytes, string path )
-		=> Kv3.Read( ResourceFile.Read( bytes ).Block( "DATA" ) ) as Dictionary<string, object> ?? throw new InvalidDataException( $"{path}: DATA isn't an object" );
+	static WorldNode ReadNode( ContentFiles content, Dictionary<string, object> node )
+	{
+		var prefix = (node.Get( "m_worldNodePrefix" ) as string ?? "").Replace( '\\', '/' );
+		return WorldNode.Read( Data( content.Read( prefix + ".vwnod" ), prefix, WorldNode.DataProjection ), prefix,
+			Kv.Vector3( node.Get( "m_vMinBounds" ) ), Kv.Vector3( node.Get( "m_vMaxBounds" ) ) );
+	}
+
+	/// <summary>Read a world's baked lightmap names and UV scale without reading its world nodes.</summary>
+	public static (IReadOnlyList<string> Lightmaps, Vector2 LightmapUvScale) LoadLighting( ContentFiles content, string path )
+		=> Lighting( Data( content.Read( path ), path, LightingProjection ) );
+
+	static (IReadOnlyList<string> Lightmaps, Vector2 LightmapUvScale) Lighting( Dictionary<string, object> root )
+	{
+		var lighting = root.Get( "m_worldLightingInfo" ) as Dictionary<string, object>;
+		var scale = lighting?.Get( "m_vLightmapUvScale" ) is object[] { Length: >= 2 } values
+			? new Vector2( (float)Kv.Number( values[0] ), (float)Kv.Number( values[1] ) )
+			: Vector2.One;
+		return (Kv.Strings( lighting?.Get( "m_lightMaps" ) ), scale);
+	}
+
+	static Dictionary<string, object> Data( byte[] bytes, string path, Projection projection )
+		=> Kv3.ReadObject( ResourceFile.Read( bytes ).Block( "DATA" ), projection ) ?? throw new InvalidDataException( $"{path}: DATA isn't an object" );
 }
 
 /// <summary>
@@ -84,6 +123,28 @@ public sealed class WorldNode
 
 	/// <summary>Layer names, which <see cref="WorldSceneObject.Layer"/> and <see cref="WorldAggregate.Layer"/> index.</summary>
 	public IReadOnlyList<string> LayerNames { get; init; }
+
+	static readonly Projection Scalar = Projection.Scalar;
+	static readonly Projection Scalars = Projection.Array( Scalar );
+	static readonly Projection PositionProjection = Projection.Array( Scalar, 3 );
+	static readonly Projection TintProjection = Projection.Array( Scalar, 4 );
+	static readonly Projection BoundsProjection = Projection.Array( PositionProjection, 2 );
+	// A transform may be flat or nested. Keep every outer element so the existing mixed-shape fallback still applies.
+	static readonly Projection TransformProjection = Projection.Array( Projection.ScalarOrArray( Scalar, 12 ) );
+	internal static readonly Projection DataProjection = Projection.Object(
+		("m_sceneObjectLayerIndices", Scalars), ("m_layerNames", Scalars),
+		("m_sceneObjects", Projection.Array( Projection.Object(
+			("m_renderableModel", Scalar), ("m_vTransform", TransformProjection), ("m_vTintColor", TintProjection),
+			("m_flFadeStartDistance", Scalar), ("m_flFadeEndDistance", Scalar), ("m_nLODOverride", Scalar),
+			("m_meshGroupMask", Scalar), ("m_skin", Scalar), ("m_nObjectTypeFlags", Scalar),
+			("m_nLightProbeVolumePrecomputedHandshake", Scalar), ("m_nOverlayRenderOrder", Scalar),
+			("m_nLightGroup", Scalar), ("m_vLightingOrigin", PositionProjection) ) )),
+		("m_aggregateSceneObjects", Projection.Array( Projection.Object(
+			("m_renderableModel", Scalar), ("m_vWorldBounds", BoundsProjection), ("m_allFlags", Scalar), ("m_nLayer", Scalar),
+			("m_fragmentTransforms", Projection.Array( TransformProjection )),
+			("m_aggregateMeshes", Projection.Array( Projection.Object(
+				("m_nDrawDescriptorIndex", Scalar), ("m_nDrawCallIndex", Scalar), ("m_vTintColor", TintProjection),
+				("m_vWorldBounds", BoundsProjection), ("m_objectFlags", Scalar), ("m_bHasTransform", Scalar) ) )) ) )) );
 
 	internal static WorldNode Read( Dictionary<string, object> root, string prefix, Vector3 mins, Vector3 maxs )
 	{
@@ -151,9 +212,23 @@ public sealed class WorldNode
 	}
 
 	/// <summary>A <c>matrix3x4_t</c> stored as three rows of four, or as twelve numbers.</summary>
-	static Matrix4x4 Transform( object value ) => value is object[] rows && rows.All( x => x is object[] )
-		? Kv.Matrix3x4( rows.SelectMany( x => (object[])x ).ToArray() )
-		: Kv.Matrix3x4( value );
+	static Matrix4x4 Transform( object value )
+	{
+		if ( value is not object[] { Length: > 0 } rows || rows[0] is not object[] ) return Kv.Matrix3x4( value );
+		Span<float> m = stackalloc float[12];
+		int at = 0;
+		foreach ( var row in rows )
+		{
+			if ( row is not object[] values ) return Kv.Matrix3x4( value );
+			for ( int i = 0; i < values.Length && at < m.Length; i++ ) m[at++] = (float)Kv.Number( values[i] );
+		}
+		if ( at < m.Length ) return Matrix4x4.Identity;
+		return new Matrix4x4(
+			m[0], m[4], m[8], 0,
+			m[1], m[5], m[9], 0,
+			m[2], m[6], m[10], 0,
+			m[3], m[7], m[11], 1 );
+	}
 
 	/// <summary>A colour, with all zeroes (what the compiler writes for no tint) as <paramref name="none"/>.</summary>
 	static Vector4 Vector4( object value, Vector4 none )

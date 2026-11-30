@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Text;
+using Projection = Borealis.Source2.Resources.Kv3.Projection;
 
 namespace Borealis.Source2.Models;
 
@@ -253,12 +254,32 @@ public sealed class ModelFile
 	/// <summary>How deep base models may nest before a chain of them counts as a loop.</summary>
 	const int MostBaseModels = 8;
 
+	static readonly Projection Scalar = Projection.Scalar;
+	static readonly Projection Scalars = Projection.Array( Scalar );
+	static readonly Projection DataProjection = Projection.Object(
+		("m_name", Scalar), ("m_modelInfo", Projection.Object( ("m_keyValueText", Scalar), ("m_nFlags", Scalar) )),
+		("m_refMeshes", Scalars), ("m_refMeshGroupMasks", Scalars), ("m_refLODGroupMasks", Scalars),
+		("m_meshGroups", Scalars), ("m_lodGroupSwitchDistances", Scalars), ("m_nDefaultMeshGroupMask", Scalar),
+		("m_materialGroups", Projection.Array( Projection.Object( ("m_name", Scalar), ("m_materials", Scalars) ) )),
+		("m_remappingTable", Scalars), ("m_remappingTableStarts", Scalars),
+		("m_modelSkeleton", Projection.Object(
+			("m_boneName", Scalars), ("m_nParent", Scalars), ("m_nFlag", Scalars), ("m_boneSphere", Scalars),
+			("m_bonePosParent", Projection.Array( Projection.Array( Scalar, 3 ) )),
+			("m_boneRotParent", Projection.Array( Projection.Array( Scalar, 4 ) )) )),
+		("m_refPhysicsData", Projection.AnyObject) );
+
+	static readonly Projection ControlProjection = Projection.Object(
+		("embedded_animation", Projection.Presence), ("embedded_physics", Projection.Presence),
+		("embedded_meshes", Projection.Array( Projection.Object(
+			("mesh_index", Scalar), ("name", Scalar), ("data_block", Scalar), ("vbib_block", Scalar),
+			("morph_block", Scalar), ("meshlet_block", Scalar), ("morph_texture", Scalar) ) )) );
+
 	static ModelFile Read( byte[] data, Func<string, byte[]> external, Func<byte[]> again, int depth,
 		Func<int, (MeshVertexBuffer[] Vertices, MeshIndexBuffer[] Indices)> meshBuffers = null, Func<int, MorphSet> meshMorphs = null )
 	{
 		var resource = ResourceFile.Read( data );
-		if ( Kv3.Read( resource.Block( "DATA" ) ) is not Dictionary<string, object> root ) throw new InvalidDataException( "Model DATA isn't an object" );
-		var control = resource.Has( "CTRL" ) ? Kv3.Read( resource.Block( "CTRL" ) ) as Dictionary<string, object> : null;
+		var root = Kv3.ReadObject( resource.Block( "DATA" ), DataProjection ) ?? throw new InvalidDataException( "Model DATA isn't an object" );
+		var control = resource.Has( "CTRL" ) ? Kv3.ReadObject( resource.Block( "CTRL" ), ControlProjection ) : null;
 		var name = root.Get( "m_name" ) as string;
 		var info2 = root.Get( "m_modelInfo" ) as Dictionary<string, object>;
 
@@ -271,7 +292,7 @@ public sealed class ModelFile
 			return Read( bytes, external, again is null ? null : () => external( basePath ), depth + 1 ).MadeOn( name, hasAnimation: control?.Get( "embedded_animation" ) is not null );
 		}
 
-		var blocks = BlockTable( resource );
+		var blocks = resource.Entries;
 
 		var references = root.Get( "m_refMeshes" ) as object[] ?? [];
 		var meshGroupMasks = root.Get( "m_refMeshGroupMasks" ) as object[] ?? [];
@@ -283,7 +304,7 @@ public sealed class ModelFile
 			embedded[(int)Kv.Number( mesh.Get( "mesh_index" ), -1 )] = mesh;
 
 		var meshes = new ModelMesh[references.Length];
-		var reread = again is null ? null : new Reread( again );
+		var reread = again is null ? null : new Reread( resource, again );
 		for ( int i = 0; i < meshes.Length; i++ )
 		{
 			var groups = i < meshGroupMasks.Length ? Kv.Mask( meshGroupMasks[i] ) : ulong.MaxValue;
@@ -310,7 +331,7 @@ public sealed class ModelFile
 				Func<ReadOnlyMemory<byte>> againBuffers = null;
 				if ( again is not null )
 				{
-					var file = new Reread( () => external( path ) );
+					var file = new Reread( mesh, () => external( path ) );
 					againBuffers = () => ExternalBuffers( file );
 				}
 
@@ -353,7 +374,7 @@ public sealed class ModelFile
 			Mins = mins,
 			Maxs = maxs,
 			HasAnimation = control?.Get( "embedded_animation" ) is not null,
-			HasPhysics = control?.Get( "embedded_physics" ) is not null || Kv.Objects( root.Get( "m_refPhysicsData" ) ).Any(),
+			HasPhysics = control?.Get( "embedded_physics" ) is not null || root.Get( "m_refPhysicsData" ) is true,
 		};
 	}
 
@@ -370,31 +391,19 @@ public sealed class ModelFile
 		}
 	}
 
-	/// <summary>Read a <c>.vmdl_c</c> from disk; external meshes are looked for beside it, under the same content root.</summary>
+	/// <summary>Read a self-contained <c>.vmdl_c</c> from disk. Use the <see cref="Load(ContentFiles, string)"/> overload for models with external references.</summary>
 	public static ModelFile Load( string path ) => Read( File.ReadAllBytes( path ) );
 
 	/// <summary>Read a model from compiled content by its path, with any external meshes it references.</summary>
 	public static ModelFile Load( ContentFiles content, string path ) => Read( content.Read( path ), content.TryRead );
 
-	/// <summary>Blocks in file order, which the control block's block numbers index.</summary>
-	static List<(string Type, int Offset, int Size)> BlockTable( ResourceFile resource )
-	{
-		var data = resource.Data;
-		var entry = 8 + BitConverter.ToInt32( data, 8 );
-		var count = BitConverter.ToInt32( data, 12 );
-		var blocks = new List<(string, int, int)>( count );
-		for ( int i = 0; i < count; i++, entry += 12 )
-			blocks.Add( (Encoding.ASCII.GetString( data, entry, 4 ), entry + 4 + BitConverter.ToInt32( data, entry + 4 ), BitConverter.ToInt32( data, entry + 8 )) );
-		return blocks;
-	}
-
-	static ReadOnlySpan<byte> Block( ResourceFile resource, List<(string Type, int Offset, int Size)> blocks, object index, string type, string mesh )
+	static ReadOnlySpan<byte> Block( ResourceFile resource, IReadOnlyList<(string Type, int Offset, int Size)> blocks, object index, string type, string mesh )
 	{
 		var (offset, size) = BlockRange( blocks, index, type, mesh );
 		return resource.Data.AsSpan( offset, size );
 	}
 
-	static (int Offset, int Size) BlockRange( List<(string Type, int Offset, int Size)> blocks, object index, string type, string mesh )
+	static (int Offset, int Size) BlockRange( IReadOnlyList<(string Type, int Offset, int Size)> blocks, object index, string type, string mesh )
 	{
 		var i = (int)Kv.Number( index, -1 );
 		if ( i < 0 || i >= blocks.Count || blocks[i].Type != type ) throw new InvalidDataException( $"Mesh {mesh}'s {type} block {i} isn't one" );
@@ -404,36 +413,40 @@ public sealed class ModelFile
 	/// <summary>The buffer block of an embedded mesh, from the model's file read again.</summary>
 	static ReadOnlyMemory<byte> EmbeddedBuffers( Reread file, object index, string mesh )
 	{
-		var resource = ResourceFile.Read( file.Bytes() );
-		var (offset, size) = BlockRange( BlockTable( resource ), index, "MBUF", mesh );
+		var resource = file.Read();
+		var (offset, size) = BlockRange( resource.Entries, index, "MBUF", mesh );
 		return resource.Data.AsMemory( offset, size );
 	}
 
 	/// <summary>The buffer block of a mesh file of its own, read again.</summary>
 	static ReadOnlyMemory<byte> ExternalBuffers( Reread file )
 	{
-		var resource = ResourceFile.Read( file.Bytes() );
+		var resource = file.Read();
 		var (offset, size) = resource.Find( resource.Has( "VBIB" ) ? "VBIB" : "MBUF" );
 		return resource.Data.AsMemory( offset, size );
 	}
 
 	/// <summary>
-	/// A file's bytes, read again when buffers let go of are decoded again: held weakly, so the buffers decoded one after
-	/// another (a model's builds) read the file once, and nothing holds it between them.
+	/// The parsed file, held weakly after reading so a run of buffer decodes shares one block table. A reread must still
+	/// belong to the original asset revision, even when the replacement happened to write equally sized buffers.
 	/// </summary>
-	sealed class Reread( Func<byte[]> read )
+	sealed class Reread( ResourceFile original, Func<byte[]> read )
 	{
-		WeakReference<byte[]> last;
+		readonly byte[] checksum = System.Security.Cryptography.SHA256.HashData( original.Data );
+		readonly WeakReference<ResourceFile> last = new( original );
 
-		public byte[] Bytes()
+		public ResourceFile Read()
 		{
 			lock ( this )
 			{
-				if ( last is { } kept && kept.TryGetTarget( out var alive ) ) return alive;
+				if ( last.TryGetTarget( out var alive ) ) return alive;
 				var bytes = read() ?? throw new FileNotFoundException( "A model's file isn't there to read its buffers again" );
-				if ( last is null ) last = new( bytes );
-				else last.SetTarget( bytes );
-				return bytes;
+				Span<byte> found = stackalloc byte[32];
+				System.Security.Cryptography.SHA256.HashData( bytes, found );
+				if ( !found.SequenceEqual( checksum ) ) throw new InvalidDataException( "A model's file changed since it was loaded" );
+				var resource = ResourceFile.Read( bytes );
+				last.SetTarget( resource );
+				return resource;
 			}
 		}
 	}
@@ -441,14 +454,12 @@ public sealed class ModelFile
 	static int CountLods( double[] lodMasks )
 	{
 		byte highest = 0;
-		var all = 0;
 		foreach ( var mask in lodMasks )
 		{
-			if ( (byte)mask == 0xFF ) all++;
-			highest = Math.Max( highest, (byte)mask );
+			if ( (byte)mask != 0xFF ) highest = Math.Max( highest, (byte)mask );
 		}
 
-		if ( all == lodMasks.Length || highest == 0 ) return 1;
+		if ( highest == 0 ) return 1;
 		return 32 - BitOperations.LeadingZeroCount( (uint)highest );
 	}
 
@@ -466,6 +477,9 @@ public sealed class ModelFile
 		{
 			var delimiter = meshGroups[g].IndexOf( "_@", StringComparison.OrdinalIgnoreCase );
 			if ( delimiter < 0 ) continue;
+			if ( !int.TryParse( meshGroups[g].AsSpan( delimiter + 2 ), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var number )
+				|| (uint)number >= 4096 || g >= 64 )
+				throw new InvalidDataException( $"Invalid model body group choice {meshGroups[g]}" );
 
 			var part = meshGroups[g][..delimiter];
 			var index = groups.FindIndex( x => string.Equals( x.Name, part, StringComparison.OrdinalIgnoreCase ) );
@@ -483,7 +497,9 @@ public sealed class ModelFile
 				if ( m == 0 ) meshZero = true;
 			}
 
-			groups[index].Choices.Add( choice );
+			var choices = groups[index].Choices;
+			while ( choices.Count <= number ) choices.Add( 0 );
+			choices[number] |= choice;
 		}
 
 		var result = groups.Select( x => new BodyGroup( x.Name, x.Choices ) ).ToList();
@@ -563,7 +579,7 @@ public sealed class ModelSkeleton
 	internal static ModelSkeleton Read( Dictionary<string, object> skeleton )
 	{
 		if ( skeleton is null ) return new ModelSkeleton();
-		return new ModelSkeleton
+		var result = new ModelSkeleton
 		{
 			Names = Kv.Strings( skeleton.Get( "m_boneName" ) ),
 			Parents = Kv.Numbers( skeleton.Get( "m_nParent" ) ).Select( x => (int)x ).ToArray(),
@@ -572,6 +588,16 @@ public sealed class ModelSkeleton
 			Positions = (skeleton.Get( "m_bonePosParent" ) as object[] ?? []).Select( Kv.Vector3 ).ToArray(),
 			Rotations = (skeleton.Get( "m_boneRotParent" ) as object[] ?? []).Select( Kv.Quaternion ).ToArray(),
 		};
+		var count = result.Count;
+		if ( result.Parents.Count != count || result.Positions.Count != count || result.Rotations.Count != count
+			|| result.Flags.Count != 0 && result.Flags.Count != count || result.Spheres.Count != 0 && result.Spheres.Count != count )
+			throw new InvalidDataException( "Model skeleton arrays do not match its bone count" );
+		for ( int i = 0; i < count; i++ )
+		{
+			if ( result.Parents[i] < -1 || result.Parents[i] >= i )
+				throw new InvalidDataException( $"Model bone {result.Names[i]} has an invalid parent {result.Parents[i]}" );
+		}
+		return result;
 	}
 }
 

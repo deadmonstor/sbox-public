@@ -47,17 +47,25 @@ public sealed class TextureHeader
 	/// <summary>Its sprite sheet's sequences, or null when it has no sheet.</summary>
 	public IReadOnlyList<SheetSequence> Sheet { get; private init; }
 
+	internal const int MaxHeaderBytes = 16 * 1024 * 1024;
+
 	/// <summary>
 	/// How many bytes from the start of a file <see cref="Read"/> needs, worked out from what <paramref name="prefix"/>
 	/// holds: a prefix shorter than the resource header's first field only says to read that much first.
 	/// </summary>
-	public static int BytesNeeded( ReadOnlySpan<byte> prefix ) => prefix.Length < 16 ? 16 : (int)BinaryPrimitives.ReadUInt32LittleEndian( prefix );
+	public static int BytesNeeded( ReadOnlySpan<byte> prefix )
+	{
+		if ( prefix.Length < 16 ) return 16;
+		var length = BinaryPrimitives.ReadUInt32LittleEndian( prefix );
+		if ( length is < 16 or > MaxHeaderBytes ) throw new InvalidDataException( $"Invalid VTEX metadata size {length}" );
+		return (int)length;
+	}
 
 	/// <summary>Read the header from at least the first <see cref="BytesNeeded"/> bytes of a <c>.vtex_c</c>.</summary>
 	public static TextureHeader Read( byte[] data )
 	{
-		var resource = ResourceFile.Read( data );
-		var (offset, size) = resource.Find( "DATA" );
+		_ = BytesNeeded( data );
+		var (_, offset, size) = ResourceFile.FindMetadataBlock( data, "DATA"u8 );
 		if ( size < 40 ) throw new InvalidDataException( "Texture DATA is shorter than its header" );
 
 		var header = new ByteReader( data, offset, offset + size );
@@ -74,18 +82,22 @@ public sealed class TextureHeader
 		var extraStart = header.Position;
 		var extraOffset = header.Int();
 		var extraCount = header.Int();
+		var end = offset + size;
+		var firstEntry = extraStart + (long)extraOffset;
+		if ( extraCount < 0 || extraCount != 0 && (firstEntry < offset + 40 || extraCount * 12L > end - firstEntry) )
+			throw new InvalidDataException( "Texture extra data table runs off its metadata" );
 
 		int displayWidth = 0, displayHeight = 0, motionVectors = 0;
 		var hasMetadata = false;
 		List<SheetSequence> sheet = null;
 		for ( int i = 0; i < extraCount; i++ )
 		{
-			var entry = extraStart + extraOffset + i * 12;
-			Check( entry, 12, data.Length );
+			var entry = (int)firstEntry + i * 12;
 			var type = BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( entry ) );
-			var start = entry + 4 + BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( entry + 4 ) );
+			var start64 = entry + 4L + BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( entry + 4 ) );
 			var length = BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( entry + 8 ) );
-			if ( length < 0 || start < 0 || (long)start + length > data.Length ) throw new InvalidDataException( $"Texture extra data {type} runs off the end" );
+			if ( length < 0 || start64 < offset || length > end - start64 ) throw new InvalidDataException( $"Texture extra data {type} runs off the end" );
+			var start = (int)start64;
 
 			if ( type == MetadataType && length >= 8 )
 			{
@@ -122,26 +134,22 @@ public sealed class TextureHeader
 	/// <summary>A <c>Sheet_t</c> as a resource stream writes it: arrays and strings are offsets from where they're stored.</summary>
 	static List<SheetSequence> ReadSheet( byte[] data, int start, int end )
 	{
-		var (sequencesAt, sequenceCount) = Array( data, start, end );
+		var budget = end - start;
+		var (sequencesAt, sequenceCount) = Array( data, start, start, end, 32, ref budget );
 		var sequences = new List<SheetSequence>( sequenceCount );
 		for ( int i = 0; i < sequenceCount; i++ )
 		{
-			// SheetSequence_t: id, four bools, frames, total time, name, float params (32 bytes)
 			var at = sequencesAt + i * 32;
-			Check( at, 32, end );
-			var (framesAt, frameCount) = Array( data, at + 8, end );
+			var (framesAt, frameCount) = Array( data, at + 8, start, end, 12, ref budget );
 			var frames = new SheetFrame[frameCount];
 			for ( int f = 0; f < frameCount; f++ )
 			{
-				// SheetSequenceFrame_t: display time, images (12 bytes); SheetFrameImage_t: uvCropped[2], uvUncropped[2]
 				var frameAt = framesAt + f * 12;
-				Check( frameAt, 12, end );
-				var (imagesAt, imageCount) = Array( data, frameAt + 4, end );
+				var (imagesAt, imageCount) = Array( data, frameAt + 4, start, end, 32, ref budget );
 				var images = new SheetImage[imageCount];
 				for ( int m = 0; m < imageCount; m++ )
 				{
 					var imageAt = imagesAt + m * 32;
-					Check( imageAt, 32, end );
 					images[m] = new SheetImage( Vector2At( data, imageAt ), Vector2At( data, imageAt + 8 ), Vector2At( data, imageAt + 16 ), Vector2At( data, imageAt + 24 ) );
 				}
 
@@ -157,7 +165,7 @@ public sealed class TextureHeader
 				NoAlpha = data[at + 7] != 0,
 				Frames = frames,
 				TotalTime = BinaryPrimitives.ReadSingleLittleEndian( data.AsSpan( at + 16 ) ),
-				Name = String( data, at + 20, end ),
+				Name = String( data, at + 20, start, end, ref budget ),
 			} );
 		}
 
@@ -170,25 +178,31 @@ public sealed class TextureHeader
 	}
 
 	/// <summary>A <c>CResourceArray</c> at <paramref name="at"/>: where its items start and how many.</summary>
-	static (int Start, int Count) Array( byte[] data, int at, int end )
+	static (int Start, int Count) Array( byte[] data, int at, int start, int end, int stride, ref int budget )
 	{
 		Check( at, 8, end );
 		var count = BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( at + 4 ) );
 		if ( count == 0 ) return (0, 0);
-		if ( count < 0 ) throw new InvalidDataException( "Texture sheet has a negative count" );
-		return (at + BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( at ) ), count);
+		var offset = at + (long)BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( at ) );
+		var bytes = count * (long)stride;
+		if ( count < 0 || offset < start || bytes > end - offset || bytes > budget )
+			throw new InvalidDataException( "Texture sheet array exceeds its data or repeats too many records" );
+		budget -= (int)bytes;
+		return ((int)offset, count);
 	}
 
 	/// <summary>A <c>CResourceString</c> at <paramref name="at"/>, or null.</summary>
-	static string String( byte[] data, int at, int end )
+	static string String( byte[] data, int at, int start, int end, ref int budget )
 	{
 		Check( at, 4, end );
 		var offset = BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( at ) );
 		if ( offset == 0 ) return null;
-		var start = at + offset;
-		if ( start < 0 || start >= end ) throw new InvalidDataException( "Texture sheet string runs off its data" );
-		var length = data.AsSpan( start, end - start ).IndexOf( (byte)0 );
-		return Encoding.UTF8.GetString( data, start, length < 0 ? end - start : length );
+		var name = at + (long)offset;
+		if ( name < start || name >= end ) throw new InvalidDataException( "Texture sheet string runs off its data" );
+		var length = data.AsSpan( (int)name, end - (int)name ).IndexOf( (byte)0 );
+		if ( length < 0 || length >= budget ) throw new InvalidDataException( "Texture sheet string exceeds its remaining data budget" );
+		budget -= length + 1;
+		return Encoding.UTF8.GetString( data, (int)name, length );
 	}
 
 	static Vector2 Vector2At( byte[] data, int at ) => new( BinaryPrimitives.ReadSingleLittleEndian( data.AsSpan( at ) ), BinaryPrimitives.ReadSingleLittleEndian( data.AsSpan( at + 4 ) ) );

@@ -73,8 +73,8 @@ public sealed class SoundResource
 	public byte[] WaveHeader { get; private init; }
 
 	/// <summary>
-	/// The compressed stream's seek table (<c>m_nSeekTable</c>), empty for most. Opus keeps byte and sample offset pairs and
-	/// an end sentinel (<c>opus_helpers.h</c>).
+	/// The compressed stream's seek table (<c>m_nSeekTable</c>), empty for most. Opus stores byte and sample offset pairs,
+	/// including one at the end of the stream. The sample offsets include the encoder's padding.
 	/// </summary>
 	public uint[] SeekTable { get; private init; }
 
@@ -147,6 +147,14 @@ public sealed class SoundResource
 
 		if ( format > SoundEncoding.Vorbis ) throw new InvalidDataException( $"Sound format {(int)format} isn't known" );
 		if ( sampleCount > int.MaxValue ) throw new InvalidDataException( $"Sound has {sampleCount} samples" );
+		if ( rate <= 0 || channels <= 0 || !float.IsFinite( duration ) || duration < 0 )
+			throw new InvalidDataException( "Invalid sound rate, channel count or duration" );
+		if ( format is SoundEncoding.Pcm8 or SoundEncoding.Pcm16 && sampleCount * (long)channels * (format == SoundEncoding.Pcm8 ? 1 : 2) != samplesSize )
+			throw new InvalidDataException( "PCM sample count does not match the stream length" );
+		// Legacy MP3 looping uses its own offset representation, not the decoded PCM frame count.
+		if ( loopStart < -1 || loopEnd < 0 || (version >= 4 || format != SoundEncoding.Mp3)
+			&& (loopStart >= 0 && loopStart >= sampleCount || loopEnd > 0 && (loopStart < 0 || loopEnd <= loopStart || loopEnd > sampleCount)) )
+			throw new InvalidDataException( "Invalid sound loop interval" );
 
 		var samplesOffset = resource.HeaderSize;
 		if ( samplesSize > int.MaxValue || (long)samplesOffset + samplesSize > data.Length )
@@ -154,6 +162,20 @@ public sealed class SoundResource
 
 		var seek = new uint[seekTable.Length / 4];
 		for ( int i = 0; i < seek.Length; i++ ) seek[i] = BinaryPrimitives.ReadUInt32LittleEndian( seekTable[(i * 4)..] );
+		if ( format == SoundEncoding.Opus && seek.Length != 0 )
+		{
+			if ( (seek.Length & 1) != 0 || seek[^2] != samplesSize || seek[^1] < sampleCount )
+				throw new InvalidDataException( "Opus seek table has no valid end sentinel" );
+			uint lastByte = 0, lastSample = 0;
+			for ( int i = 0; i < seek.Length; i += 2 )
+			{
+				uint nextByte = seek[i], nextSample = seek[i + 1];
+				if ( nextByte < lastByte || nextByte > samplesSize || nextSample < lastSample )
+					throw new InvalidDataException( "Opus seek table runs backwards or past its stream" );
+				lastByte = nextByte;
+				lastSample = nextSample;
+			}
+		}
 
 		return new SoundResource
 		{

@@ -11,7 +11,7 @@ namespace Borealis.Source2.Shaders;
 /// </summary>
 public sealed class StaticCombo
 {
-	readonly DynamicCombo[] dynamicById;
+	readonly Dictionary<ulong, DynamicCombo> dynamicById;
 
 	/// <summary>The program it belongs to.</summary>
 	public ShaderProgram Program { get; }
@@ -47,7 +47,9 @@ public sealed class StaticCombo
 
 		Used = ReadBindings( reader, type != ShaderProgramType.Features );
 
-		var attributes = new ShaderAttribute[reader.Short()];
+		var attributeCount = reader.Short();
+		if ( attributeCount < 0 || attributeCount > reader.Remaining / 8 ) throw new InvalidDataException( "Invalid shader attribute count" );
+		var attributes = new ShaderAttribute[attributeCount];
 		for ( int i = 0; i < attributes.Length; i++ )
 		{
 			var name = reader.Terminated();
@@ -85,7 +87,7 @@ public sealed class StaticCombo
 		short[] signatures = [];
 		if ( type is ShaderProgramType.Vertex or ShaderProgramType.Features )
 		{
-			signatures = new short[reader.CompactCount()];
+			signatures = new short[CompactCount( reader, 2 )];
 			for ( int i = 0; i < signatures.Length; i++ ) signatures[i] = reader.Short();
 		}
 
@@ -93,58 +95,60 @@ public sealed class StaticCombo
 		{
 			Shaders = [];
 			DynamicCombos = [];
-			dynamicById = [];
+			dynamicById = null;
 			return;
 		}
 
-		var variables = new VariableBinding[reader.CompactCount()][];
+		var variables = new VariableBinding[CompactCount( reader, 12 )][];
 		for ( int i = 0; i < variables.Length; i++ ) variables[i] = ReadBindings( reader, true );
 
-		var buffers = new (int Slot, int Set)[reader.CompactCount()];
+		var buffers = new (int Slot, int Set)[CompactCount( reader, 2 )];
 		for ( int i = 0; i < buffers.Length; i++ ) buffers[i] = (reader.Byte(), reader.Byte());
 
 		ConstantBufferSize = (int)reader.UInt();
 		reader.Byte();
 
-		var shaderStart = reader.Position;
-		var bytecode = new ShaderBytecode[reader.Int()];
-		var shaderOffsets = new int[bytecode.Length];
+		var bytecode = new ShaderBytecode[reader.Count( reader.Remaining / 20 )];
 		reader.Byte();
 		for ( int i = 0; i < bytecode.Length; i++ )
 		{
-			shaderOffsets[i] = reader.Position - shaderStart;
 			var size = reader.Int();
-			var bytes = reader.Span( size );
+			var offset = reader.Position;
+			reader.Skip( size );
 			reader.Skip( 16 );
-			bytecode[i] = size == 0 || !shaders ? null : ShaderBytecode.Read( program, bytes.ToArray() );
+			bytecode[i] = size == 0 || !shaders ? null : ShaderBytecode.Read( program, blob, offset, size );
 		}
 
 		Shaders = bytecode;
 
-		var dynamic = new DynamicCombo[reader.Int()];
-		dynamicById = new DynamicCombo[program.DynamicComboCount];
+		var dynamic = new DynamicCombo[reader.Count( Math.Min( program.DynamicComboCount, reader.Remaining / 16 ) )];
+		dynamicById = dynamic.Length == 0 ? null : new( dynamic.Length );
 		for ( int i = 0; i < dynamic.Length; i++ )
 		{
 			var dynamicId = reader.Long();
 			var shader = reader.Int();
 			reader.Int();
+			if ( dynamicId < 0 || dynamicId >= program.DynamicComboCount || (uint)shader >= (uint)bytecode.Length )
+				throw new InvalidDataException( "Invalid shader or dynamic combo ID" );
 
 			ShaderRenderState renderState = null;
 			if ( type is ShaderProgramType.Pixel or ShaderProgramType.PixelRenderState ) renderState = ShaderRenderState.Read( reader );
 			if ( type == ShaderProgramType.Hull ) reader.Byte();
 
 			var index = (int)dynamicId;
+			var signature = index < signatures.Length ? signatures[index] : -1;
+			if ( signature >= program.InputSignatures.Length ) throw new InvalidDataException( "Invalid shader input signature index" );
 			dynamic[i] = new DynamicCombo
 			{
 				Id = (ulong)dynamicId,
 				Shader = bytecode[shader],
 				Variables = index < variables.Length ? variables[index] : [],
 				ConstantBuffer = index < buffers.Length && buffers[index].Slot != 255 ? buffers[index] : (-1, -1),
-				InputSignature = index < signatures.Length && signatures[index] >= 0 ? program.InputSignatures[signatures[index]] : null,
+				InputSignature = signature >= 0 ? program.InputSignatures[signature] : null,
 				RenderState = renderState,
 			};
 
-			if ( index < dynamicById.Length ) dynamicById[index] = dynamic[i];
+			if ( !dynamicById.TryAdd( (ulong)dynamicId, dynamic[i] ) ) throw new InvalidDataException( "Duplicate dynamic combo ID" );
 		}
 
 		DynamicCombos = dynamic;
@@ -159,8 +163,15 @@ public sealed class StaticCombo
 		Attributes = [];
 		Shaders = [];
 		DynamicCombos = [];
-		dynamicById = [];
+		dynamicById = null;
 		ConstantBufferSize = constantBufferSize;
+	}
+
+	static int CompactCount( ByteReader reader, int bytes )
+	{
+		var count = reader.CompactCount();
+		if ( count > reader.Remaining / bytes ) throw new InvalidDataException( "Shader table exceeds its combo" );
+		return count;
 	}
 
 	static VariableBinding[] ReadBindings( ByteReader reader, bool offsets )
@@ -168,6 +179,7 @@ public sealed class StaticCombo
 		var count = reader.Int();
 		reader.Int();
 		reader.Int();
+		if ( count < 0 || count > reader.Remaining / (offsets ? 4 : 2) ) throw new InvalidDataException( "Shader bindings exceed their combo" );
 		var bindings = new VariableBinding[count];
 		for ( int i = 0; i < count; i++ )
 		{
@@ -180,7 +192,7 @@ public sealed class StaticCombo
 	}
 
 	/// <summary>A dynamic combo by id, or null if rules skipped it.</summary>
-	public DynamicCombo Dynamic( ulong id ) => id < (ulong)dynamicById.Length ? dynamicById[id] : null;
+	public DynamicCombo Dynamic( ulong id ) => dynamicById?.GetValueOrDefault( id );
 }
 
 /// <summary>
@@ -243,16 +255,17 @@ public sealed class ShaderBytecode
 	/// <summary>The shared module a reference resolved to, so modules can be made once per shared module.</summary>
 	public ShaderBytecode Shared { get; private set; }
 
-	internal static ShaderBytecode Read( ShaderProgram program, byte[] bytes )
+	internal static ShaderBytecode Read( ShaderProgram program, byte[] bytes, int offset, int length, bool allowReference = true )
 	{
-		var version = BinaryPrimitives.ReadInt32LittleEndian( bytes );
-		var reader = new ByteReader( bytes, 4 );
+		var reader = new ByteReader( bytes, offset, offset + length );
+		var version = reader.Int();
 
 		if ( version == 6 )
 		{
+			if ( !allowReference ) throw new InvalidDataException( "A shared shader module must hold bytecode, not another reference" );
 			var index = (int)reader.UInt();
-			var count = (int)reader.UInt();
-			if ( count > 64 || bytes.Length != 12 + count * 8 ) throw new InvalidDataException( "Malformed shared shader reference" );
+			var count = reader.UInt();
+			if ( count > 64 || length != 12 + count * 8 ) throw new InvalidDataException( "Malformed shared shader reference" );
 			var constants = new SpecializationConstant[count];
 			for ( int i = 0; i < count; i++ ) constants[i] = new SpecializationConstant( reader.UInt(), reader.UInt() );
 			return program.SharedModule( index, constants );
@@ -282,7 +295,7 @@ public sealed class ShaderBytecode
 		SpecializationConstant[] own = [];
 		if ( version == 5 )
 		{
-			own = new SpecializationConstant[(int)reader.UInt()];
+			own = new SpecializationConstant[reader.Count( reader.Remaining / 8 )];
 			for ( int i = 0; i < own.Length; i++ ) own[i] = new SpecializationConstant( reader.UInt(), reader.UInt() );
 		}
 

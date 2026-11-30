@@ -21,8 +21,6 @@ public sealed record TextureSheet( TextureSheet.Sequence[] Sequences )
 	/// <summary>A sequence (<c>SheetSequence_t</c>): its id, whether it clamps at its end rather than looping, and its frames.</summary>
 	public sealed record Sequence( int Id, bool Clamp, bool AlphaCrop, float TotalTime, Frame[] Frames );
 
-	const int ExtraDataSheet = 2;
-
 	/// <summary>Time samples a sequence of more than one frame is expanded to (<c>SEQUENCE_SAMPLE_COUNT</c>).</summary>
 	const int SampleCount = 1024;
 
@@ -38,9 +36,27 @@ public sealed record TextureSheet( TextureSheet.Sequence[] Sequences )
 	/// </summary>
 	public ushort[] CacheRows( int width, out int sequences )
 	{
-		var infos = Expand();
-		sequences = infos.Length;
-		var rows = new ushort[infos.Length * RowsPerSequence * width * 4];
+		if ( TryCacheRows( width, 256, out var rows, out sequences ) ) return rows;
+		throw new InvalidDataException( "Sprite sheet exceeds the cache capacity" );
+	}
+
+	/// <summary>Expand the sheet only if its sequence IDs and row data fit the cache.</summary>
+	public bool TryCacheRows( int width, int maxSequences, out ushort[] rows, out int sequences )
+	{
+		rows = null;
+		sequences = 0;
+		if ( width < 1 || maxSequences < 0 ) return false;
+		foreach ( var sequence in Sequences )
+		{
+			if ( sequence.Id >= maxSequences ) return false;
+			sequences = Math.Max( sequences, sequence.Id + 1 );
+		}
+
+		var sequenceSize = (long)RowsPerSequence * width * 4;
+		if ( sequences > System.Array.MaxLength / sequenceSize ) return false;
+		var infos = Expand( sequences );
+		if ( infos is null ) return false;
+		rows = new ushort[(int)(sequences * sequenceSize)];
 		var records = width / 2;
 		var row = width * 4;
 		for ( int s = 0; s < infos.Length; s++ )
@@ -77,7 +93,7 @@ public sealed record TextureSheet( TextureSheet.Sequence[] Sequences )
 			}
 		}
 
-		return rows;
+		return true;
 	}
 
 	/// <summary>A rectangle's four values as 0-65535 (<c>SetTexturePixelsForRect</c>).</summary>
@@ -134,10 +150,8 @@ public sealed record TextureSheet( TextureSheet.Sequence[] Sequences )
 	}
 
 	/// <summary><c>CSheet( const Sheet_t * )</c>: every sequence by id, each sampled at <see cref="SampleCount"/> points of its time.</summary>
-	Expanded[] Expand()
+	Expanded[] Expand( int count )
 	{
-		var count = 0;
-		foreach ( var sequence in Sequences ) count = Math.Max( count, sequence.Id + 1 );
 		var infos = new Expanded[count];
 		for ( int i = 0; i < count; i++ ) infos[i] = new Expanded();
 
@@ -152,6 +166,7 @@ public sealed record TextureSheet( TextureSheet.Sequence[] Sequences )
 			info.Samples = new Sample[samples];
 
 			var total = sequence.TotalTime <= 0.0f ? 1.0f : sequence.TotalTime;
+			if ( !float.IsFinite( sequence.TotalTime ) ) return null;
 
 			// Clamped, the last frame ends at a blend of 1; looping, the first frame does
 			var range = info.Clamp ? SampleCount - 1 : SampleCount;
@@ -159,16 +174,20 @@ public sealed record TextureSheet( TextureSheet.Sequence[] Sequences )
 			var time = 0.0f;
 			for ( int f = 0; f < frames; f++ )
 			{
+				var hold = sequence.Frames[f].DisplayTime;
 				knots[f] = range * (time / total);
-				time += sequence.Frames[f].DisplayTime;
-				info.FrameSpan = time;
+				if ( !float.IsFinite( knots[f] ) || !float.IsFinite( hold ) || hold < 0 ) return null;
+				time += hold;
 			}
+			if ( !float.IsFinite( time ) ) return null;
+			info.FrameSpan = time;
 
 			if ( frames == 0 ) continue;
+			int next = 0;
 
 			for ( int i = 0; i < samples; i++ )
 			{
-				var (a, b, t) = Interpolate( knots, range, i, !info.Clamp );
+				var (a, b, t) = Interpolate( knots, range, i, !info.Clamp, ref next );
 				var first = FirstImage( sequence.Frames[a] );
 				var second = FirstImage( sequence.Frames[b] );
 				info.Samples[i] = new Sample( t, a, first.Cropped, first.Uncropped, second.Cropped, second.Uncropped );
@@ -198,10 +217,9 @@ public sealed record TextureSheet( TextureSheet.Sequence[] Sequences )
 	/// mathlib's <c>GetInterpolationData</c> over knots whose values are their indices: the frames <paramref name="at"/> is
 	/// between and how far from the first, wrapping from the last knot to the first when <paramref name="wrap"/>.
 	/// </summary>
-	static (int A, int B, float T) Interpolate( float[] knots, int range, float at, bool wrap )
+	static (int A, int B, float T) Interpolate( float[] knots, int range, float at, bool wrap, ref int index )
 	{
 		var count = knots.Length;
-		int index = 0;
 		while ( index < count && !(knots[index] > at) ) index++;
 
 		int first, second;
@@ -240,19 +258,7 @@ public sealed record TextureSheet( TextureSheet.Sequence[] Sequences )
 
 		try
 		{
-			var resource = ResourceFile.Read( data );
-			var (offset, _) = resource.Find( "DATA" );
-
-			// VTEX_Header_t: version, flags, reflectivity, size, format, mips, picmip; then the extra data's offset and count
-			var extraStart = offset + 4 + 16 + 6 + 2 + 4;
-			var extraOffset = Int( data, extraStart );
-			var extraCount = Int( data, extraStart + 4 );
-			for ( int i = 0; i < extraCount; i++ )
-			{
-				var entry = extraStart + extraOffset + i * 12;
-				if ( Int( data, entry ) != ExtraDataSheet ) continue;
-				return ReadSheet( data, entry + 4 + Int( data, entry + 4 ) );
-			}
+			return From( TextureHeader.Read( data ).Sheet );
 		}
 		catch ( Exception e ) when ( e is InvalidDataException or ArgumentOutOfRangeException or IndexOutOfRangeException )
 		{
@@ -292,45 +298,4 @@ public sealed record TextureSheet( TextureSheet.Sequence[] Sequences )
 
 		return new TextureSheet( read );
 	}
-
-	// Offsets in the sheet are relative to where they're stored
-	static TextureSheet ReadSheet( byte[] data, int at )
-	{
-		var count = Int( data, at + 4 );
-		var sequences = new Sequence[count];
-		var position = at + 8;
-		for ( int s = 0; s < count; s++, position += 32 )
-		{
-			var id = Int( data, position );
-			var clamp = data[position + 4] != 0;
-			var alphaCrop = data[position + 5] != 0;
-			var framesAt = position + 8 + Int( data, position + 8 );
-			var frameCount = Int( data, position + 12 );
-			var totalTime = Float( data, position + 16 );
-
-			var frames = new Frame[frameCount];
-			for ( int f = 0; f < frameCount; f++ )
-			{
-				var frame = framesAt + f * 12;
-				var imagesAt = frame + 4 + Int( data, frame + 4 );
-				var images = new Image[Int( data, frame + 8 )];
-				for ( int i = 0; i < images.Length; i++ )
-				{
-					var image = imagesAt + i * 32;
-					images[i] = new Image(
-						new Vector4( Float( data, image ), Float( data, image + 4 ), Float( data, image + 8 ), Float( data, image + 12 ) ),
-						new Vector4( Float( data, image + 16 ), Float( data, image + 20 ), Float( data, image + 24 ), Float( data, image + 28 ) ) );
-				}
-
-				frames[f] = new Frame( Float( data, frame ), images );
-			}
-
-			sequences[s] = new Sequence( id, clamp, alphaCrop, totalTime, frames );
-		}
-
-		return new TextureSheet( sequences );
-	}
-
-	static int Int( byte[] data, int at ) => BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( at, 4 ) );
-	static float Float( byte[] data, int at ) => BinaryPrimitives.ReadSingleLittleEndian( data.AsSpan( at, 4 ) );
 }

@@ -18,6 +18,7 @@ namespace Borealis.Source2.Models;
 /// </summary>
 public sealed class ModelMesh
 {
+	const int MaxDecodedBufferBytes = 512 * 1024 * 1024;
 	/// <summary>Its name: <c>body_lod0</c>, the model's file name for single-mesh models.</summary>
 	public string Name { get; init; }
 
@@ -142,8 +143,9 @@ public sealed class ModelMesh
 		}
 
 		if ( draws.Count == 0 ) mins = maxs = Vector3.Zero;
-		vertexBuffers = MergeDrawStreams( draws, vertexBuffers );
 		EmptyDraws( draws, vertexBuffers, indexBuffers );
+		ValidateDraws( draws, vertexBuffers, indexBuffers, name );
+		vertexBuffers = MergeDrawStreams( draws, vertexBuffers );
 		indexBuffers = IndexUnindexedDraws( draws, indexBuffers );
 
 		var bones = new List<MeshBone>();
@@ -174,6 +176,82 @@ public sealed class ModelMesh
 		};
 	}
 
+	/// <summary>Repacked data is laid out from vertex zero, so a draw must bind it on a whole-vertex boundary.</summary>
+	internal void ValidateRepackedVertexStreams( bool positionStreams )
+	{
+		foreach ( var draw in DrawCalls )
+		{
+			if ( draw.IndexCount <= 0 || draw.VertexBuffers.Count == 0 ) continue;
+			var (slot, offset) = draw.VertexBuffers[0];
+			if ( offset == 0 ) continue;
+			var buffer = VertexBuffers[slot];
+			if ( buffer.IsVertexAligned( offset ) ) continue;
+
+			if ( positionStreams && buffer.Count > 0 && buffer.Find( "POSITION" ) is not null )
+				throw new InvalidDataException( $"Mesh {Name} binds a repacked position stream at byte {offset}, not a multiple of stride {buffer.Stride}" );
+			foreach ( var field in buffer.Fields )
+			{
+				if ( field.Format == ColorFormat.R8G8B8A8_UNORM && string.Equals( field.Semantic, "NORMAL", StringComparison.OrdinalIgnoreCase ) )
+					throw new InvalidDataException( $"Mesh {Name} binds a repacked normal stream at byte {offset}, not a multiple of stride {buffer.Stride}" );
+			}
+		}
+	}
+
+	static void ValidateDraws( List<MeshDrawCall> draws, MeshVertexBuffer[] vertices, MeshIndexBuffer[] indices, string name )
+	{
+		foreach ( var draw in draws )
+		{
+			if ( draw.VertexCount < 0 || draw.IndexCount < 0 || draw.StartIndex < 0 || draw.InstanceCount < 0 )
+				throw new InvalidDataException( $"Mesh {name} has a negative draw range" );
+			if ( draw.VertexCount == 0 && draw.IndexCount == 0 ) continue;
+
+			long first = draw.BaseVertex, last = first + draw.VertexCount - 1;
+			if ( draw.IndexCount != 0 )
+			{
+				var (slot, offset) = draw.IndexBuffer;
+				if ( (uint)slot >= (uint)indices.Length ) throw new InvalidDataException( $"Mesh {name} has an invalid index buffer binding" );
+				var buffer = indices[slot];
+				if ( offset < 0 || buffer.Size is not (2 or 4) || offset % buffer.Size != 0 )
+					throw new InvalidDataException( $"Mesh {name} has an invalid index buffer offset" );
+				var start = offset / buffer.Size + (long)draw.StartIndex;
+				if ( start + draw.IndexCount > buffer.Count ) throw new InvalidDataException( $"Mesh {name} draw exceeds its index buffer" );
+
+				var data = buffer.Data.AsSpan();
+				uint minimum = uint.MaxValue, maximum = 0;
+				for ( int i = (int)start, end = (int)start + draw.IndexCount; i < end; i++ )
+				{
+					var vertex = buffer.Read( data, i );
+					minimum = Math.Min( minimum, vertex );
+					maximum = Math.Max( maximum, vertex );
+				}
+				first = draw.BaseVertex + (long)minimum;
+				last = draw.BaseVertex + (long)maximum;
+			}
+
+			// An omitted binding denotes stream zero; a separate instance stream has a different element range.
+			var streams = draw.VertexBuffers.Count;
+			for ( int i = 0; i < Math.Max( streams, 1 ); i++ )
+			{
+				var (slot, offset) = streams == 0 ? (0, 0) : draw.VertexBuffers[i];
+				if ( (uint)slot >= (uint)vertices.Length ) throw new InvalidDataException( $"Mesh {name} has an invalid vertex buffer binding" );
+				var buffer = vertices[slot];
+				var bytes = (long)buffer.Count * buffer.Stride;
+				if ( offset < 0 || offset > bytes || first < 0 )
+					throw new InvalidDataException( $"Mesh {name} has an invalid vertex buffer offset" );
+				var available = (bytes - offset) / Math.Max( 1, buffer.Stride );
+				var usesVertices = buffer.Fields.Length == 0;
+				foreach ( var field in buffer.Fields )
+				{
+					if ( !field.PerInstance ) usesVertices = true;
+					else if ( (Math.Max( draw.InstanceCount, 1 ) - 1) / Math.Max( field.InstanceStepRate, 1 ) >= available )
+						throw new InvalidDataException( $"Mesh {name} draw exceeds its instance buffer" );
+				}
+				if ( usesVertices && (last >= available || draw.VertexCount > available - Math.Max( 0, draw.BaseVertex )) )
+					throw new InvalidDataException( $"Mesh {name} draw exceeds its vertex buffer" );
+			}
+		}
+	}
+
 	/// <summary>
 	/// A draw that binds several vertex buffers (a run-time mesh's streams: Hammer keeps a mesh's vertex paint and tint in a
 	/// buffer beside its positions) reads one: its buffers' vertices side by side in a buffer added to the mesh's, each
@@ -184,6 +262,7 @@ public sealed class ModelMesh
 	{
 		List<MeshVertexBuffer> added = null;
 		Dictionary<string, int> merged = null;
+		long mergedBytes = 0;
 		for ( int i = 0; i < draws.Count; i++ )
 		{
 			var draw = draws[i];
@@ -209,10 +288,14 @@ public sealed class ModelMesh
 				foreach ( var (buffer, offset) in streams )
 				{
 					var source = vertexBuffers[buffer];
-					count = Math.Min( count, source.Count - offset / source.Stride );
-					stride += source.Stride;
+					if ( source.Stride == 0 ) { count = 0; continue; }
+					var available = ((long)source.Count * source.Stride - offset) / source.Stride;
+					count = (int)Math.Min( count, available );
+					stride = checked(stride + source.Stride);
 				}
 				count = Math.Max( count, 0 );
+				mergedBytes += (long)count * stride;
+				if ( mergedBytes > MaxDecodedBufferBytes ) throw new InvalidDataException( "Merged vertex streams exceed the mesh buffer budget" );
 
 				var fields = new List<VertexField>();
 				var parts = new List<(MeshVertexBuffer Source, int Offset)>();
@@ -285,7 +368,13 @@ public sealed class ModelMesh
 		var vertices = 0;
 		foreach ( var draw in draws )
 		{
-			if ( draw.IndexCount <= 0 && draw.VertexCount > 0 ) vertices = Math.Max( vertices, draw.BaseVertex + draw.VertexCount );
+			if ( draw.IndexCount <= 0 && draw.VertexCount > 0 )
+			{
+				var end = (long)draw.BaseVertex + draw.VertexCount;
+				if ( draw.BaseVertex < 0 || end > MaxDecodedBufferBytes / sizeof( uint ) )
+					throw new InvalidDataException( "Unindexed mesh draw exceeds the mesh buffer budget" );
+				vertices = Math.Max( vertices, (int)end );
+			}
 		}
 
 		if ( vertices == 0 ) return indexBuffers;
@@ -315,16 +404,19 @@ public sealed class ModelMesh
 		var indices = new MeshIndexBuffer[Count( block, 12 )];
 		var vertexStart = Offset( block, 0 );
 		var indexStart = Offset( block, 8 );
+		var remainingBytes = MaxDecodedBufferBytes;
 
 		for ( int i = 0; i < vertices.Length; i++ )
 		{
-			var (count, stride, fields, data) = Buffer( block, vertexStart + i * 24, name );
+			var (count, stride, fields, data) = Buffer( block, vertexStart + i * 24, name, budget: remainingBytes );
+			remainingBytes -= data.Length;
 			vertices[i] = new MeshVertexBuffer( count, stride, fields, data ) { Again = Reload( again, i, false, name, data.Length ) };
 		}
 
 		for ( int i = 0; i < indices.Length; i++ )
 		{
-			var (count, stride, _, data) = Buffer( block, indexStart + i * 24, name, index: true );
+			var (count, stride, _, data) = Buffer( block, indexStart + i * 24, name, index: true, budget: remainingBytes );
+			remainingBytes -= data.Length;
 			indices[i] = new MeshIndexBuffer( count, stride, data ) { Again = Reload( again, i, true, name, data.Length ) };
 		}
 
@@ -367,7 +459,7 @@ public sealed class ModelMesh
 	/// <c>RenderMeshBufferData_t</c>: <c>int elementCount, int elementSize</c>, a resource array of 56-byte
 	/// <c>RenderMeshInputLayoutField_t</c>s and one of the data, meshopt encoded when it's shorter than count times size.
 	/// </summary>
-	static (int Count, int Stride, VertexField[] Fields, byte[] Data) Buffer( ReadOnlySpan<byte> block, int at, string name, bool index = false )
+	static (int Count, int Stride, VertexField[] Fields, byte[] Data) Buffer( ReadOnlySpan<byte> block, int at, string name, bool index = false, int budget = MaxDecodedBufferBytes )
 	{
 		if ( at < 0 || at + 24L > block.Length ) throw new InvalidDataException( $"Mesh {name} has a buffer at {at}, past its block" );
 		var count = BinaryPrimitives.ReadInt32LittleEndian( block[at..] );
@@ -377,7 +469,9 @@ public sealed class ModelMesh
 		var dataStart = Offset( block, at + 16 );
 		var dataSize = BinaryPrimitives.ReadUInt32LittleEndian( block[(at + 20)..] );
 		// An empty buffer (an empty run-time mesh's, 0 x 0) is a valid one with nothing in it
-		if ( count < 0 || stride < 0 || (count > 0 && stride == 0) || (long)count * stride > int.MaxValue ) throw new InvalidDataException( $"Mesh {name} has a buffer of {count} x {stride} bytes" );
+		if ( count < 0 || stride < 0 || (count > 0 && stride == 0) || (long)count * stride > budget
+			|| index && count != 0 && stride is not (2 or 4) )
+			throw new InvalidDataException( $"Mesh {name} has an invalid or oversized buffer of {count} x {stride} bytes" );
 		if ( fieldStart < 0 || fieldStart + fieldCount * 56L > block.Length || dataStart < 0 || dataStart + (long)dataSize > block.Length )
 			throw new InvalidDataException( $"Mesh {name} has a buffer whose fields or data run past its block" );
 
@@ -395,6 +489,9 @@ public sealed class ModelMesh
 				BinaryPrimitives.ReadInt32LittleEndian( field[44..] ),
 				BinaryPrimitives.ReadInt32LittleEndian( field[48..] ) == 1,
 				BinaryPrimitives.ReadInt32LittleEndian( field[52..] ) );
+			var attribute = fields[f];
+			if ( attribute.Offset < 0 || count > 0 && attribute.StorageBytes > stride - attribute.Offset )
+				throw new InvalidDataException( $"Mesh {name} vertex field {attribute.Semantic} exceeds its stride {stride}" );
 		}
 
 		var source = block.Slice( dataStart, (int)dataSize );
@@ -429,6 +526,8 @@ public sealed record MeshVertexBuffer( int Count, int Stride, VertexField[] Fiel
 	/// <summary>Let go of the bytes once they're on the GPU, when <see cref="Again"/> can get them back: nothing holds them until the next read.</summary>
 	internal void Release() => data.Release();
 
+	internal bool IsVertexAligned( int offset ) => offset >= 0 && Stride > 0 && offset % Stride == 0;
+
 	/// <summary>The field with a semantic (case doesn't matter, as native matches them) and index, or null.</summary>
 	public VertexField? Find( string semantic, int index = 0 )
 	{
@@ -453,7 +552,10 @@ public sealed record MeshVertexBuffer( int Count, int Stride, VertexField[] Fiel
 	public bool LegacyTangentFrame => Find( "NORMAL" )?.Format is ColorFormat.R8G8B8A8_UNORM;
 
 	/// <summary>A float field's values for a vertex (position, normal, uv...), widened to four.</summary>
-	public Vector4 Read( VertexField field, int vertex ) => field.Read( Data.AsSpan( vertex * Stride + field.Offset ) );
+	public Vector4 Read( VertexField field, int vertex ) => Read( Data, field, vertex );
+
+	/// <summary>Read a field from bytes held by a whole geometry build.</summary>
+	internal Vector4 Read( ReadOnlySpan<byte> snapshot, VertexField field, int vertex ) => field.Read( snapshot[(vertex * Stride + field.Offset)..] );
 
 	/// <inheritdoc/>
 	public override string ToString() => $"{Count} x {Stride} ({string.Join( ", ", Fields )})";
@@ -495,7 +597,12 @@ public sealed record MeshIndexBuffer( int Count, int Size, byte[] Data )
 	public static MeshIndexBuffer Wide( uint[] indices ) => new( indices );
 
 	/// <summary>An index.</summary>
-	public uint this[int i] => wide is not null ? wide[i] : Size == 2 ? BinaryPrimitives.ReadUInt16LittleEndian( Data.AsSpan( i * 2 ) ) : BinaryPrimitives.ReadUInt32LittleEndian( Data.AsSpan( i * 4 ) );
+	public uint this[int i] => wide is not null ? wide[i] : Read( Data, i );
+
+	/// <summary>Read an index from bytes held by a whole geometry build, or the original wide array.</summary>
+	internal uint Read( ReadOnlySpan<byte> snapshot, int i ) => wide is not null ? wide[i]
+		: Size == 2 ? BinaryPrimitives.ReadUInt16LittleEndian( snapshot[(i * 2)..] )
+		: BinaryPrimitives.ReadUInt32LittleEndian( snapshot[(i * 4)..] );
 
 	/// <inheritdoc/>
 	public override string ToString() => $"{Count} x {Size}";
@@ -589,6 +696,21 @@ public readonly record struct VertexField( string Semantic, int SemanticIndex, C
 		ColorFormat.R32G32B32_UINT => Gpu.VertexFormat.UInt3,
 		ColorFormat.R32G32B32A32_UINT => Gpu.VertexFormat.UInt4,
 		_ => null,
+	};
+
+	// Some fields, such as packed bone indices, are consumed without a fixed-function vertex format.
+	internal int StorageBytes => Format switch
+	{
+		ColorFormat.R32G32B32A32_FLOAT or ColorFormat.R32G32B32A32_UINT or ColorFormat.R32G32B32A32_SINT => 16,
+		ColorFormat.R32G32B32_FLOAT or ColorFormat.R32G32B32_UINT or ColorFormat.R32G32B32_SINT => 12,
+		ColorFormat.R32G32_FLOAT or ColorFormat.R32G32_UINT or ColorFormat.R32G32_SINT or
+			ColorFormat.R16G16B16A16_FLOAT or ColorFormat.R16G16B16A16_UNORM or ColorFormat.R16G16B16A16_UINT or
+			ColorFormat.R16G16B16A16_SNORM or ColorFormat.R16G16B16A16_SINT => 8,
+		ColorFormat.R10G10B10A2_UNORM or ColorFormat.R10G10B10A2_UINT or ColorFormat.R11G11B10_FLOAT or
+			ColorFormat.R8G8B8A8_UNORM or ColorFormat.R8G8B8A8_UINT or ColorFormat.R8G8B8A8_SNORM or ColorFormat.R8G8B8A8_SINT or
+			ColorFormat.R16G16_FLOAT or ColorFormat.R16G16_UNORM or ColorFormat.R16G16_UINT or ColorFormat.R16G16_SNORM or ColorFormat.R16G16_SINT or
+			ColorFormat.R32_FLOAT or ColorFormat.R32_UINT or ColorFormat.R32_SINT => 4,
+		_ => 1, // Unknown fields have no typed reader; only their starting byte is known.
 	};
 
 	/// <summary>Read a float-valued field (float, half or unorm formats) from a vertex's bytes, widened to four.</summary>

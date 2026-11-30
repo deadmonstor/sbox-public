@@ -89,6 +89,25 @@ public sealed class ResourceFile
 		throw new InvalidDataException( $"Resource has no {Encoding.ASCII.GetString( block )} block" );
 	}
 
+	/// <summary>Find a metadata block in a resource whose declared header ends before its streamed payload.</summary>
+	internal static (int HeaderSize, int Offset, int Size) FindMetadataBlock( ReadOnlySpan<byte> data, ReadOnlySpan<byte> block )
+	{
+		var header = ReadHeader( data );
+		var endOfTable = header.Table + 12L * header.Count;
+		if ( header.Table < 16 || header.HeaderSize < endOfTable || header.HeaderSize > data.Length )
+			throw new InvalidDataException( "Resource metadata table exceeds its declared header" );
+		var result = (Offset: 0, Size: 0);
+		for ( int i = 0; i < header.Count; i++ )
+		{
+			var (entry, offset, size) = ReadEntry( data[..header.HeaderSize], header.Table, i );
+			if ( size > 0 && offset < endOfTable ) throw new InvalidDataException( $"Resource metadata block {i} overlaps its header" );
+			if ( result.Size == 0 && data.Slice( entry, 4 ).SequenceEqual( block ) ) result = (offset, size);
+		}
+
+		if ( result.Size == 0 ) throw new InvalidDataException( $"Resource has no {Encoding.ASCII.GetString( block )} metadata" );
+		return (header.HeaderSize, result.Offset, result.Size);
+	}
+
 	/// <summary>Read a resource from disk.</summary>
 	public static ResourceFile Load( string path ) => new( File.ReadAllBytes( path ) );
 

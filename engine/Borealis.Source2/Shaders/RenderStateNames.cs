@@ -9,7 +9,7 @@ namespace Borealis.Source2.Shaders;
 /// </summary>
 public static class RenderStateNames
 {
-	enum Kind { Bool, Int, Float, Fill, Cull, Comparison, StencilOp, BlendMode, BlendOp, ColorWrite }
+	enum Kind { Bool, Int, Mask, Float, Fill, Cull, Comparison, StencilOp, BlendMode, BlendOp, ColorWrite }
 
 	static readonly Dictionary<string, (int Id, Kind Kind)> states = new( StringComparer.Ordinal )
 	{
@@ -20,7 +20,7 @@ public static class RenderStateNames
 		["DepthBiasClamp"] = (4, Kind.Float),
 		["DepthClipEnable"] = (5, Kind.Bool),
 		["MultisampleEnable"] = (6, Kind.Bool),
-		["SampleMask"] = (7, Kind.Int),
+		["SampleMask"] = (7, Kind.Mask),
 		["DepthEnable"] = (16, Kind.Bool),
 		["DepthWriteEnable"] = (17, Kind.Bool),
 		["DepthFunc"] = (18, Kind.Comparison),
@@ -65,12 +65,28 @@ public static class RenderStateNames
 		id = info.Id;
 
 		float number;
+		int? bits = null;
 		switch ( info.Kind )
 		{
 			case Kind.Bool:
 				if ( value is "true" or "false" ) number = value == "true" ? 1 : 0;
 				else if ( !Number( value, out number ) ) return false;
 				number = number != 0 ? 1 : 0;
+				break;
+			case Kind.Mask:
+				var digits = value.AsSpan().Trim();
+				uint mask;
+				if ( digits.StartsWith( "0x", StringComparison.OrdinalIgnoreCase ) )
+				{
+					if ( !uint.TryParse( digits[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out mask ) ) return false;
+				}
+				else if ( !uint.TryParse( digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out mask ) )
+				{
+					if ( !int.TryParse( digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out var signed ) ) return false;
+					mask = unchecked((uint)signed);
+				}
+				bits = unchecked((int)mask);
+				number = mask;
 				break;
 			case Kind.Int:
 			case Kind.Float:
@@ -110,7 +126,7 @@ public static class RenderStateNames
 			Source = VariableSource.RenderStateLiteral,
 			Register = RegisterType.RenderState,
 			RenderStateId = id,
-			IntDefault = [(int)number, 0, 0, 0],
+			IntDefault = [bits ?? (int)number, 0, 0, 0],
 			FloatDefault = [number, 0, 0, 0],
 		};
 

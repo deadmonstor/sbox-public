@@ -13,6 +13,12 @@ public interface IShaderModules
 	/// <summary>Whether <paramref name="shader"/> is drawn from a module.</summary>
 	bool Has( ShaderFile shader );
 
+	/// <summary>The current source revision of a described shader, queried without doing any file work.</summary>
+	long RevisionOf( ShaderFile shader ) => 0;
+
+	/// <summary>Invalidate a shader source or include that was written. Called on any thread.</summary>
+	void SourceWritten( string path ) { }
+
 	/// <summary>
 	/// The stages that draw <paramref name="mode"/> of <paramref name="shader"/> with these feature values (by the shader
 	/// file's feature index), dynamic combos and attributes (specialization constants), or null when its module doesn't
@@ -68,6 +74,13 @@ public interface IShaderModules
 	bool CoveredByStandardSurface( ShaderFile shader ) => false;
 }
 
+/// <summary>Lifetime of a module's immutable compiled generation, shared by its stages and variants.</summary>
+public interface IShaderModuleGeneration
+{
+	/// <summary>Whether this source revision is still selected for new work.</summary>
+	bool IsCurrent { get; }
+}
+
 /// <summary>A shader's stages from its module, for one mode and combo values.</summary>
 public sealed class ModuleProgram
 {
@@ -91,6 +104,9 @@ public sealed class ModuleProgram
 
 	/// <summary>Identifies the stages and the values compiled in: variants with the same key are the same.</summary>
 	public string Key { get; init; }
+
+	/// <summary>The generation owning these stages, or null for a provider without revision tracking.</summary>
+	public IShaderModuleGeneration Generation { get; init; }
 }
 
 /// <summary>

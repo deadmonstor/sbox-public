@@ -29,8 +29,8 @@ public sealed class ShaderDefaults : IDisposable
 	public BufferHandle Storage { get; }
 
 	/// <summary>
-	/// A 32-byte vertex stream read with a stride of 0: <c>(0, 0, 0, 1)</c> as floats, then <c>(0, 0, 0, 0)</c> at
-	/// <see cref="ZeroDefaultOffset"/> for texture coordinates (<see cref="MapVertices"/>).
+	/// A vertex stream read with a stride of 0: <c>(0, 0, 0, 1)</c> as floats, zeros at <see cref="ZeroDefaultOffset"/>
+	/// for texture coordinates, and <c>(0, 0, 0, 1)</c> as integers (<see cref="MapVertices"/>).
 	/// </summary>
 	public BufferHandle VertexDefaults { get; }
 
@@ -38,113 +38,101 @@ public sealed class ShaderDefaults : IDisposable
 	public ShaderDefaults( Device gpu )
 	{
 		this.gpu = gpu;
-		Uniform = gpu.CreateBuffer( new BufferInfo { Size = UniformSize, Usage = BufferUsage.Uniform, Name = "Default constants" } );
-		Storage = gpu.CreateBuffer( new BufferInfo { Size = BufferSize, Usage = BufferUsage.Storage, Name = "Default storage" } );
-		VertexDefaults = gpu.CreateBuffer( new BufferInfo { Size = 32, Usage = BufferUsage.Vertex, Name = "Default vertex stream" } );
-
-		var zeros = new byte[BufferSize];
-		gpu.WriteBuffer( Uniform, zeros.AsSpan( 0, UniformSize ) );
-		gpu.WriteBuffer( Storage, zeros );
-		var defaults = new byte[32];
-		BinaryPrimitives.WriteSingleLittleEndian( defaults.AsSpan( 12 ), 1 );
-		gpu.WriteBuffer( VertexDefaults, defaults );
-	}
-
-	/// <summary>A black (zero) texture of a dimension, made on first use.</summary>
-	public TextureHandle Texture( SpirvImageDimension dimension )
-	{
-		dimension = dimension switch
+		try
 		{
-			SpirvImageDimension.Texture1D or SpirvImageDimension.Rect or SpirvImageDimension.None => SpirvImageDimension.Texture2D,
-			_ => dimension,
-		};
-
-		lock ( textures )
-		{
-			if ( textures.TryGetValue( dimension, out var texture ) ) return texture;
-			if ( dimension == SpirvImageDimension.Texture2DMS ) return textures[dimension] = MultisampledTexture();
-
-			var info = TextureInfo.Texture2D( 1, 1, Format.RGBA8Unorm, name: $"Default {dimension}" );
-			info.Usage |= TextureUsage.Storage;
-			if ( !gpu.Supports( Format.RGBA8Unorm, info.Usage ) ) info.Usage &= ~TextureUsage.Storage;
-			switch ( dimension )
+			Uniform = gpu.CreateBuffer( new BufferInfo { Size = UniformSize, Usage = BufferUsage.Uniform, Name = "Default constants" } );
+			Storage = gpu.CreateBuffer( new BufferInfo { Size = BufferSize, Usage = BufferUsage.Storage, Name = "Default storage" } );
+			VertexDefaults = gpu.CreateBuffer( new BufferInfo { Size = 48, Usage = BufferUsage.Vertex, Name = "Default vertex stream" } );
+			var list = gpu.BeginCommandList( QueueType.Graphics, "Initialize shader defaults" );
+			try
 			{
-				case SpirvImageDimension.Texture2DArray:
-					info.Dimension = TextureDimension.Texture2DArray;
-					break;
-				case SpirvImageDimension.Cube:
-					info.Dimension = TextureDimension.TextureCube;
-					break;
-				case SpirvImageDimension.CubeArray:
-					info.Dimension = TextureDimension.TextureCubeArray;
-					break;
-				case SpirvImageDimension.Texture3D:
-					info.Dimension = TextureDimension.Texture3D;
-					break;
+				list.FillBuffer( Uniform, 0 );
+				list.FillBuffer( Storage, 0 );
+				Span<byte> defaults = stackalloc byte[48];
+				defaults.Clear();
+				BinaryPrimitives.WriteSingleLittleEndian( defaults[12..], 1 );
+				BinaryPrimitives.WriteInt32LittleEndian( defaults[44..], 1 );
+				list.UpdateBuffer( VertexDefaults, defaults );
+				list.Barrier( PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead | MemoryAccess.MemoryWrite );
+
+				var baseInfo = TextureInfo.Texture2D( 1, 1, Format.RGBA8Unorm );
+				var storageUsage = baseInfo.Usage | TextureUsage.Storage;
+				foreach ( var (shape, dimension) in (ReadOnlySpan<(SpirvImageDimension, TextureDimension)>)
+				[
+					(SpirvImageDimension.Texture2D, TextureDimension.Texture2D),
+					(SpirvImageDimension.Texture2DArray, TextureDimension.Texture2DArray),
+					(SpirvImageDimension.Texture3D, TextureDimension.Texture3D),
+					(SpirvImageDimension.Cube, TextureDimension.TextureCube),
+					(SpirvImageDimension.CubeArray, TextureDimension.TextureCubeArray),
+				] )
+				{
+					var info = baseInfo;
+					info.Dimension = dimension;
+					if ( !gpu.Supports( info.Format, info.Usage, dimension ) ) continue;
+					info.Name = $"Default {shape}";
+					textures.Add( shape, gpu.CreateTexture( info ) );
+					Clear( list, textures[shape], storage: false );
+					if ( !gpu.Supports( info.Format, storageUsage, dimension ) ) continue;
+					info.Usage = storageUsage;
+					info.Name = $"Default storage {shape}";
+					storageTextures.Add( shape, gpu.CreateTexture( info ) );
+					Clear( list, storageTextures[shape], storage: true );
+				}
+
+				var msaa = TextureInfo.RenderTarget( 1, 1, Format.RGBA8Unorm, name: "Default Texture2DMS" );
+				msaa.Usage |= TextureUsage.Sampled;
+				var counts = gpu.SupportedSampleCounts( msaa.Format, msaa.Usage ) & ~1u;
+				if ( counts != 0 )
+				{
+					msaa.Samples = (counts & 4) != 0 ? 4 : 1 << BitOperations.TrailingZeroCount( counts );
+					var texture = gpu.CreateTexture( msaa );
+					textures.Add( SpirvImageDimension.Texture2DMS, texture );
+					Clear( list, texture, storage: false );
+				}
+			}
+			catch
+			{
+				list.Discard();
+				throw;
 			}
 
-			texture = gpu.CreateTexture( info );
-			var layers = info.Dimension is TextureDimension.TextureCube or TextureDimension.TextureCubeArray ? 6 : 1;
-			for ( int layer = 0; layer < layers; layer++ ) gpu.WriteTexture( texture, new byte[4], 0, layer );
-			textures[dimension] = texture;
-			return texture;
+			gpu.Wait( gpu.Submit( list ) );
+		}
+		catch
+		{
+			Dispose();
+			throw;
 		}
 	}
 
-	/// <summary>
-	/// A 1x1 black texture with four samples for a <c>Texture2DMS</c> binding nothing fills: a single-sampled one isn't allowed
-	/// there. Cleared rather than written, and left readable.
-	/// </summary>
-	TextureHandle MultisampledTexture()
+	static void Clear( CommandList list, TextureHandle texture, bool storage )
 	{
-		var info = TextureInfo.RenderTarget( 1, 1, Format.RGBA8Unorm, samples: 4, name: "Default Texture2DMS" );
-		info.Usage |= TextureUsage.Sampled;
-		var texture = gpu.CreateTexture( info );
-		var list = gpu.BeginCommandList( QueueType.Graphics, "Default multisampled texture" );
 		list.Barrier( TextureBarrier.Transition( texture, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
 		list.ClearTexture( texture );
-		list.Barrier( TextureBarrier.Transition( texture, ImageLayout.CopyDestination, ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead ) );
-		gpu.Wait( gpu.Submit( list ) );
-		return texture;
+		list.Barrier( TextureBarrier.Transition( texture, ImageLayout.CopyDestination, storage ? ImageLayout.General : ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite,
+			PipelineStage.AllCommands, storage ? MemoryAccess.MemoryRead | MemoryAccess.MemoryWrite : MemoryAccess.MemoryRead ) );
+	}
+
+	static SpirvImageDimension KnownShape( SpirvImageDimension dimension ) =>
+		dimension is SpirvImageDimension.Texture3D or SpirvImageDimension.Texture2DArray or SpirvImageDimension.Cube or SpirvImageDimension.CubeArray
+			? dimension : SpirvImageDimension.Texture2D;
+
+	/// <summary>A precleared black (zero) texture of a dimension.</summary>
+	public TextureHandle Texture( SpirvImageDimension dimension )
+	{
+		if ( dimension != SpirvImageDimension.Texture2DMS ) dimension = KnownShape( dimension );
+		lock ( textures )
+			return textures.TryGetValue( dimension, out var texture ) ? texture : throw new NotSupportedException( $"No sampled default for {dimension}" );
 	}
 
 	/// <summary>
-	/// A 1x1 texture of a dimension for a storage binding nothing fills, made on first use and kept in
-	/// <see cref="ImageLayout.General"/>. Apart from <see cref="Texture"/>'s: a shader writing through it mustn't change the
-	/// black that sampled bindings read, and those are kept readable rather than general.
+	/// A precleared texture of a dimension for a storage binding nothing fills, kept in <see cref="ImageLayout.General"/>.
+	/// Kept separately from <see cref="Texture"/> so writes cannot modify the black that sampled bindings read.
 	/// </summary>
 	public TextureHandle StorageTexture( SpirvImageDimension dimension )
 	{
-		dimension = dimension switch
-		{
-			SpirvImageDimension.Texture1D or SpirvImageDimension.Rect or SpirvImageDimension.None => SpirvImageDimension.Texture2D,
-			_ => dimension,
-		};
-
 		lock ( storageTextures )
-		{
-			if ( storageTextures.TryGetValue( dimension, out var texture ) ) return texture;
-
-			var info = TextureInfo.Texture2D( 1, 1, Format.RGBA8Unorm, name: $"Default storage {dimension}" );
-			info.Usage |= TextureUsage.Storage;
-			info.Dimension = dimension switch
-			{
-				SpirvImageDimension.Texture2DArray => TextureDimension.Texture2DArray,
-				SpirvImageDimension.Cube => TextureDimension.TextureCube,
-				SpirvImageDimension.CubeArray => TextureDimension.TextureCubeArray,
-				SpirvImageDimension.Texture3D => TextureDimension.Texture3D,
-				_ => TextureDimension.Texture2D,
-			};
-
-			texture = gpu.CreateTexture( info );
-			var list = gpu.BeginCommandList( QueueType.Graphics, "Default storage texture" );
-			list.Barrier( TextureBarrier.Transition( texture, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
-			list.ClearTexture( texture );
-			list.Barrier( TextureBarrier.Transition( texture, ImageLayout.CopyDestination, ImageLayout.General, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead | MemoryAccess.MemoryWrite ) );
-			gpu.Wait( gpu.Submit( list ) );
-			storageTextures[dimension] = texture;
-			return texture;
-		}
+			return storageTextures.TryGetValue( KnownShape( dimension ), out var texture ) ? texture : throw new NotSupportedException( $"No storage default for {dimension}" );
 	}
 
 	/// <summary>A sampler, made once per distinct description.</summary>
@@ -173,6 +161,7 @@ public sealed class ShaderDefaults : IDisposable
 
 	/// <summary>Where <see cref="VertexDefaults"/> holds zeros, which texture coordinates a mesh lacks read.</summary>
 	public const int ZeroDefaultOffset = 16;
+	const int IntegerDefaultOffset = 32;
 
 	/// <summary>
 	/// Vertex attributes for a variant's inputs: those <paramref name="streams"/> supplies, and the rest from
@@ -187,9 +176,11 @@ public sealed class ShaderDefaults : IDisposable
 		for ( int i = 0; i < inputs.Count; i++ )
 		{
 			var input = inputs[i];
+			var format = input.Kind switch { SpirvScalar.Float => VertexFormat.Float4, SpirvScalar.Int => VertexFormat.Int4, _ => VertexFormat.UInt4 };
+			var offset = input.Semantic == VertexSemantic.TexCoord ? ZeroDefaultOffset : input.Kind == SpirvScalar.Float ? 0 : IntegerDefaultOffset;
 			attributes[i] = streams( input ) is { } attribute
 				? attribute with { Location = input.Location }
-				: new VertexAttribute( input.Location, defaultBuffer, input.Kind == SpirvScalar.Float ? VertexFormat.Float4 : VertexFormat.UInt4, input.Semantic == VertexSemantic.TexCoord ? ZeroDefaultOffset : 0 );
+				: new VertexAttribute( input.Location, defaultBuffer, format, offset );
 		}
 
 		return attributes;
@@ -235,8 +226,8 @@ public sealed class ShaderDefaults : IDisposable
 			samplers.Clear();
 		}
 
-		gpu.Destroy( Uniform );
-		gpu.Destroy( Storage );
-		gpu.Destroy( VertexDefaults );
+		if ( Uniform.IsValid ) gpu.Destroy( Uniform );
+		if ( Storage.IsValid ) gpu.Destroy( Storage );
+		if ( VertexDefaults.IsValid ) gpu.Destroy( VertexDefaults );
 	}
 }

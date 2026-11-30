@@ -133,18 +133,37 @@ public sealed class ShaderFile
 			: resource.Find( "DATA" ).Size == 0 && resource.Has( "DXBC" ) ? resource.Find( "DXBC" ) : resource.Find( "DATA" );
 		// A pair (offset, size) per program, up to the first program: older files have eight (no ninth program), newer nine
 		var header = new ByteReader( data, block, block + size );
-		var offsets = new (int Offset, int Size)[9];
-		var pairs = Math.Clamp( BitConverter.ToInt32( data, block ) / 8, 1, offsets.Length );
-		for ( int i = 0; i < pairs; i++ ) offsets[i] = (header.Int(), header.Int());
+		Span<(int Offset, int Size)> offsets = stackalloc (int, int)[9];
+		var tableSize = header.Int();
+		header.Position = block;
+		if ( tableSize < 8 || tableSize > size || tableSize % 8 != 0 ) throw new InvalidDataException( $"{name}: invalid VCS program table" );
+		var pairs = Math.Min( tableSize / 8, offsets.Length );
+		offsets = offsets[..pairs];
+		Span<(int Start, int End)> extents = stackalloc (int, int)[9];
+		int count = 0;
+		for ( int i = 0; i < offsets.Length; i++ )
+		{
+			var (offset, length) = offsets[i] = (header.Int(), header.Int());
+			if ( offset == 0 ) continue;
+			if ( offset < tableSize || length < 16 || (long)offset + length > size )
+				throw new InvalidDataException( $"{name}: program {(ShaderProgramType)i} runs past its VCS block" );
+			extents[count++] = (offset, offset + length);
+		}
+		extents = extents[..count];
+		extents.Sort();
+		for ( int i = 1; i < extents.Length; ++i )
+			if ( extents[i].Start < extents[i - 1].End )
+				throw new InvalidDataException( $"{name}: overlapping VCS programs at {extents[i - 1].Start} and {extents[i].Start}" );
 
 		var programCount = 7;
 		Modes = [];
 		for ( int type = 0; type < offsets.Length; type++ )
 		{
-			if ( offsets[type].Offset == 0 ) continue;
+			var (offset, length) = offsets[type];
+			if ( offset == 0 ) continue;
 
-			var start = block + offsets[type].Offset;
-			var reader = new ByteReader( data, start );
+			var start = block + offset;
+			var reader = new ByteReader( data, start, start + length );
 			if ( reader.Fixed( 4 ) is var magic && magic != "vcs2" ) throw new InvalidDataException( $"{name}: program {(ShaderProgramType)type} isn't VCS ({magic})" );
 
 			var vcs = reader.Int();

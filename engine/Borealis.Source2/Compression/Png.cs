@@ -25,9 +25,9 @@ internal static class Png
 		long position = Signature.Length;
 		while ( position + 8 <= data.Length )
 		{
-			var length = BinaryPrimitives.ReadUInt32BigEndian( data[(int)position..] );
+			var length = ChunkLength( data, (int)position );
 			var type = BinaryPrimitives.ReadUInt32BigEndian( data[(int)(position + 4)..] );
-			position += 12 + length;
+			position += 12L + length;
 			if ( type == Iend ) return position;
 		}
 
@@ -36,26 +36,34 @@ internal static class Png
 
 	const uint Ihdr = 0x49484452, Plte = 0x504C5445, Trns = 0x74524E53, Idat = 0x49444154, Iend = 0x49454E44;
 
-	/// <summary>Decode the PNG in <paramref name="data"/>: its size, and its pixels as RGBA8, rows top first.</summary>
-	public static (int Width, int Height, byte[] Rgba) Decode( ReadOnlySpan<byte> data )
+	static int ChunkLength( ReadOnlySpan<byte> data, int position )
+	{
+		var length = BinaryPrimitives.ReadUInt32BigEndian( data[position..] );
+		if ( length > int.MaxValue - 12 ) throw new InvalidDataException( "PNG chunk is too large" );
+		return (int)length;
+	}
+
+	/// <summary>Decode a PNG matching its enclosing texture to RGBA8, rows top first.</summary>
+	public static unsafe byte[] Decode( ReadOnlySpan<byte> data, int expectedWidth, int expectedHeight )
 	{
 		if ( !Is( data ) ) throw new InvalidDataException( "Not a PNG" );
 
 		int width = 0, height = 0, depth = 0, colorType = 0, interlace = 0;
 		byte[] palette = null, transparency = null;
-		using var compressed = new MemoryStream();
+		int idatStart = 0, idatEnd = 0;
 		var position = Signature.Length;
 		while ( true )
 		{
-			if ( position + 8 > data.Length ) throw new InvalidDataException( "PNG ends before IEND" );
-			var length = (int)BinaryPrimitives.ReadUInt32BigEndian( data[position..] );
+			if ( position > data.Length - 8 ) throw new InvalidDataException( "PNG ends before IEND" );
+			var length = ChunkLength( data, position );
 			var type = BinaryPrimitives.ReadUInt32BigEndian( data[(position + 4)..] );
-			if ( length < 0 || position + 12L + length > data.Length ) throw new InvalidDataException( "PNG chunk runs past the end" );
+			if ( position + 12L + length > data.Length ) throw new InvalidDataException( "PNG chunk runs past the end" );
 			var body = data.Slice( position + 8, length );
-			position += 12 + length;
+			var next = position + 12 + length;
 
 			if ( type == Ihdr )
 			{
+				if ( body.Length != 13 || width != 0 ) throw new InvalidDataException( "Invalid PNG IHDR chunk" );
 				width = (int)BinaryPrimitives.ReadUInt32BigEndian( body );
 				height = (int)BinaryPrimitives.ReadUInt32BigEndian( body[4..] );
 				depth = body[8];
@@ -64,65 +72,130 @@ internal static class Png
 			}
 			else if ( type == Plte ) palette = body.ToArray();
 			else if ( type == Trns ) transparency = body.ToArray();
-			else if ( type == Idat ) compressed.Write( body );
+			else if ( type == Idat )
+			{
+				if ( idatStart == 0 ) idatStart = position;
+				idatEnd = next;
+			}
 			else if ( type == Iend ) break;
+
+			position = next;
 		}
 
 		var channels = colorType switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => throw new InvalidDataException( $"PNG colour type {colorType}" ) };
-		if ( width <= 0 || height <= 0 || depth is not (1 or 2 or 4 or 8 or 16) ) throw new InvalidDataException( $"PNG {width}x{height} at {depth} bits" );
+		if ( width <= 0 || height <= 0 || depth is not (1 or 2 or 4 or 8 or 16) || interlace is not (0 or 1) )
+			throw new InvalidDataException( $"PNG {width}x{height} at {depth} bits, interlace {interlace}" );
+		if ( width != expectedWidth || height != expectedHeight )
+			throw new InvalidDataException( $"Texture's PNG is {width}x{height}, not {expectedWidth}x{expectedHeight}" );
 		if ( colorType == 3 && palette is null ) throw new InvalidDataException( "PNG palette image without a palette" );
+		var rgbaBytes = (long)width * height * 4;
+		if ( rgbaBytes > Array.MaxLength ) throw new InvalidDataException( $"PNG needs {rgbaBytes} decoded bytes" );
 
-		compressed.Position = 0;
-		using var inflate = new ZLibStream( compressed, CompressionMode.Decompress );
-		using var raw = new MemoryStream();
-		inflate.CopyTo( raw );
-		var filtered = raw.GetBuffer().AsSpan( 0, (int)raw.Length );
-
-		var rgba = new byte[width * height * 4];
+		var rgba = new byte[(int)rgbaBytes];
 		var bitsPerPixel = channels * depth;
+		var scratch = new byte[2 * (RowBytes( width, bitsPerPixel ) + 1)];
 		var image = new Image( width, colorType, depth, palette, transparency, rgba );
-		if ( interlace == 0 )
+		var idat = data[idatStart..idatEnd];
+		// Only the synchronous inflater sees the borrowed pointer, and it is disposed before the span is unpinned.
+		fixed ( byte* pinned = idat )
 		{
-			image.Pass( filtered, 0, 0, 1, 1, width, height, bitsPerPixel );
-			return (width, height, rgba);
+			using var inflate = new ZLibStream( new IdatStream( pinned, idat.Length ), CompressionMode.Decompress );
+			try
+			{
+				if ( interlace == 0 )
+				{
+					image.Pass( inflate, scratch, 0, 0, 1, 1, width, height, bitsPerPixel );
+				}
+				else
+				{
+					// Adam7: seven reduced images one after another, each filtered on its own.
+					ReadOnlySpan<int> startX = [0, 4, 0, 2, 0, 1, 0], startY = [0, 0, 4, 0, 2, 0, 1], stepX = [8, 8, 4, 4, 2, 2, 1], stepY = [8, 8, 8, 4, 4, 2, 2];
+					for ( int pass = 0; pass < 7; pass++ )
+					{
+						var w = (width - startX[pass] + stepX[pass] - 1) / stepX[pass];
+						var h = (height - startY[pass] + stepY[pass] - 1) / stepY[pass];
+						if ( w > 0 && h > 0 ) image.Pass( inflate, scratch, startX[pass], startY[pass], stepX[pass], stepY[pass], w, h, bitsPerPixel );
+					}
+				}
+
+				if ( inflate.ReadByte() != -1 ) throw new InvalidDataException( "PNG has data after its last scanline" );
+			}
+			catch ( EndOfStreamException e )
+			{
+				throw new InvalidDataException( "PNG data ends before its last scanline", e );
+			}
 		}
 
-		// Adam7: seven reduced images one after another, each filtered on its own
-		ReadOnlySpan<int> startX = [0, 4, 0, 2, 0, 1, 0], startY = [0, 0, 4, 0, 2, 0, 1], stepX = [8, 8, 4, 4, 2, 2, 1], stepY = [8, 8, 8, 4, 4, 2, 2];
-		var offset = 0;
-		for ( int pass = 0; pass < 7; pass++ )
+		return rgba;
+	}
+
+	static int RowBytes( int width, int bitsPerPixel ) => checked((int)((width * (long)bitsPerPixel + 7) / 8));
+
+	// Decode already checked the chunk bounds. Feed only IDAT payloads into zlib's input buffer.
+	sealed unsafe class IdatStream( byte* data, int length ) : Stream
+	{
+		int nextChunk, offset, remaining;
+
+		public override int Read( Span<byte> buffer )
 		{
-			var w = (width - startX[pass] + stepX[pass] - 1) / stepX[pass];
-			var h = (height - startY[pass] + stepY[pass] - 1) / stepY[pass];
-			if ( w <= 0 || h <= 0 ) continue;
-			var bytes = (1 + (w * bitsPerPixel + 7) / 8) * h;
-			if ( offset + bytes > filtered.Length ) throw new InvalidDataException( "PNG data ends early" );
-			image.Pass( filtered.Slice( offset, bytes ), startX[pass], startY[pass], stepX[pass], stepY[pass], w, h, bitsPerPixel );
-			offset += bytes;
+			var source = new ReadOnlySpan<byte>( data, length );
+			var written = 0;
+			while ( !buffer.IsEmpty )
+			{
+				if ( remaining == 0 )
+				{
+					if ( nextChunk == length ) break;
+					var header = source.Slice( nextChunk, 8 );
+					var size = ChunkLength( header, 0 );
+					offset = nextChunk + 8;
+					nextChunk += 12 + size;
+					if ( size == 0 || BinaryPrimitives.ReadUInt32BigEndian( header[4..] ) != Idat ) continue;
+					remaining = size;
+				}
+
+				var count = Math.Min( buffer.Length, remaining );
+				source.Slice( offset, count ).CopyTo( buffer );
+				offset += count;
+				remaining -= count;
+				written += count;
+				buffer = buffer[count..];
+			}
+
+			return written;
 		}
 
-		return (width, height, rgba);
+		public override int Read( byte[] buffer, int offset, int count ) => Read( buffer.AsSpan( offset, count ) );
+		public override bool CanRead => true;
+		public override bool CanSeek => false;
+		public override bool CanWrite => false;
+		public override long Length => throw new NotSupportedException();
+		public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+		public override void Flush() => throw new NotSupportedException();
+		public override long Seek( long offset, SeekOrigin origin ) => throw new NotSupportedException();
+		public override void SetLength( long value ) => throw new NotSupportedException();
+		public override void Write( byte[] buffer, int offset, int count ) => throw new NotSupportedException();
 	}
 
 	readonly struct Image( int width, int colorType, int depth, byte[] palette, byte[] transparency, byte[] rgba )
 	{
-		/// <summary>Unfilter a (reduced) image's rows in place and write its pixels at their places in the whole.</summary>
-		public void Pass( Span<byte> data, int x0, int y0, int dx, int dy, int w, int h, int bitsPerPixel )
+		/// <summary>Inflate and unfilter one row at a time, and write its pixels directly to their places in the whole image.</summary>
+		public void Pass( Stream data, Span<byte> scratch, int x0, int y0, int dx, int dy, int w, int h, int bitsPerPixel )
 		{
-			var stride = (w * bitsPerPixel + 7) / 8;
+			var stride = RowBytes( w, bitsPerPixel );
 			var bpp = Math.Max( bitsPerPixel / 8, 1 );
-			if ( data.Length < (stride + 1) * h ) throw new InvalidDataException( "PNG data ends early" );
-
-			Span<byte> previous = Span<byte>.Empty;
+			var input = scratch[..(stride + 1)];
+			var previous = scratch.Slice( stride + 1, stride + 1 );
 			for ( int y = 0; y < h; y++ )
 			{
-				var filter = data[y * (stride + 1)];
-				var row = data.Slice( y * (stride + 1) + 1, stride );
-				Unfilter( filter, row, previous, bpp );
-				previous = row;
+				data.ReadExactly( input );
+				var row = input[1..];
+				Unfilter( input[0], row, y == 0 ? default : previous[1..], bpp );
 
 				var o = ((y0 + y * dy) * width + x0) * 4;
 				for ( int x = 0; x < w; x++, o += dx * 4 ) Pixel( row, x, rgba.AsSpan( o, 4 ) );
+				var swap = input;
+				input = previous;
+				previous = swap;
 			}
 		}
 

@@ -1,7 +1,9 @@
 using Borealis.Gpu;
+using System.Buffers;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
 namespace Borealis.Source2.Shaders;
@@ -24,9 +26,12 @@ public sealed class ShaderLibrary : IDisposable
 	// them), so mounting a package or a map's VPK doesn't reload every engine shader; once a shader file is written, its
 	// file's stamp (write time and length of the compiled file and of the .shader beside it, which a module is described
 	// from; taken before either was read) says whether it was the one rewritten
-	readonly record struct Found( ShaderFile Shader, bool MountDependent, LookedIn In, int Roots = 0, string File = null, long Stamp = 0 )
+	readonly record struct Found( ShaderFile Shader, bool MountDependent, LookedIn In, int Roots = 0, string File = null, long Stamp = 0, long Revision = 0 )
 	{
-		public bool IsCurrent( LookedIn now, int roots ) => MountDependent ? In == now : Roots == roots && (In.Written == now.Written || File is null || StampOf( File ) == Stamp);
+		public bool IsCurrent( LookedIn now, int roots, IShaderModules modules ) => SameModule( modules )
+			&& (MountDependent ? In == now : Roots == roots && (In.Written == now.Written || File is null || StampOf( File ) == Stamp));
+
+		public bool SameModule( IShaderModules modules ) => Shader is not { ModuleOnly: true } || (modules?.RevisionOf( Shader ) ?? 0) == Revision;
 	}
 
 	// How many times a load is looked for again when a mount, an added folder or a write landed while it looked, before it's
@@ -68,6 +73,32 @@ public sealed class ShaderLibrary : IDisposable
 
 	readonly Dictionary<string, Found> files = new( StringComparer.OrdinalIgnoreCase );
 
+	// Record actual replacements, not writes or mounts that leave a lookup unchanged. The marks own no shader,
+	// and checking one never looks up files (including from a worker resolving a variant's fallback).
+	readonly ConditionalWeakTable<ShaderFile, object> retiredFiles = new();
+	static readonly object retiredFile = new();
+	long fileRetirementRevision;
+
+	internal long FileRetirementRevision => System.Threading.Interlocked.Read( ref fileRetirementRevision );
+	internal bool IsRetiredFile( ShaderFile shader ) => shader is { ModuleOnly: false } && retiredFiles.TryGetValue( shader, out _ );
+
+	internal bool HasCurrentSource( ShaderVariant variant ) => variant.HasCurrentPassSource && !IsRetiredFile( variant.Shader );
+	internal bool HasCurrentSource( ShaderStage stage ) => stage.HasCurrentPassSource && !IsRetiredFile( stage.Program?.Shader );
+
+	void RetireReplacedFile( ShaderFile previous, ShaderFile current )
+	{
+		if ( previous is not { ModuleOnly: false } || ReferenceEquals( previous, current ) ) return;
+		// Serialize against sibling publication; the sibling path never takes the files lock.
+		lock ( gpuDriven )
+		{
+			if ( IsRetiredFile( previous ) ) return;
+			retiredFiles.Add( previous, retiredFile );
+			if ( gpuDriven.TryGetValue( previous, out var sibling ) && sibling.Variant is { } variant )
+				retiredFiles.AddOrUpdate( variant, retiredFile );
+			System.Threading.Interlocked.Increment( ref fileRetirementRevision );
+		}
+	}
+
 	// Loads in progress, with what each started in, so threads asking for the same shader at once (in the same version) load
 	// (and recompile) it once
 	readonly Dictionary<string, (LookedIn Version, Lazy<Look> Load)> loading = new( StringComparer.OrdinalIgnoreCase );
@@ -83,12 +114,14 @@ public sealed class ShaderLibrary : IDisposable
 	/// <summary>
 	/// A file was written in a folder shaders are found in (created, changed, or renamed to its name: the editor and hotload
 	/// drop a <c>.shader</c> or a Slang file into a mounted folder, sometimes empty first): if it's a shader's (<c>.shader</c>,
-	/// <c>.shader_c</c>, <c>.slang</c>, <c>.slangh</c>, <c>.slang_c</c>), <see cref="FilesGeneration"/> moves and what wasn't
+	/// <c>.shader_c</c>, <c>.slang</c>, <c>.slangh</c>, <c>.slang_c</c>, <c>.hlsl</c>, <c>.fxc</c>), <see cref="FilesGeneration"/> moves and what wasn't
 	/// found before is looked for again. Any thread.
 	/// </summary>
 	public void FileWritten( string path )
 	{
-		if ( IsShaderFile( path ) ) System.Threading.Interlocked.Increment( ref written );
+		if ( !IsShaderFile( path ) ) return;
+		System.Threading.Interlocked.Increment( ref written );
+		Modules?.SourceWritten( path );
 	}
 
 	/// <summary>
@@ -101,17 +134,41 @@ public sealed class ShaderLibrary : IDisposable
 	{
 		if ( path is null ) return false;
 		var extension = Path.GetExtension( path.AsSpan() );
-		foreach ( var known in (ReadOnlySpan<string>)[".shader", ".shader_c", ".slang", ".slangh", ".slang_c"] )
+		foreach ( var known in (ReadOnlySpan<string>)[".shader", ".shader_c", ".slang", ".slangh", ".slang_c", ".hlsl", ".fxc"] )
 		{
 			if ( extension.Equals( known, StringComparison.OrdinalIgnoreCase ) ) return true;
 		}
 
 		return false;
 	}
-	readonly Dictionary<byte[], ShaderHandle> modules = new( ReferenceEqualityComparer.Instance );
+	readonly record struct ModuleDigest( ulong A, ulong B, ulong C, ulong D );
+	sealed class ModuleHandles
+	{
+		internal ShaderHandle Original;
+		internal Dictionary<uint, ShaderHandle> Fitted;
+		internal bool Retiring;
+		internal readonly List<WeakReference<object>> Owners = new();
 
-	// Modules with outputs left out (ModuleWithoutOutputs), by SPIR-V, then the locations left out
-	readonly Dictionary<byte[], Dictionary<uint, ShaderHandle>> fittedModules = new( ReferenceEqualityComparer.Instance );
+		internal void UsedBy( object generation )
+		{
+			for ( int i = Owners.Count - 1; i >= 0; i-- )
+			{
+				if ( !Owners[i].TryGetTarget( out var owner ) ) Owners.RemoveAt( i );
+				else if ( ReferenceEquals( owner, generation ) ) return;
+			}
+			Owners.Add( new( generation ) );
+		}
+
+		internal bool Unowned()
+		{
+			if ( Owners.Count == 0 ) return false;
+			foreach ( var owner in Owners )
+				if ( owner.TryGetTarget( out _ ) ) return false;
+			return true;
+		}
+	}
+	readonly Dictionary<ModuleDigest, ModuleHandles> modules = new();
+	readonly ConditionalWeakTable<byte[], ModuleHandles> modulesByBytes = new();
 	readonly ConditionalWeakTable<byte[], SpirvReflection> reflections = new();
 	readonly Dictionary<string, BindingLayoutHandle> layouts = new();
 
@@ -164,7 +221,7 @@ public sealed class ShaderLibrary : IDisposable
 						continue;
 					}
 
-					Module( bytecode, $"{shader.Name} {entry.Type}" );
+					Module( bytecode, $"{shader.Name} {entry.Type}", shader );
 					System.Threading.Interlocked.Increment( ref moduleManifest.Made );
 				}
 				catch ( Exception e ) when ( e is KeyNotFoundException or InvalidDataException or IndexOutOfRangeException )
@@ -214,7 +271,7 @@ public sealed class ShaderLibrary : IDisposable
 			lock ( files )
 			{
 				var has = files.TryGetValue( key, out var cached );
-				if ( has && (added.ContainsKey( key ) || cached.IsCurrent( version, roots )) )
+				if ( has && (added.ContainsKey( key ) || cached.IsCurrent( version, roots, Modules )) )
 				{
 					// Its file wasn't the one written: kept as of now, so it isn't stamped again until the next write
 					if ( cached.In != version && !added.ContainsKey( key ) ) files[key] = cached with { In = version };
@@ -240,7 +297,8 @@ public sealed class ShaderLibrary : IDisposable
 			{
 				var look = load.Value;
 				var (shader, dependent) = (look.Shader, look.MountDependent);
-				var found = new Found( shader, dependent, version, roots, look.File, look.Stamp );
+				var revision = shader is { ModuleOnly: true } ? Modules?.RevisionOf( shader ) ?? 0 : 0;
+				var found = new Found( shader, dependent, version, roots, look.File, look.Stamp, revision );
 				var again = false;
 				lock ( files )
 				{
@@ -250,8 +308,9 @@ public sealed class ShaderLibrary : IDisposable
 					// replaces or removes what's kept
 					var live = new LookedIn( Files.Version, FilesGeneration );
 					var liveRoots = Files.Roots.Count;
-					var current = shader is null ? live == version : found.IsCurrent( live, liveRoots );
-					if ( files.TryGetValue( key, out var cached ) && (added.ContainsKey( key ) || cached.IsCurrent( live, liveRoots )) )
+					var current = shader is null ? live == version
+						: found.IsCurrent( live, liveRoots, Modules ) && (!shader.ModuleOnly || version.Written == live.Written);
+					if ( files.TryGetValue( key, out var cached ) && (added.ContainsKey( key ) || cached.IsCurrent( live, liveRoots, Modules )) )
 					{
 						(shader, dependent) = (cached.Shader, cached.MountDependent);
 						look = look with { Transient = false };
@@ -263,11 +322,13 @@ public sealed class ShaderLibrary : IDisposable
 					else if ( shader is not null )
 					{
 						files[key] = found;
+						RetireReplacedFile( cached.Shader, shader );
 						missing.Remove( key );
 					}
 					else
 					{
 						files.Remove( key );
+						RetireReplacedFile( cached.Shader, null );
 						missing[key] = (version, look.Transient ? Environment.TickCount64 + TransientMissMilliseconds : long.MaxValue);
 					}
 				}
@@ -310,7 +371,10 @@ public sealed class ShaderLibrary : IDisposable
 		var shader = ShaderFile.Read( compiled, key );
 		lock ( files )
 		{
+			if ( added.TryGetValue( key, out var known ) && known.AsSpan().SequenceEqual( hash ) ) return false;
+			var previous = files.GetValueOrDefault( key ).Shader;
 			files[key] = new Found( shader, false, default );
+			RetireReplacedFile( previous, shader );
 			added[key] = hash;
 			missing.Remove( key );
 		}
@@ -329,7 +393,8 @@ public sealed class ShaderLibrary : IDisposable
 
 	Look LookUp( string key, Found before )
 	{
-		bool Same( string file, long stamp ) => before.Shader is not null && stamp != -1 && stamp == before.Stamp && string.Equals( file, before.File, StringComparison.OrdinalIgnoreCase );
+		bool Same( string file, long stamp ) => before.Shader is not null && stamp != -1 && stamp == before.Stamp
+			&& string.Equals( file, before.File, StringComparison.OrdinalIgnoreCase ) && before.SameModule( Modules );
 
 		// A bare name (downsample_spd), as the engine's Material.FromShader takes one, is a shader under shaders/
 		var bare = !key.Contains( '/' ) && !key.EndsWith( ".shader", StringComparison.OrdinalIgnoreCase );
@@ -499,12 +564,13 @@ public sealed class ShaderLibrary : IDisposable
 	/// </summary>
 	public const int GpuDrivenTextureRegister = 1024;
 
-	// Each shader's GPU-driven file; none, with the generation it wasn't found in (FilesGeneration)
-	readonly Dictionary<ShaderFile, (ShaderFile Variant, long Generation)> gpuDriven = new( ReferenceEqualityComparer.Instance );
+	// A held classic file also owns its last sibling, even once both have been replaced in new lookups.
+	sealed record GpuDrivenSibling( ShaderFile Variant, long Stamp, long Generation );
+	readonly ConditionalWeakTable<ShaderFile, GpuDrivenSibling> gpuDriven = new();
 
 	/// <summary>
 	/// A shader's GPU-driven variant: its module's GPU-driven form (<see cref="IShaderModules.HasGpuDriven"/>) for a shader with
-	/// only a module, else <c>name.gpudriven.shader_c</c> beside its <c>.shader_c</c> (an older engine's compile), loaded once;
+	/// only a module, else <c>name.gpudriven.shader_c</c> beside its <c>.shader_c</c> (an older engine's compile);
 	/// null when there's none, and its draws are classic (a package's shader). Same modes, features and combos as the shader.
 	/// </summary>
 	public ShaderFile GpuDriven( ShaderFile shader )
@@ -515,30 +581,51 @@ public sealed class ShaderLibrary : IDisposable
 		// compile's, unread like its .shader_c)
 		if ( shader.ModuleOnly ) return Modules?.HasGpuDriven( shader ) == true ? shader : null;
 
-		var generation = FilesGeneration;
-		lock ( gpuDriven )
-		{
-			if ( gpuDriven.TryGetValue( shader, out var cached ) && (cached.Variant is not null || cached.Generation == generation) ) return cached.Variant;
-		}
-
-		ShaderFile variant = null;
 		const string suffix = ".shader_c";
-		if ( shader.Name.EndsWith( suffix, StringComparison.OrdinalIgnoreCase ) )
+		if ( !shader.Name.EndsWith( suffix, StringComparison.OrdinalIgnoreCase ) ) return null;
+		for ( int attempt = 0; ; attempt++ )
 		{
-			var path = shader.Name[..^suffix.Length] + ".gpudriven" + suffix;
-			try
+			var generation = FilesGeneration;
+			GpuDrivenSibling cached;
+			lock ( gpuDriven )
 			{
-				if ( File.Exists( path ) ) variant = ShaderFile.Load( path );
+				gpuDriven.TryGetValue( shader, out cached );
+				if ( IsRetiredFile( shader ) || cached?.Generation == generation ) return cached?.Variant;
 			}
-			catch ( InvalidDataException )
-			{
-				// An older engine's (ShaderOutdatedException): classic
-			}
-		}
 
-		lock ( gpuDriven ) gpuDriven[shader] = (variant, generation);
-		MakeRecordedModules( variant );
-		return variant;
+			var path = shader.Name[..^suffix.Length] + ".gpudriven" + suffix;
+			var stamp = StampOf( path );
+			ShaderFile variant = null;
+			if ( cached is not null && cached.Stamp == stamp ) variant = cached.Variant;
+			else if ( stamp != -1 )
+			{
+				try
+				{
+					variant = ShaderFile.Load( path );
+				}
+				catch ( Exception e ) when ( e is ShaderOutdatedException or InvalidDataException or FileNotFoundException or DirectoryNotFoundException )
+				{
+					// An older compile, a damaged file, or one moved out of place while looking: draw classic.
+				}
+			}
+
+			lock ( gpuDriven )
+			{
+				gpuDriven.TryGetValue( shader, out var earlier );
+				if ( IsRetiredFile( shader ) ) return earlier?.Variant;
+				if ( generation == FilesGeneration )
+				{
+					if ( earlier?.Generation == generation ) return earlier.Variant;
+					gpuDriven.Remove( shader );
+					gpuDriven.Add( shader, new( variant, stamp, generation ) );
+					RetireReplacedFile( earlier?.Variant, variant );
+				}
+				else if ( attempt < MaxLookAgain ) continue;
+			}
+
+			if ( !ReferenceEquals( variant, cached?.Variant ) ) MakeRecordedModules( variant );
+			return variant;
+		}
 	}
 
 	const int MaxFallbackFeatures = 64;
@@ -565,17 +652,26 @@ public sealed class ShaderLibrary : IDisposable
 
 	Func<string, ShaderFile> loadFallback;
 
+	/// <summary>The shader whose GPU-driven form draws this mode, before looking up that form.</summary>
+	internal ShaderFile GpuDrivenOwner( ShaderFile shader, string mode )
+	{
+		if ( shader?.Mode( mode ) is not { } drawMode ) return null;
+		if ( !string.IsNullOrEmpty( drawMode.Fallback ) && ResolveFallbacks( ref shader, ref drawMode, mode, default, default ) < 0 ) return null;
+		return shader.Outdated is null ? shader : null;
+	}
+
 	/// <summary>
 	/// Follow a mode's fallbacks (<c>Depth( "depth_only.shader" )</c>, whose own mode may fall back again) from
 	/// <paramref name="shader"/> to the shader that draws <paramref name="mode"/>, carrying the material's features over at
 	/// each hop (<see cref="FallbackFeatures"/>) into <paramref name="carried"/>: how many it holds, or -1 when a fallback
 	/// doesn't load, has no such mode, or leads back to a shader already passed (a cycle draws nothing rather than recursing).
+	/// Pass an empty <paramref name="carried"/> to follow only the shader and mode without mapping features.
 	/// </summary>
 	internal static int ResolveFallbacks( Func<string, ShaderFile> load, ref ShaderFile shader, ref ShaderMode drawMode, string mode, ReadOnlySpan<int> features, Span<int> carried )
 	{
 		var first = shader;
 		HashSet<ShaderFile> visited = null;
-		Span<int> mapped = stackalloc int[MaxFallbackFeatures];
+		Span<int> mapped = carried.IsEmpty ? default : stackalloc int[MaxFallbackFeatures];
 		var count = 0;
 		while ( !string.IsNullOrEmpty( drawMode.Fallback ) )
 		{
@@ -587,10 +683,13 @@ public sealed class ShaderLibrary : IDisposable
 				if ( !visited.Add( fallback ) ) return -1;
 			}
 
-			count = Math.Min( fallback.Features?.StaticCombos.Length ?? 0, MaxFallbackFeatures );
-			FallbackFeatures( shader, features, fallback, mapped[..count] );
-			mapped[..count].CopyTo( carried );
-			features = carried[..count];
+			if ( !carried.IsEmpty )
+			{
+				count = Math.Min( fallback.Features?.StaticCombos.Length ?? 0, MaxFallbackFeatures );
+				FallbackFeatures( shader, features, fallback, mapped[..count] );
+				mapped[..count].CopyTo( carried );
+				features = carried[..count];
+			}
 			shader = fallback;
 			drawMode = nextMode;
 		}
@@ -674,31 +773,30 @@ public sealed class ShaderLibrary : IDisposable
 		// programs' vertex stage alone would draw what it's given (points as points), so it draws nothing until then
 		if ( shader[ShaderProgramType.Geometry] is not null && !GeometryPrograms ) return null;
 
-		ShaderStage Stage( ShaderProgramType type, ReadOnlySpan<int> features )
+		StageSelection Select( ShaderProgramType type, ReadOnlySpan<int> values )
 		{
 			var program = shader[type];
-			if ( program is null ) return null;
-
-			var (combo, dynamic) = Combos( shader, drawMode, program, features, dynamicCombos );
-			return new ShaderStage( this, type, program, combo, dynamic, attributes, features );
+			if ( program is null ) return default;
+			var (combo, dynamic) = Combos( shader, drawMode, program, values, dynamicCombos );
+			return new( combo, dynamic );
 		}
 
-		var vertex = Stage( ShaderProgramType.Vertex, selectedFeatures );
-		var pixel = Stage( ShaderProgramType.Pixel, selectedFeatures );
-		var compute = Stage( ShaderProgramType.Compute, selectedFeatures );
+		var vertex = Select( ShaderProgramType.Vertex, selectedFeatures );
+		var pixel = Select( ShaderProgramType.Pixel, selectedFeatures );
+		var compute = Select( ShaderProgramType.Compute, selectedFeatures );
+		if ( !ShareVariants && !gpuDriven )
+			return new ShaderVariant( this, shader, drawMode, vertex.Build( this, selectedFeatures, attributes ), pixel.Build( this, selectedFeatures, attributes ), compute.Build( this, selectedFeatures, attributes ) );
 
-		// Materials that resolve to the same combos and constants share one variant, so they share its layouts and
-		// pipelines, and draws of them one after another don't switch pipeline. A GPU-driven variant (its combos are the
-		// GPU-driven file's) holds nothing of a material's and is always shared: its draws share a multi-draw
-		if ( !ShareVariants && !gpuDriven ) return new ShaderVariant( this, shader, drawMode, vertex, pixel, compute );
-		var key = new VariantKey( drawMode, vertex?.Dynamic, pixel?.Dynamic, compute?.Dynamic, ConstantsKey( vertex, pixel, compute ) );
-		lock ( variants )
+		var key = new ComboKey( drawMode, vertex.Dynamic, pixel.Dynamic, compute.Dynamic );
+		var byCombo = variants.GetValue( shader, static _ => new() );
+		CompiledVariants cache;
+		lock ( byCombo )
 		{
-			if ( variants.TryGetValue( key, out var shared ) ) return shared;
-			var variant = new ShaderVariant( this, shader, drawMode, vertex, pixel, compute );
-			variants[key] = variant;
-			return variant;
+			if ( !byCombo.TryGetValue( key, out cache ) )
+				byCombo.Add( key, cache = new( vertex, pixel, compute ) );
 		}
+
+		return cache.Get( this, shader, drawMode, vertex, pixel, compute, selectedFeatures, attributes );
 	}
 
 	/// <summary>
@@ -812,62 +910,292 @@ public sealed class ShaderLibrary : IDisposable
 	/// </summary>
 	public bool GeometryPrograms { get; set; }
 
-	readonly Dictionary<string, ShaderVariant> moduleVariants = new( StringComparer.Ordinal );
+	readonly ConditionalWeakTable<object, Dictionary<(ShaderFile, ShaderMode, string), ShaderVariant>> moduleVariants = new();
 
 	ShaderVariant ModuleVariant( ShaderFile shader, ShaderMode mode, ModuleProgram program )
 	{
-		var key = $"{shader.Name}|{mode.Name}|{program.Key}";
-		lock ( moduleVariants )
+		var entries = moduleVariants.GetValue( (object)program.Generation ?? program, static _ => new() );
+		var key = (shader, mode, program.Key);
+		lock ( entries )
 		{
-			if ( moduleVariants.TryGetValue( key, out var known ) ) return known;
+			if ( entries.TryGetValue( key, out var known ) ) return known;
+			ShaderStage Stage( ModuleStage stage ) => stage is null ? null : new ShaderStage( this, shader, stage, program.Generation );
+			var variant = new ShaderVariant( this, shader, mode, Stage( program.Vertex ), Stage( program.Pixel ), Stage( program.Compute ), fromModule: true, task: Stage( program.Task ), mesh: Stage( program.Mesh ) );
+			entries.Add( key, variant );
+			return variant;
 		}
-
-		ShaderStage Stage( ModuleStage stage ) => stage is null ? null : new ShaderStage( this, shader, stage );
-		var variant = new ShaderVariant( this, shader, mode, Stage( program.Vertex ), Stage( program.Pixel ), Stage( program.Compute ), fromModule: true, task: Stage( program.Task ), mesh: Stage( program.Mesh ) );
-		lock ( moduleVariants ) return moduleVariants.TryAdd( key, variant ) ? variant : moduleVariants[key];
 	}
 
-	readonly record struct VariantKey( ShaderMode Mode, DynamicCombo Vertex, DynamicCombo Pixel, DynamicCombo Compute, string Constants );
+	readonly record struct ComboKey( ShaderMode Mode, DynamicCombo Vertex, DynamicCombo Pixel, DynamicCombo Compute );
+	const int StackOverrideLimit = 64;
 
-	readonly Dictionary<VariantKey, ShaderVariant> variants = new();
+	readonly record struct StageSelection( StaticCombo Static, DynamicCombo Dynamic )
+	{
+		internal ShaderStage Build( ShaderLibrary library, ReadOnlySpan<int> features, Func<string, int?> attributes )
+		{
+			if ( Static?.Program is null ) return null;
+			var capacity = Dynamic.Variables.Length + 1;
+			ShaderStage.CompiledOverride[] rented = null;
+			Span<ShaderStage.CompiledOverride> overrides = capacity <= StackOverrideLimit
+				? stackalloc ShaderStage.CompiledOverride[capacity]
+				: (rented = ArrayPool<ShaderStage.CompiledOverride>.Shared.Rent( capacity ));
+			try
+			{
+				var count = ResolveOverrides( features, overrides, attributes );
+				return Build( library, overrides[..count] );
+			}
+			finally
+			{
+				if ( rented is not null ) ArrayPool<ShaderStage.CompiledOverride>.Shared.Return( rented );
+			}
+		}
+
+		internal int ResolveOverrides( ReadOnlySpan<int> features, Span<ShaderStage.CompiledOverride> overrides,
+			Func<string, int?> readAttribute = null, ReadOnlySpan<string> names = default, ReadOnlySpan<int?> values = default ) =>
+			overrides.IsEmpty || Static?.Program is null ? 0 : ShaderStage.ResolveOverrides( Static, Dynamic, features, overrides, readAttribute, names, values );
+
+		internal ShaderStage Build( ShaderLibrary library, ReadOnlySpan<ShaderStage.CompiledOverride> overrides ) =>
+			Static is { Program: { } program } ? new( library, program.Type, program, Static, Dynamic, overrides ) : null;
+	}
+
+	// Neither a variant nor its combo keeps a retired file alive by pointing back to its weak-table key.
+	readonly ConditionalWeakTable<ShaderFile, Dictionary<ComboKey, CompiledVariants>> variants = new();
+
+	sealed class CompiledVariants
+	{
+		const int ExactInputLimit = 4;
+		readonly bool readsFeatures;
+		readonly string[] attributes;
+		readonly int overrideCapacity;
+		readonly Dictionary<ConstantsKey, ShaderVariant> byOverrides = new( ConstantsKey.Comparer.Instance );
+		ExactInput last;
+		ExactInput[] previous;
+
+		readonly record struct ExactInput( int[] Features, int?[] Attributes, ShaderVariant Variant )
+		{
+			internal bool Matches( ReadOnlySpan<int> features, ReadOnlySpan<int?> values )
+			{
+				if ( Variant is null || !features.SequenceEqual( Features ) ) return false;
+				for ( int i = 0; i < values.Length; i++ )
+				{
+					if ( values[i] != Attributes[i] ) return false;
+				}
+				return true;
+			}
+		}
+
+		internal CompiledVariants( StageSelection vertex, StageSelection pixel, StageSelection compute )
+		{
+			HashSet<string> names = null;
+			foreach ( var stage in (ReadOnlySpan<StageSelection>)[vertex, pixel, compute] )
+			{
+				if ( stage.Static is not { Program: { } program } ) continue;
+				var specialized = false;
+				foreach ( var binding in stage.Dynamic.Variables )
+				{
+					var variable = program.Variables[binding.Variable];
+					if ( variable.Register == RegisterType.Specialization )
+					{
+						specialized = true;
+						if ( variable.Source == VariableSource.Attribute )
+						{
+							(names ??= new( StringComparer.Ordinal )).Add( variable.Attribute );
+							overrideCapacity++;
+						}
+					}
+					if ( (variable.Register is RegisterType.SamplerState or RegisterType.RenderState)
+						&& (variable.Source is VariableSource.Expression or VariableSource.MaterialAndExpression) )
+					{
+						readsFeatures = true;
+						overrideCapacity++;
+					}
+				}
+				if ( specialized ) overrideCapacity++;
+			}
+			attributes = names is null ? [] : [.. names];
+		}
+
+		// Keep a few hot raw inputs per combo; only distinct resolved outputs go in the variant table.
+		void RememberExact( ReadOnlySpan<int> features, ReadOnlySpan<int?> values, ShaderVariant variant )
+		{
+			ExactInput evicted = default;
+			if ( last.Variant is not null )
+			{
+				previous ??= new ExactInput[ExactInputLimit - 1];
+				evicted = previous[^1];
+				previous.AsSpan( 0, previous.Length - 1 ).CopyTo( previous.AsSpan( 1 ) );
+				previous[0] = last;
+			}
+			last = new( Snapshot( features, evicted.Features ), Snapshot( values, evicted.Attributes ), variant );
+		}
+
+		static T[] Snapshot<T>( ReadOnlySpan<T> values, T[] reuse )
+		{
+			if ( reuse is null || reuse.Length != values.Length ) return values.ToArray();
+			values.CopyTo( reuse );
+			return reuse;
+		}
+
+		internal ShaderVariant Get( ShaderLibrary library, ShaderFile shader, ShaderMode mode, StageSelection vertex, StageSelection pixel, StageSelection compute,
+			ReadOnlySpan<int> features, Func<string, int?> readAttribute )
+		{
+			Span<int?> values = attributes.Length <= 64 ? stackalloc int?[attributes.Length] : new int?[attributes.Length];
+			for ( int i = 0; i < values.Length; ++i ) values[i] = readAttribute?.Invoke( attributes[i] );
+			var featureInputs = readsFeatures ? features : default;
+			lock ( byOverrides )
+			{
+				if ( last.Matches( featureInputs, values ) ) return last.Variant;
+				if ( previous is not null )
+				{
+					for ( int i = 0; i < previous.Length && previous[i].Variant is not null; i++ )
+					{
+						var hit = previous[i];
+						if ( !hit.Matches( featureInputs, values ) ) continue;
+						previous.AsSpan( 0, i ).CopyTo( previous.AsSpan( 1 ) );
+						previous[0] = last;
+						last = hit;
+						return hit.Variant;
+					}
+				}
+
+				var variant = GetResolved( library, shader, mode, vertex, pixel, compute, features, values );
+				RememberExact( featureInputs, values, variant );
+				return variant;
+			}
+		}
+
+		ShaderVariant GetResolved( ShaderLibrary library, ShaderFile shader, ShaderMode mode, StageSelection vertex, StageSelection pixel, StageSelection compute,
+			ReadOnlySpan<int> features, ReadOnlySpan<int?> values )
+		{
+			ShaderStage.CompiledOverride[] rented = null;
+			Span<ShaderStage.CompiledOverride> scratch = overrideCapacity <= StackOverrideLimit
+				? stackalloc ShaderStage.CompiledOverride[overrideCapacity]
+				: (rented = ArrayPool<ShaderStage.CompiledOverride>.Shared.Rent( overrideCapacity ));
+			try
+			{
+				var vs = vertex.ResolveOverrides( features, scratch, names: attributes, values: values );
+				var ps = pixel.ResolveOverrides( features, scratch[vs..], names: attributes, values: values );
+				var vertexAndPixel = vs + ps;
+				var cs = compute.ResolveOverrides( features, scratch[vertexAndPixel..], names: attributes, values: values );
+				var key = new ResolvedOverrides( scratch[..(vertexAndPixel + cs)], vs, ps );
+				if ( byOverrides.GetAlternateLookup<ResolvedOverrides>().TryGetValue( key, out var variant ) ) return variant;
+
+				variant = new ShaderVariant( library, shader, mode, vertex.Build( library, scratch[..vs] ),
+					pixel.Build( library, scratch[vs..vertexAndPixel] ), compute.Build( library, scratch.Slice( vertexAndPixel, cs ) ) );
+				byOverrides.Add( new ConstantsKey( key ), variant );
+				return variant;
+			}
+			finally
+			{
+				if ( rented is not null ) ArrayPool<ShaderStage.CompiledOverride>.Shared.Return( rented );
+			}
+		}
+
+		internal int Count
+		{
+			get { lock ( byOverrides ) return byOverrides.Count; }
+		}
+	}
 
 	/// <summary>Whether materials that resolve to the same variant share it (on); off, each asks for its own. For comparisons.</summary>
 	public bool ShareVariants { get; set; } = true;
 
-	/// <summary>Variants made: one per distinct mode, combos and specialization constants, however many materials draw it.</summary>
+	/// <summary>Live compiled variants, one per distinct mode, combos and specialization constants.</summary>
 	public int VariantCount
 	{
 		get
 		{
-			lock ( variants ) return variants.Count;
+			var count = 0;
+			foreach ( var (_, entries) in variants )
+			{
+				lock ( entries )
+				{
+					foreach ( var cache in entries.Values ) count += cache.Count;
+				}
+			}
+			return count;
 		}
 	}
 
-	static string ConstantsKey( ShaderStage vertex, ShaderStage pixel, ShaderStage compute )
+	// Mode and combos already match. Only the resolved overrides, with stage boundaries, can differ.
+	readonly ref struct ResolvedOverrides
 	{
-		var key = new System.Text.StringBuilder();
-		foreach ( var stage in (ReadOnlySpan<ShaderStage>)[vertex, pixel, compute] )
+		internal readonly ReadOnlySpan<ShaderStage.CompiledOverride> Values;
+		internal readonly int VertexCount, PixelCount, Hash;
+
+		internal ResolvedOverrides( ReadOnlySpan<ShaderStage.CompiledOverride> values, int vertexCount, int pixelCount )
 		{
-			key.Append( '|' );
-			if ( stage is null ) continue;
-			foreach ( var constant in stage.Constants ) key.Append( constant.Id ).Append( '=' ).Append( constant.Value ).Append( ',' );
-			key.Append( stage.ExpressionStates );
+			Values = values;
+			VertexCount = vertexCount;
+			PixelCount = pixelCount;
+			var hash = new HashCode();
+			hash.Add( vertexCount );
+			hash.Add( pixelCount );
+			hash.AddBytes( MemoryMarshal.AsBytes( values ) );
+			Hash = hash.ToHashCode();
+		}
+	}
+
+	sealed class ConstantsKey
+	{
+		readonly ShaderStage.CompiledOverride[] values;
+		readonly int vertexCount, pixelCount, hash;
+
+		internal ConstantsKey( ResolvedOverrides resolved )
+		{
+			values = resolved.Values.ToArray();
+			vertexCount = resolved.VertexCount;
+			pixelCount = resolved.PixelCount;
+			hash = resolved.Hash;
 		}
 
-		return key.ToString();
+		internal sealed class Comparer : IEqualityComparer<ConstantsKey>, IAlternateEqualityComparer<ResolvedOverrides, ConstantsKey>
+		{
+			internal static readonly Comparer Instance = new();
+			public bool Equals( ConstantsKey x, ConstantsKey y ) => ReferenceEquals( x, y ) ||
+				x.hash == y.hash && x.vertexCount == y.vertexCount && x.pixelCount == y.pixelCount && x.values.AsSpan().SequenceEqual( y.values );
+			public bool Equals( ResolvedOverrides x, ConstantsKey y ) =>
+				x.VertexCount == y.vertexCount && x.PixelCount == y.pixelCount && x.Values.SequenceEqual( y.values );
+			public int GetHashCode( ConstantsKey key ) => key.hash;
+			public int GetHashCode( ResolvedOverrides key ) => key.Hash;
+			public ConstantsKey Create( ResolvedOverrides key ) => new( key );
+		}
 	}
 
 	/// <summary>The device module for a shader's SPIR-V, made once per distinct module.</summary>
-	internal ShaderHandle Module( ShaderBytecode bytecode, string name )
+	internal ShaderHandle Module( ShaderBytecode bytecode, string name, object generation )
 	{
 		var spirv = bytecode.Shared.Spirv;
 		lock ( modules )
 		{
-			if ( modules.TryGetValue( spirv, out var module ) ) return module;
-			module = gpu.CreateShader( spirv, name );
-			modules[spirv] = module;
-			return module;
+			var handles = ModuleEntry( spirv, generation );
+			if ( !handles.Original.IsValid ) handles.Original = gpu.CreateShader( spirv, name );
+			return handles.Original.WithLifetime( generation );
 		}
+	}
+
+	ModuleHandles ModuleEntry( byte[] spirv, object generation )
+	{
+		if ( modulesByBytes.TryGetValue( spirv, out var entry ) )
+		{
+			if ( !entry.Retiring )
+			{
+				entry.UsedBy( generation );
+				return entry;
+			}
+			modulesByBytes.Remove( spirv );
+		}
+		Span<byte> hash = stackalloc byte[32];
+		System.Security.Cryptography.SHA256.HashData( spirv, hash );
+		var key = new ModuleDigest(
+			System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian( hash ),
+			System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian( hash[8..] ),
+			System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian( hash[16..] ),
+			System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian( hash[24..] ) );
+		if ( !modules.TryGetValue( key, out entry ) ) modules.Add( key, entry = new() );
+		entry.UsedBy( generation );
+		modulesByBytes.Add( spirv, entry );
+		return entry;
 	}
 
 	/// <summary>
@@ -880,7 +1208,8 @@ public sealed class ShaderLibrary : IDisposable
 		if ( stage?.Bytecode?.Shared.Spirv is not { } spirv || locations == 0 ) return stage?.Module ?? default;
 		lock ( modules )
 		{
-			if ( !fittedModules.TryGetValue( spirv, out var fitted ) ) fittedModules[spirv] = fitted = new();
+			var handles = ModuleEntry( spirv, (object)stage.Generation ?? stage.Program.Shader );
+			var fitted = handles.Fitted ??= new();
 			// None made: the stage's own
 			if ( !fitted.TryGetValue( locations, out var module ) )
 			{
@@ -888,7 +1217,7 @@ public sealed class ShaderLibrary : IDisposable
 				fitted[locations] = module;
 			}
 
-			return module.IsValid ? module : stage.Module;
+			return module.IsValid ? module.WithLifetime( (object)stage.Generation ?? stage.Program.Shader ) : stage.Module;
 		}
 	}
 
@@ -908,6 +1237,37 @@ public sealed class ShaderLibrary : IDisposable
 		}
 	}
 
+	int moduleSweepGen0 = -1;
+
+	/// <summary>Release shader modules with no remaining source owner, once deferred native builders are idle.</summary>
+	public void CollectRetiredShaderModules()
+	{
+		var collection = GC.CollectionCount( 0 );
+		if ( collection == moduleSweepGen0 ) return;
+		lock ( modules )
+		{
+			// Deferred pipeline requests store raw ShaderHandles, not ShaderStages. Never invalidate a queued request.
+			bool ready = false;
+			foreach ( var (digest, handles) in modules )
+			{
+				if ( !handles.Unowned() ) continue;
+				if ( !ready && !(ready = gpu.WaitForPendingPipelines( TimeSpan.Zero )) ) return;
+				modules.Remove( digest );
+				handles.Retiring = true;
+				DestroyModules( handles );
+			}
+			moduleSweepGen0 = collection;
+		}
+	}
+
+	void DestroyModules( ModuleHandles handles )
+	{
+		if ( handles.Original.IsValid ) gpu.Destroy( handles.Original );
+		if ( handles.Fitted is not { } fitted ) return;
+		foreach ( var module in fitted.Values )
+			if ( module.IsValid ) gpu.Destroy( module );
+	}
+
 	/// <summary>Destroy every module and layout made here.</summary>
 	public void Dispose()
 	{
@@ -917,17 +1277,9 @@ public sealed class ShaderLibrary : IDisposable
 		SaveModuleManifest();
 		lock ( modules )
 		{
-			foreach ( var module in modules.Values ) gpu.Destroy( module );
+			foreach ( var handles in modules.Values ) DestroyModules( handles );
 			modules.Clear();
-			foreach ( var fitted in fittedModules.Values )
-			{
-				foreach ( var (_, module) in fitted )
-				{
-					if ( module.IsValid ) gpu.Destroy( module );
-				}
-			}
-
-			fittedModules.Clear();
+			modulesByBytes.Clear();
 		}
 
 		lock ( layouts )

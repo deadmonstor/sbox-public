@@ -17,7 +17,7 @@ public sealed class ShaderProgram
 	readonly uint[] comboOffsets;
 	readonly SharedModuleGroup[] sharedGroups;
 	readonly (int Group, int Offset, int Size)[] sharedModules;
-	readonly Dictionary<ulong, StaticCombo> combos = new();
+	readonly Dictionary<ulong, CachedCombo> combos = new();
 	readonly Dictionary<int, ShaderBytecode> resolvedShared = new();
 
 	/// <summary>The shader it's part of.</summary>
@@ -108,6 +108,7 @@ public sealed class ShaderProgram
 		}
 
 		var count = reader.Count( 10_000_000 );
+		const int MaxGroupBytes = 128 * 1024 * 1024;
 		var groups = new List<SharedModuleGroup>();
 		var modules = new List<(int, int, int)>();
 		if ( type != ShaderProgramType.Features && vcs >= 67 )
@@ -116,21 +117,24 @@ public sealed class ShaderProgram
 			if ( moduleCount > 1_000_000 ) throw new InvalidDataException( $"{shader.Name}: {moduleCount} shared modules" );
 			while ( modules.Count < moduleCount )
 			{
-				var groupCount = (int)reader.UInt();
-				var rawSize = (int)reader.UInt();
-				var packedSize = (int)reader.UInt();
-				if ( groupCount is <= 0 or > 16 ) throw new InvalidDataException( $"{shader.Name}: shared module group of {groupCount}" );
+				var groupCount = reader.Int();
+				var rawSize = reader.Int();
+				var packedSize = reader.Int();
+				if ( groupCount is <= 0 or > 16 || groupCount > moduleCount - modules.Count ) throw new InvalidDataException( $"{shader.Name}: shared module group of {groupCount}" );
+				if ( rawSize is < 1 or > MaxGroupBytes || packedSize <= 0 || rawSize > packedSize * 32768L )
+					throw new InvalidDataException( $"{shader.Name}: invalid shared module group size {rawSize} ({packedSize} compressed)" );
 
 				var offset = 0;
 				for ( int j = 0; j < groupCount; j++ )
 				{
-					var size = (int)reader.UInt();
+					var size = reader.Int();
+					if ( size < 4 || size > rawSize - offset ) throw new InvalidDataException( $"{shader.Name}: invalid shared module size {size}" );
 					modules.Add( (groups.Count, offset, size) );
 					offset += size;
 				}
 
 				if ( offset != rawSize ) throw new InvalidDataException( $"{shader.Name}: shared module sizes don't add up" );
-				groups.Add( new SharedModuleGroup( reader.Position, packedSize, rawSize ) );
+				groups.Add( new SharedModuleGroup( reader.Position, packedSize, rawSize, groupCount ) );
 				reader.Skip( packedSize );
 			}
 		}
@@ -138,13 +142,27 @@ public sealed class ShaderProgram
 		sharedGroups = [.. groups];
 		sharedModules = [.. modules];
 
+		if ( count > 0 && count * 12L + 4 > reader.Remaining )
+			throw new InvalidDataException( $"{shader.Name}: {count} static combo entries run past their program" );
+
 		comboIds = new ulong[count];
 		for ( int i = 0; i < count; i++ ) comboIds[i] = reader.ULong();
 		comboOffsets = new uint[count == 0 ? 0 : count + 1];
 		for ( int i = 0; i < comboOffsets.Length; i++ ) comboOffsets[i] = reader.UInt();
+		for ( int i = 0; i < count; i++ )
+		{
+			if ( i > 0 && comboIds[i] <= comboIds[i - 1] ) throw new InvalidDataException( $"{shader.Name}: unsorted static combo IDs" );
+			if ( comboOffsets[i] < reader.Position - start || comboOffsets[i + 1] <= comboOffsets[i]
+				|| comboOffsets[i + 1] > reader.Position + reader.Remaining - start )
+				throw new InvalidDataException( $"{shader.Name}: static combo range runs past its program" );
+		}
 
 		var dynamicCount = 1L;
-		foreach ( var combo in DynamicCombos ) dynamicCount *= combo.Count;
+		foreach ( var combo in DynamicCombos )
+		{
+			dynamicCount *= combo.Count;
+			if ( dynamicCount > int.MaxValue ) throw new InvalidDataException( $"{shader.Name}: too many dynamic combos" );
+		}
 		DynamicComboCount = (int)dynamicCount;
 	}
 
@@ -214,6 +232,9 @@ public sealed class ShaderProgram
 				reader.Int();
 				reader.Int();
 			}
+			var range = (long)max - min + 1;
+			if ( range is < 1 or > int.MaxValue || stride > ulong.MaxValue / (ulong)range )
+				throw new InvalidDataException( $"Shader combo {name} exceeds the representable combo range" );
 
 			var strings = new string[reader.Count( 1000 )];
 			for ( int j = 0; j < strings.Length; j++ ) strings[j] = reader.Terminated();
@@ -232,7 +253,7 @@ public sealed class ShaderProgram
 			};
 
 			// FixupComboArray: each combo's stride is the product of the ranges before it
-			stride *= (ulong)combos[i].Count;
+			stride *= (ulong)range;
 		}
 
 		return combos;
@@ -334,49 +355,65 @@ public sealed class ShaderProgram
 	/// <summary>
 	/// Decompress and read static combo <paramref name="id"/>; cached. Throws if rules skipped it.
 	/// </summary>
-	public StaticCombo LoadCombo( ulong id )
-	{
-		lock ( combos )
-		{
-			if ( combos.TryGetValue( id, out var cached ) ) return cached;
-		}
-
-		var index = Array.BinarySearch( comboIds, id );
-		if ( index < 0 ) throw new KeyNotFoundException( $"{Shader.Name}: {Type} has no static combo {id}" );
-
-		var blob = Decompress( data, start + (int)comboOffsets[index], Type == ShaderProgramType.Features );
-		var combo = new StaticCombo( this, id, blob );
-		lock ( combos )
-		{
-			if ( combos.TryGetValue( id, out var cached ) ) return cached;
-			combos.Add( id, combo );
-		}
-		return combo;
-	}
+	public StaticCombo LoadCombo( ulong id ) => LoadCached( id ).Get( this, id, shaders: true );
 
 	/// <summary>
 	/// Static combo <paramref name="id"/>'s variables and render states without its shaders (each <see cref="DynamicCombo.Shader"/>
-	/// null): the shared modules they reference aren't decompressed. The loaded combo when there is one; not cached otherwise.
+	/// null): the shared modules they reference aren't decompressed. Returns the full combo when already available.
 	/// Throws if rules skipped it.
 	/// </summary>
-	public StaticCombo LoadComboStates( ulong id )
+	public StaticCombo LoadComboStates( ulong id ) => LoadCached( id ).Get( this, id, shaders: Type == ShaderProgramType.Features );
+
+	CachedCombo LoadCached( ulong id )
 	{
 		lock ( combos )
 		{
 			if ( combos.TryGetValue( id, out var cached ) ) return cached;
+			var index = Array.BinarySearch( comboIds, id );
+			if ( index < 0 ) throw new KeyNotFoundException( $"{Shader.Name}: {Type} has no static combo {id}" );
+			return combos[id] = new( index );
 		}
-
-		var index = Array.BinarySearch( comboIds, id );
-		if ( index < 0 ) throw new KeyNotFoundException( $"{Shader.Name}: {Type} has no static combo {id}" );
-		return new StaticCombo( this, id, Decompress( data, start + (int)comboOffsets[index], Type == ShaderProgramType.Features ), shaders: false );
 	}
+
+	/// <summary>Coordinate preparation per static combo, without serializing unrelated combo builds.</summary>
+	sealed class CachedCombo( int index )
+	{
+		WeakReference<byte[]> stateBlob;
+		volatile StaticCombo full, states;
+
+		public StaticCombo Get( ShaderProgram program, ulong id, bool shaders )
+		{
+			if ( full is { } ready ) return ready;
+			if ( !shaders && states is { } partial ) return partial;
+			lock ( this )
+			{
+				if ( full is not null ) return full;
+				if ( !shaders && states is not null ) return states;
+				if ( stateBlob is null || !stateBlob.TryGetTarget( out var blob ) ) blob = program.DecompressCombo( index );
+				if ( !shaders )
+				{
+					states = new( program, id, blob, shaders: false );
+					// Nearby draw lookups can reuse the work, without pinning bytecode for state-only materials.
+					stateBlob = new( blob );
+					return states;
+				}
+				full = new( program, id, blob );
+				stateBlob = null;
+				states = null;
+				return full;
+			}
+		}
+	}
+
+	byte[] DecompressCombo( int index ) => Decompress( data, start + (int)comboOffsets[index],
+		start + (int)comboOffsets[index + 1], Type == ShaderProgramType.Features );
 
 	/// <summary>
 	/// <c>CVfxStaticComboData::Decompress</c>: <c>-compression, size, compressed size</c>, then the data.
 	/// </summary>
-	static byte[] Decompress( byte[] data, int offset, bool features )
+	static byte[] Decompress( byte[] data, int offset, int end, bool features )
 	{
-		var reader = new ByteReader( data, offset );
+		var reader = new ByteReader( data, offset, end );
 		var token = reader.Int();
 		int compression, size, packed;
 		if ( token < 0 )
@@ -393,6 +430,8 @@ public sealed class ShaderProgram
 		}
 
 		var source = reader.Span( packed );
+		if ( size < 0 || size > 128 * 1024 * 1024 || compression == 1 && packed != size || compression == 4 && size > packed * 255L + 64 )
+			throw new InvalidDataException( $"Invalid shader combo size {size} ({packed} compressed)" );
 		return compression switch
 		{
 			1 => source.ToArray(),
@@ -416,9 +455,11 @@ public sealed class ShaderProgram
 			if ( !resolvedShared.TryGetValue( index, out module ) )
 			{
 				var (group, offset, size) = sharedModules[index];
-				var bytes = sharedGroups[group].Decompress( data ).AsSpan( offset, size ).ToArray();
-				module = ShaderBytecode.Read( this, bytes );
+				var source = sharedGroups[group];
+				var bytes = source.Decompress( data );
+				module = ShaderBytecode.Read( this, bytes, offset, size, allowReference: false );
 				resolvedShared[index] = module;
+				source.Consumed();
 			}
 		}
 
@@ -428,16 +469,15 @@ public sealed class ShaderProgram
 	/// <summary>
 	/// Up to 16 shared modules compressed together; decompressed once.
 	/// </summary>
-	sealed class SharedModuleGroup( int offset, int packedSize, int rawSize )
+	sealed class SharedModuleGroup( int offset, int packedSize, int rawSize, int remaining )
 	{
 		byte[] raw;
 
-		public byte[] Decompress( byte[] data )
+		public byte[] Decompress( byte[] data ) => raw ??= Zstd.Decompress( data.AsSpan( offset, packedSize ), rawSize, ZstdDictionary.Vfx );
+
+		public void Consumed()
 		{
-			lock ( this )
-			{
-				return raw ??= Zstd.Decompress( data.AsSpan( offset, packedSize ), rawSize, ZstdDictionary.Vfx );
-			}
+			if ( --remaining == 0 ) raw = null;
 		}
 	}
 
