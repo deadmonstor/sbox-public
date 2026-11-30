@@ -298,6 +298,8 @@ public enum BlendFactor
 	DestinationAlpha = 8,
 	/// <summary>1 - destination alpha.</summary>
 	OneMinusDestinationAlpha = 9,
+	/// <summary>The lesser of source alpha and one minus destination alpha; alpha itself uses a factor of one.</summary>
+	SourceAlphaSaturate = 14,
 }
 
 /// <summary>
@@ -381,6 +383,8 @@ public enum VertexFormat
 	Byte,
 	/// <summary>Three 32-bit unsigned integers.</summary>
 	UInt3,
+	/// <summary>Four 32-bit signed integers.</summary>
+	Int4,
 }
 
 /// <summary>

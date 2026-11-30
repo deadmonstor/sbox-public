@@ -1,3 +1,4 @@
+using System.Threading;
 using Borealis.Gpu.Vulkan;
 
 namespace Borealis.Gpu;
@@ -24,6 +25,9 @@ public struct SwapChainInfo
 	/// linear output is encoded on write.
 	/// </summary>
 	public bool Linear;
+
+	/// <summary>Require a surface and format that support blitting into the swapchain images.</summary>
+	public bool RequireBlitDestination;
 }
 
 /// <summary>
@@ -36,12 +40,16 @@ public sealed unsafe class SwapChain : IDisposable
 {
 	readonly Device device;
 	readonly VkDeviceApi vk;
+	readonly Device.PresentLane presentLane;
 	SwapChainInfo info;
-	readonly ulong surface;
+	ulong surface;
 
 	ulong swapchain;
 	TextureHandle[] images = [];
 	ulong[] presentSemaphores = [];
+	(ulong Handle, bool Pending)[] presentFences = [];
+	SyncPoint lastDraw;
+	readonly object acquireFenceLock = new();
 	readonly List<AcquireSemaphore> acquireSemaphores = new();
 	uint imageIndex;
 	int acquireSlot = -1;
@@ -62,6 +70,7 @@ public sealed unsafe class SwapChain : IDisposable
 		public uint Image;
 	}
 	bool outOfDate;
+	bool surfaceLost;
 	bool disposed;
 
 	/// <summary>The images' format.</summary>
@@ -100,6 +109,7 @@ public sealed unsafe class SwapChain : IDisposable
 
 	/// <inheritdoc cref="PresentsWithoutSubmit"/>
 	public int RepeatedSubmits { get; internal set; }
+	internal Device Owner => device;
 	internal ulong AcquireSemaphoreHandle => acquireSemaphores[acquireSlot].Handle;
 
 	/// <summary>Acquire semaphores made so far, for the tests: one more each time every one was still in use.</summary>
@@ -112,8 +122,12 @@ public sealed unsafe class SwapChain : IDisposable
 	internal void AcquireWaited( SyncPoint point )
 	{
 		var semaphore = acquireSemaphores[acquireSlot];
-		semaphore.WaitedBy = point;
-		semaphore.Pending = false;
+		lock ( acquireFenceLock )
+		{
+			semaphore.WaitedBy = point;
+			semaphore.Pending = false;
+			lastDraw = point;
+		}
 	}
 
 	// A semaphore no acquire signalled that nothing waits for yet, else a new one. Acquires aren't tied to frames: one per
@@ -126,7 +140,8 @@ public sealed unsafe class SwapChain : IDisposable
 			if ( !semaphore.Pending && (!semaphore.WaitedBy.IsValid || device.IsComplete( semaphore.WaitedBy )) ) return i;
 		}
 
-		acquireSemaphores.Add( NewAcquireSemaphore() );
+		var fresh = NewAcquireSemaphore();
+		lock ( acquireFenceLock ) acquireSemaphores.Add( fresh );
 		return acquireSemaphores.Count - 1;
 	}
 	internal ulong PresentSemaphore => presentSemaphores[imageIndex];
@@ -138,17 +153,10 @@ public sealed unsafe class SwapChain : IDisposable
 		this.device = device;
 		this.info = info;
 		vk = device.Vk;
-		surface = info.Surface.CreateSurface( device.Instance );
-
+		OpenSurface();
 		try
 		{
-			var queue = device.QueueFor( QueueType.Graphics );
-			uint supported;
-			device.Instance.vkGetPhysicalDeviceSurfaceSupportKHR( device.PhysicalDevice, queue.Family, surface, &supported ).Check( "vkGetPhysicalDeviceSurfaceSupportKHR" );
-			if ( supported == 0 ) throw new GpuException( "The graphics queue can't present to this window" );
-
 			for ( int i = 0; i < device.FramesInFlight; i++ ) acquireSemaphores.Add( NewAcquireSemaphore() );
-
 			Create( info.Width, info.Height );
 		}
 		catch
@@ -156,14 +164,50 @@ public sealed unsafe class SwapChain : IDisposable
 			// What was made before the failure: a window that can't be presented to yet is tried again
 			foreach ( var semaphore in acquireSemaphores ) DestroyAcquireSemaphore( semaphore );
 			acquireSemaphores.Clear();
-			device.Instance.vkDestroySurfaceKHR( device.Instance.Instance, surface, null );
+			CloseSurface();
 			throw;
 		}
 
+		presentLane = device.AcquirePresentLane();
 		device.Register( this );
 	}
 
-	AcquireSemaphore NewAcquireSemaphore() => new() { Handle = CreateSemaphore(), Fence = CreateFence() };
+	void OpenSurface()
+	{
+		var created = info.Surface.CreateSurface( device.Instance );
+		try
+		{
+			var queue = device.QueueFor( QueueType.Graphics );
+			uint supported;
+			device.Instance.vkGetPhysicalDeviceSurfaceSupportKHR( device.PhysicalDevice, queue.Family, created, &supported ).Check( "vkGetPhysicalDeviceSurfaceSupportKHR" );
+			if ( supported == 0 ) throw new GpuException( "The graphics queue can't present to this window" );
+			surface = created;
+		}
+		catch
+		{
+			device.Instance.vkDestroySurfaceKHR( device.Instance.Instance, created, null );
+			throw;
+		}
+	}
+
+	void CloseSurface()
+	{
+		if ( surface != 0 ) device.Instance.vkDestroySurfaceKHR( device.Instance.Instance, surface, null );
+		surface = 0;
+	}
+
+	AcquireSemaphore NewAcquireSemaphore()
+	{
+		var slot = new AcquireSemaphore();
+		slot.Handle = CreateSemaphore();
+		try { slot.Fence = CreateFence(); }
+		catch
+		{
+			vk.vkDestroySemaphore( vk.Device, slot.Handle, null );
+			throw;
+		}
+		return slot;
+	}
 
 	ulong CreateFence()
 	{
@@ -214,6 +258,7 @@ public sealed unsafe class SwapChain : IDisposable
 		instance.vkGetPhysicalDeviceSurfaceFormatsKHR( device.PhysicalDevice, surface, &formatCount, null ).Check( "vkGetPhysicalDeviceSurfaceFormatsKHR" );
 		var formats = stackalloc VkSurfaceFormatKHR[(int)formatCount];
 		instance.vkGetPhysicalDeviceSurfaceFormatsKHR( device.PhysicalDevice, surface, &formatCount, formats ).Check( "vkGetPhysicalDeviceSurfaceFormatsKHR" );
+		if ( formatCount == 0 ) throw new GpuException( "The window surface exposes no swapchain image formats" );
 
 		var chosen = formats[0];
 		ReadOnlySpan<VkFormat> preferred = info.Linear ? [VkFormat.B8G8R8A8Unorm, VkFormat.R8G8B8A8Unorm] : [VkFormat.B8G8R8A8Srgb, VkFormat.R8G8B8A8Srgb];
@@ -227,6 +272,25 @@ public sealed unsafe class SwapChain : IDisposable
 					chosen = formats[i];
 					found = true;
 				}
+			}
+		}
+		if ( formatCount == 1 && chosen.format == VkFormat.Undefined ) chosen.format = preferred[0];
+
+		if ( info.RequireBlitDestination )
+		{
+			if ( (caps.supportedUsageFlags & Vulkan.Vk.ImageTransferDst) == 0 )
+				throw new GpuException( "The window surface does not support transfer destinations for swapchain images" );
+			if ( !SupportsBlitDestination( chosen.format ) )
+			{
+				found = false;
+				for ( int i = 0; i < formatCount; i++ )
+				{
+					if ( formats[i].colorSpace != chosen.colorSpace || !SupportsBlitDestination( formats[i].format ) ) continue;
+					chosen = formats[i];
+					found = true;
+					break;
+				}
+				if ( !found ) throw new GpuException( "The window surface has no swapchain format that accepts blits" );
 			}
 		}
 
@@ -276,29 +340,36 @@ public sealed unsafe class SwapChain : IDisposable
 			oldSwapchain = old,
 		};
 
+		// Passing oldSwapchain retires it even if creation fails. A retry must not pass it again.
 		ulong created;
-		using ( device.InCall( "vkCreateSwapchainKHR"u8 ) ) vk.vkCreateSwapchainKHR( vk.Device, &create, null, &created ).Check( "vkCreateSwapchainKHR" );
-		swapchain = created;
+		VkResult result;
+		using ( device.InCall( "vkCreateSwapchainKHR"u8 ) )
+			result = vk.vkCreateSwapchainKHR( vk.Device, &create, null, &created );
+		swapchain = 0;
 		if ( old != 0 ) vk.vkDestroySwapchainKHR( vk.Device, old, null );
+		device.Check( result, "vkCreateSwapchainKHR" );
+		swapchain = created;
 
 		// For device-loss reports: a remade chain starts its images again from the first
 		device.RememberEvent( "swap chain made, width:", w );
 
 		try
 		{
-			TakeImages( w, h, chosen.format );
+			TakeImages( w, h, chosen.format, usage );
 		}
 		catch
 		{
 			// Undone in reverse, the chain last: there's none until the next acquire or resize makes one again
 			for ( int i = images.Length - 1; i >= 0; i-- )
 			{
+				if ( i < presentFences.Length && presentFences[i].Handle != 0 ) vk.vkDestroyFence( vk.Device, presentFences[i].Handle, null );
 				if ( presentSemaphores[i] != 0 ) vk.vkDestroySemaphore( vk.Device, presentSemaphores[i], null );
 				if ( images[i].IsValid ) device.RemoveExternalTexture( images[i] );
 			}
 
 			images = [];
 			presentSemaphores = [];
+			presentFences = [];
 			vk.vkDestroySwapchainKHR( vk.Device, swapchain, null );
 			swapchain = 0;
 			throw;
@@ -309,9 +380,16 @@ public sealed unsafe class SwapChain : IDisposable
 
 	/// <summary>Called once each swap chain image is registered with the device, by index: for the tests to make one fail.</summary>
 	internal static Action<int> ImageTakenForTests { get; set; }
+	bool SupportsBlitDestination( VkFormat format )
+	{
+		if ( format == VkFormat.Undefined ) return false;
+		VkFormatProperties properties;
+		device.Instance.vkGetPhysicalDeviceFormatProperties( device.PhysicalDevice, format, &properties );
+		return (properties.optimalTilingFeatures & Vulkan.Vk.FormatFeatureBlitDst) != 0;
+	}
 
 	/// <summary>The new chain's images, each registered with the device as a texture, and a present semaphore for each.</summary>
-	void TakeImages( uint w, uint h, VkFormat format )
+	void TakeImages( uint w, uint h, VkFormat format, uint usage )
 	{
 		images = [];
 		presentSemaphores = [];
@@ -330,49 +408,70 @@ public sealed unsafe class SwapChain : IDisposable
 			Mips = 1,
 			Samples = 1,
 			Format = Format,
-			Usage = TextureUsage.ColorTarget | TextureUsage.CopyDestination,
+			Usage = TextureUsage.ColorTarget
+				| ((usage & Vulkan.Vk.ImageTransferDst) != 0 ? TextureUsage.CopyDestination : 0)
+				| ((usage & Vulkan.Vk.ImageTransferSrc) != 0 ? TextureUsage.CopySource : 0),
 			Name = "Swap chain",
 		};
 
 		images = new TextureHandle[imageCount];
 		presentSemaphores = new ulong[imageCount];
+		if ( device.PresentFences ) presentFences = new (ulong, bool)[imageCount];
 		for ( int i = 0; i < imageCount; i++ )
 		{
 			images[i] = device.AddExternalTexture( vkImages[i], textureInfo, format );
 			presentSemaphores[i] = CreateSemaphore();
+			if ( presentFences.Length != 0 ) presentFences[i].Handle = CreateFence();
 			device.SetName( VkObjectType.Image, vkImages[i], $"Swap chain image {i}" );
 			ImageTakenForTests?.Invoke( i );
 		}
 	}
 
+	void WaitForRetirement()
+	{
+		if ( device.LossAllowsRetirement( "retiring a swap chain" ) || swapchain == 0 ) return;
+		if ( !device.PresentFences )
+		{
+			// Without a WSI completion fence, retain the legacy device-idle fallback.
+			device.WaitIdle();
+			return;
+		}
+
+		if ( lastDraw.IsValid ) device.WaitFor( lastDraw, QueueWaitReason.Drain );
+		if ( device.LossAllowsRetirement( "retiring a swap chain" ) ) return;
+		foreach ( var (handle, pending) in presentFences )
+		{
+			if ( pending ) WaitForFence( handle, "presentation to retire" );
+		}
+	}
+
 	void Release()
 	{
-		// An image acquired and never submitted for leaves its semaphore signalled, which no acquire may use again: it's
-		// made anew (the GPU is idle here)
-		if ( Current.IsValid && acquireSlot >= 0 && acquireSemaphores[acquireSlot] is { Pending: true } signalled )
+		// A successful acquire may still be signalling its fence and semaphore even when every queue is idle.
+		if ( Current.IsValid && acquireSlot >= 0 && acquireSemaphores[acquireSlot] is { Pending: true } slot )
 		{
-			DestroyAcquireSemaphore( signalled );
-			signalled.Handle = CreateSemaphore();
-			signalled.Fence = CreateFence();
-			signalled.Armed = false;
-			signalled.Pending = false;
-			signalled.WaitedBy = default;
+			if ( !device.LossAllowsRetirement( "retiring an acquired image" ) )
+			{
+				try { WaitForImage( slot ); }
+				catch ( GpuException e ) when ( e.IsDeviceLost && !device.IsHung ) { }
+			}
+			lock ( acquireFenceLock )
+			{
+				acquireSemaphores.RemoveAt( acquireSlot );
+				DestroyAcquireSemaphore( slot );
+			}
 		}
 
 		foreach ( var image in images ) device.RemoveExternalTexture( image );
 		foreach ( var semaphore in presentSemaphores ) vk.vkDestroySemaphore( vk.Device, semaphore, null );
+		foreach ( var (handle, _) in presentFences ) vk.vkDestroyFence( vk.Device, handle, null );
+		presentFences = [];
+		lastDraw = default;
 		images = [];
 		presentSemaphores = [];
 		Current = default;
-	}
-
-	/// <summary>
-	/// The images may still be in use on a device taken as lost on a host timeout (<see cref="Device.IsHung"/>): waiting for
-	/// the GPU returns at once there, so nothing that would free them may run.
-	/// </summary>
-	void ThrowIfHung( string call )
-	{
-		if ( device.IsHung ) throw new GpuException( call, VkResult.ErrorDeviceLost );
+		acquireSlot = -1;
+		unqueuedImage = -1;
 	}
 
 	/// <summary>
@@ -380,11 +479,41 @@ public sealed unsafe class SwapChain : IDisposable
 	/// </summary>
 	public void Resize( int width, int height )
 	{
-		ThrowIfHung( "Resize" );
+		device.ThrowIfLost( "Resize" );
 		FinishPresent();
-		device.WaitIdle();
+		if ( !surfaceLost && images.Length == 0 && surface != 0 )
+		{
+			VkSurfaceCapabilitiesKHR caps;
+			var result = device.Instance.vkGetPhysicalDeviceSurfaceCapabilitiesKHR( device.PhysicalDevice, surface, &caps );
+			if ( result == VkResult.Success && (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) )
+			{
+				Width = (int)caps.currentExtent.width;
+				Height = (int)caps.currentExtent.height;
+				return;
+			}
+			if ( result == VkResult.ErrorSurfaceLost ) surfaceLost = true;
+		}
+		if ( !surfaceLost && !outOfDate && unqueuedImage < 0 && images.Length != 0 && Width == width && Height == height ) return;
+		WaitForRetirement();
+		device.ThrowIfLost( "Resize" );
 		Release();
-		Create( width, height );
+		if ( surfaceLost )
+		{
+			if ( swapchain != 0 ) vk.vkDestroySwapchainKHR( vk.Device, swapchain, null );
+			swapchain = 0;
+			CloseSurface();
+		}
+
+		try
+		{
+			if ( surface == 0 ) OpenSurface();
+			surfaceLost = false;
+			Create( width, height );
+		}
+		catch ( GpuException e ) when ( e.Result == (int)VkResult.ErrorSurfaceLost )
+		{
+			surfaceLost = true;
+		}
 	}
 
 	/// <summary>
@@ -396,6 +525,7 @@ public sealed unsafe class SwapChain : IDisposable
 		if ( Current.IsValid ) throw new InvalidOperationException( "An image is acquired" );
 		if ( info.PresentMode == mode ) return;
 		info.PresentMode = mode;
+		outOfDate = true;
 		Resize( Width, Height );
 	}
 
@@ -413,7 +543,7 @@ public sealed unsafe class SwapChain : IDisposable
 
 		for ( int attempt = 0; attempt < 2; attempt++ )
 		{
-			if ( outOfDate || swapchain == 0 || images.Length == 0 ) Resize( Width, Height );
+			if ( surfaceLost || outOfDate || unqueuedImage >= 0 || swapchain == 0 || images.Length == 0 ) Resize( Width, Height );
 			if ( images.Length == 0 ) return false;
 
 			device.ThrowIfLost( "vkAcquireNextImageKHR" );
@@ -424,8 +554,13 @@ public sealed unsafe class SwapChain : IDisposable
 				// Signalled already (what waited for its semaphore is done): seen so before it's reset
 				WaitForImage( slot );
 				var fence = slot.Fence;
-				device.Check( vk.vkResetFences( vk.Device, 1, &fence ), "vkResetFences" );
-				slot.Armed = false;
+				VkResult reset;
+				lock ( acquireFenceLock )
+				{
+					reset = vk.vkResetFences( vk.Device, 1, &fence );
+					if ( reset == VkResult.Success ) slot.Armed = false;
+				}
+				device.Check( reset, "vkResetFences" );
 			}
 
 			uint index;
@@ -437,13 +572,22 @@ public sealed unsafe class SwapChain : IDisposable
 				continue;
 			}
 
+			if ( result == VkResult.ErrorSurfaceLost )
+			{
+				surfaceLost = true;
+				continue;
+			}
+
 			if ( result == VkResult.Suboptimal ) outOfDate = true;
 			else device.Check( result, "vkAcquireNextImageKHR" );
 
-			slot.Pending = true;
-			slot.Armed = true;
-			slot.Image = index;
-			slot.AcquiredTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+			lock ( acquireFenceLock )
+			{
+				slot.Pending = true;
+				slot.Armed = true;
+				slot.Image = index;
+				slot.AcquiredTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+			}
 			imageIndex = index;
 			Current = image = images[index];
 			SubmitsForImage = 0;
@@ -460,9 +604,10 @@ public sealed unsafe class SwapChain : IDisposable
 	public void Present()
 	{
 		if ( !Current.IsValid ) throw new InvalidOperationException( "No image was acquired" );
+		device.ThrowIfLost( "vkQueuePresentKHR" );
 
 		// Nothing was submitted for the image: consume the acquire semaphore and signal the present semaphore by clearing it.
-		if ( SubmitsForImage == 0 && !device.IsLost )
+		if ( SubmitsForImage == 0 )
 		{
 			PresentsWithoutSubmit++;
 			device.RememberEvent( "present without a submission for the image:", (int)imageIndex );
@@ -485,6 +630,7 @@ public sealed unsafe class SwapChain : IDisposable
 
 		// The submission the present waits for: the frame's own, or the empty one above
 		var drawn = acquireSemaphores[acquireSlot].WaitedBy;
+		device.ThrowIfLost( "vkQueuePresentKHR" );
 		if ( PresentOnThread )
 		{
 			PresentLater( imageIndex, drawn );
@@ -492,8 +638,12 @@ public sealed unsafe class SwapChain : IDisposable
 			return;
 		}
 
-		PresentNow( imageIndex, drawn );
-		Current = default;
+		bool enqueued = false;
+		try { PresentNow( imageIndex, drawn, out enqueued ); }
+		finally
+		{
+			if ( enqueued ) Current = default;
+		}
 	}
 
 	/// <summary>
@@ -525,21 +675,23 @@ public sealed unsafe class SwapChain : IDisposable
 	SyncPoint presentDrawn;
 	bool presentStopping;
 	Exception presentError;
+	int unqueuedImage = -1;
 
 	void PresentLater( uint index, SyncPoint drawn )
 	{
 		lock ( presentGate )
 		{
 			while ( presentWaiting >= 0 ) System.Threading.Monitor.Wait( presentGate );
+			if ( presentThread is null )
+			{
+				presentStopping = false;
+				var thread = new System.Threading.Thread( PresentLoop ) { IsBackground = true, Name = "Borealis.Gpu present", Priority = System.Threading.ThreadPriority.AboveNormal };
+				thread.Start();
+				presentThread = thread;
+			}
 			presentWaiting = (int)index;
 			presentDrawn = drawn;
 			System.Threading.Monitor.PulseAll( presentGate );
-		}
-
-		if ( presentThread is null )
-		{
-			presentThread = new System.Threading.Thread( PresentLoop ) { IsBackground = true, Name = "Borealis.Gpu present", Priority = System.Threading.ThreadPriority.AboveNormal };
-			presentThread.Start();
 		}
 	}
 
@@ -558,9 +710,10 @@ public sealed unsafe class SwapChain : IDisposable
 			}
 
 			Exception failed = null;
+			bool enqueued = false;
 			try
 			{
-				PresentNow( (uint)index, drawn );
+				PresentNow( (uint)index, drawn, out enqueued );
 			}
 			catch ( Exception e )
 			{
@@ -571,6 +724,8 @@ public sealed unsafe class SwapChain : IDisposable
 			{
 				// The first failure is the one thrown: a later one is most often what the first left behind
 				presentError ??= failed;
+				// Rejected before enqueue: the image and its semaphore still belong to this chain.
+				if ( !enqueued ) unqueuedImage = index;
 				presentWaiting = -1;
 				System.Threading.Monitor.PulseAll( presentGate );
 			}
@@ -593,35 +748,42 @@ public sealed unsafe class SwapChain : IDisposable
 	}
 
 	/// <summary>
-	/// Whether the driver's present waits on the CPU for the image's submission to finish: a present the window system takes
-	/// from the CPU (an X server without DRI3, Xvfb) can only start once the image is drawn, and NVIDIA's driver waits for it
-	/// by polling the clock, a core busy for the whole GPU frame. Seen as the submission not done before the call and done
-	/// when it returns, <see cref="PresentWaitsAfter"/> presents in a row; the present then waits for the submission itself
-	/// first, asleep in <c>vkWaitSemaphores</c>, and the driver's wait finds it done. That costs nothing the frame had: the
-	/// call already returned only once the GPU was done. Every <see cref="PresentWaitProbe"/>th present goes without the wait
-	/// to see whether the driver still waits (the window moved to a display that presents on the GPU).
+	/// Wait for drawing on the CPU before enqueueing each present. Opt in on a window system known to poll for rendering
+	/// in the driver (for example X11 without DRI3); compositor and GPU completion timing cannot identify that reliably.
+	/// <c>BOREALIS_PRESENT_WAIT=1</c> enables it by default.
 	/// </summary>
-	internal bool PresentWaitsForGpu { get; private set; }
+	public bool WaitsForDrawing { get; set; } = Environment.GetEnvironmentVariable( "BOREALIS_PRESENT_WAIT" ) == "1";
 
-	internal const int PresentWaitsAfter = 8;
-	internal const int PresentWaitProbe = 256;
-	const long PresentWaitMinTicks = System.TimeSpan.TicksPerMillisecond / 4;
-	int presentWaitStreak;
-	int presentsSinceProbe;
+	long presentLockWaitTicks;
 
-	void PresentNow( uint imageIndex, SyncPoint drawn )
+	/// <summary>Stopwatch ticks spent acquiring the native presentation queue lock, excluding time in the driver.</summary>
+	public long PresentLockWaitTicks => Interlocked.Read( ref presentLockWaitTicks );
+
+	void PresentNow( uint imageIndex, SyncPoint drawn, out bool enqueued )
 	{
-		var waitFirst = PresentWaitsForGpu && drawn.IsValid && ++presentsSinceProbe < PresentWaitProbe;
-		if ( !waitFirst ) presentsSinceProbe = 0;
-		if ( waitFirst ) device.WaitFor( drawn, QueueWaitReason.Present );
-		var drawnBefore = !drawn.IsValid || waitFirst || device.IsComplete( drawn );
+		enqueued = false;
+		if ( WaitsForDrawing && drawn.IsValid ) device.WaitFor( drawn, QueueWaitReason.Present );
+		var fence = 0ul;
+		if ( presentFences.Length != 0 )
+		{
+			ref var entry = ref presentFences[imageIndex];
+			fence = entry.Handle;
+			if ( entry.Pending )
+			{
+				WaitForFence( fence, "presentation to retire" );
+				device.Check( vk.vkResetFences( vk.Device, 1, &fence ), "vkResetFences (present)" );
+				entry.Pending = false;
+			}
+		}
 
 		var semaphore = presentSemaphores[imageIndex];
 		var chain = swapchain;
 		var index = imageIndex;
+		var fenceInfo = new VkSwapchainPresentFenceInfo { sType = VkStructureType.SwapchainPresentFenceInfo, swapchainCount = 1, pFences = &fence };
 		var present = new VkPresentInfoKHR
 		{
 			sType = VkStructureType.PresentInfoKhr,
+			pNext = fence != 0 ? &fenceInfo : null,
 			waitSemaphoreCount = 1,
 			pWaitSemaphores = &semaphore,
 			swapchainCount = 1,
@@ -629,31 +791,26 @@ public sealed unsafe class SwapChain : IDisposable
 			pImageIndices = &index,
 		};
 
-		var queue = device.QueueFor( QueueType.Graphics );
 		VkResult result;
-		using ( device.Enter( "vkQueuePresentKHR" ) )
-		{
-			var presentStart = System.Diagnostics.Stopwatch.GetTimestamp();
-			using ( device.InCall( "vkQueuePresentKHR"u8 ) ) lock ( queue.HandleLock ) result = vk.vkQueuePresentKHR( queue.Handle, &present );
-			var presentEnd = System.Diagnostics.Stopwatch.GetTimestamp();
-			if ( Memory.AllocationTrace.Enabled ) Memory.AllocationTrace.Note( false, 0, -1, Memory.AllocationTrace.Present, 0, presentStart, presentEnd - presentStart );
-
-			// The image wasn't drawn yet when the present was queued: whether the call waited for it decides the next presents
-			if ( !drawnBefore ) NotePresentWait( device.IsComplete( drawn ) && System.Diagnostics.Stopwatch.GetElapsedTime( presentStart, presentEnd ).Ticks >= PresentWaitMinTicks );
-		}
+		long presentStart, presentEnd;
+		var lockStart = System.Diagnostics.Stopwatch.GetTimestamp();
+		using ( device.InCall( "vkQueuePresentKHR"u8 ) )
+			lock ( presentLane.Gate )
+			{
+				Interlocked.Add( ref presentLockWaitTicks, System.Diagnostics.Stopwatch.GetTimestamp() - lockStart );
+				device.ThrowIfLost( "vkQueuePresentKHR" );
+				presentStart = System.Diagnostics.Stopwatch.GetTimestamp();
+				result = vk.vkQueuePresentKHR( presentLane.Handle, &present );
+				presentEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+			}
+		enqueued = result is VkResult.Success or VkResult.Suboptimal or VkResult.ErrorOutOfDate or VkResult.ErrorSurfaceLost;
+		if ( fence != 0 && enqueued ) presentFences[imageIndex].Pending = true;
+		if ( Memory.AllocationTrace.Enabled ) Memory.AllocationTrace.Note( false, 0, -1, Memory.AllocationTrace.Present, 0, presentStart, presentEnd - presentStart );
 
 		device.RememberEvent( "presented image, result*16+image:", (int)result * 16 + index );
 		if ( result is VkResult.ErrorOutOfDate or VkResult.Suboptimal ) outOfDate = true;
+		else if ( result == VkResult.ErrorSurfaceLost ) surfaceLost = true;
 		else device.Check( result, "vkQueuePresentKHR" );
-	}
-
-	void NotePresentWait( bool waited )
-	{
-		presentWaitStreak = waited ? presentWaitStreak + 1 : 0;
-		var waits = presentWaitStreak >= PresentWaitsAfter || (PresentWaitsForGpu && waited);
-		if ( waits == PresentWaitsForGpu ) return;
-		PresentWaitsForGpu = waits;
-		device.RememberEvent( "present waits for the GPU first:", waits ? 1 : 0 );
 	}
 
 	/// <summary>
@@ -674,7 +831,7 @@ public sealed unsafe class SwapChain : IDisposable
 			if ( waited >= device.HangSeconds )
 			{
 				device.MarkLost( $"No swap chain image came back in {waited:F0} s", call: "host_timeout", result: $"no image in {waited:F0} s (vkAcquireNextImageKHR)" );
-				return VkResult.ErrorDeviceLost;
+				device.ThrowIfLost( "vkAcquireNextImageKHR" );
 			}
 		}
 	}
@@ -707,13 +864,14 @@ public sealed unsafe class SwapChain : IDisposable
 	/// Wait in slices for an acquired image's fence: taken as lost after <see cref="Device.HangSeconds"/>, as an image that
 	/// never comes back.
 	/// </summary>
-	void WaitForImage( AcquireSemaphore slot )
+	void WaitForImage( AcquireSemaphore slot ) => WaitForFence( slot.Fence, "an acquired image to be given back" );
+
+	void WaitForFence( ulong fence, string operation )
 	{
 		var start = System.Diagnostics.Stopwatch.GetTimestamp();
-		var fence = slot.Fence;
-		using var _ = device.Enter( "waiting for an acquired image" );
 		while ( true )
 		{
+			device.ThrowIfLost( "vkWaitForFences" );
 			var result = vk.vkWaitForFences( vk.Device, 1, &fence, 1, 100_000_000 );
 			if ( result == VkResult.Success ) return;
 			if ( result != VkResult.Timeout )
@@ -725,24 +883,25 @@ public sealed unsafe class SwapChain : IDisposable
 			var waited = System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalSeconds;
 			if ( waited >= device.HangSeconds )
 			{
-				device.MarkLost( $"An acquired swap chain image wasn't given back in {waited:F0} s" );
-				return;
+				device.MarkLost( $"Waited {waited:F0} s for {operation}", call: "host_timeout", result: "vkWaitForFences timed out" );
+				device.ThrowIfLost( "vkWaitForFences" );
 			}
 		}
 	}
 
 	/// <summary>
 	/// For the hang watch: each acquired image the GPU hasn't finished waiting for, and whether the window system has given
-	/// it back (its fence). Read from another thread; a list changing meanwhile gives up quietly.
+	/// it back. The fence cannot be reset or freed while being inspected.
 	/// </summary>
 	internal string DescribeAcquires()
 	{
+		if ( !Monitor.TryEnter( acquireFenceLock ) ) return "";
 		try
 		{
 			var text = new System.Text.StringBuilder();
-			foreach ( var slot in acquireSemaphores.ToArray() )
+			foreach ( var slot in acquireSemaphores )
 			{
-				if ( !slot.Armed || (!slot.Pending && (!slot.WaitedBy.IsValid || device.IsComplete( slot.WaitedBy ))) ) continue;
+				if ( !slot.Armed || !slot.Pending && device.QueueFor( slot.WaitedBy.Queue ).CompletedSeen >= slot.WaitedBy.Value ) continue;
 				var status = vk.vkGetFenceStatus( vk.Device, slot.Fence );
 				var given = status == VkResult.Success ? "given back" : status == VkResult.NotReady ? "NOT given back" : status.ToString();
 				var waiting = slot.Pending ? "not submitted for yet" : $"waited for by {slot.WaitedBy.Queue} {slot.WaitedBy.Value}";
@@ -751,10 +910,7 @@ public sealed unsafe class SwapChain : IDisposable
 
 			return text.ToString();
 		}
-		catch ( Exception e ) when ( e is ArgumentException or InvalidOperationException )
-		{
-			return "";
-		}
+		finally { Monitor.Exit( acquireFenceLock ); }
 	}
 
 	/// <summary>
@@ -763,7 +919,6 @@ public sealed unsafe class SwapChain : IDisposable
 	public void Dispose()
 	{
 		if ( disposed ) return;
-		disposed = true;
 
 		// The present thread stops once its last present is queued; what it met no longer matters
 		if ( presentThread is not null )
@@ -779,12 +934,19 @@ public sealed unsafe class SwapChain : IDisposable
 			presentThread = null;
 		}
 
-		device.WaitIdle();
+		try { WaitForRetirement(); }
+		catch ( GpuException e ) when ( e.IsDeviceLost && !device.IsHung ) { }
 		Release();
-		foreach ( var semaphore in acquireSemaphores ) DestroyAcquireSemaphore( semaphore );
-		if ( swapchain != 0 ) vk.vkDestroySwapchainKHR( vk.Device, swapchain, null );
-		device.Instance.vkDestroySurfaceKHR( device.Instance.Instance, surface, null );
 		device.Unregister( this );
+		lock ( acquireFenceLock )
+		{
+			foreach ( var semaphore in acquireSemaphores ) DestroyAcquireSemaphore( semaphore );
+			acquireSemaphores.Clear();
+		}
+		if ( swapchain != 0 ) vk.vkDestroySwapchainKHR( vk.Device, swapchain, null );
+		CloseSurface();
+		device.ReleasePresentLane( presentLane );
+		disposed = true;
 	}
 }
 

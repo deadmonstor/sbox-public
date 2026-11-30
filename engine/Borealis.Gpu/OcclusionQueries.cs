@@ -49,15 +49,18 @@ public sealed unsafe class OcclusionQueries : IDisposable
 	/// <summary>Destroy the pool once the GPU is done with the work recorded so far, as resources are.</summary>
 	public void Dispose()
 	{
-		if ( Pool == 0 ) return;
-		var pool = Pool;
-		Pool = 0;
-		device.DestroyQueryPool( pool );
+		lock ( device.QueryPoolLock )
+		{
+			if ( Pool == 0 ) return;
+			var pool = Pool;
+			Pool = 0;
+			device.DestroyQueryPool( pool, this );
+		}
 	}
 }
 
 public sealed partial class Device
 {
 	/// <summary>Make a pool of <paramref name="count"/> occlusion queries.</summary>
-	public OcclusionQueries CreateOcclusionQueries( int count ) => KeepQueries( new OcclusionQueries( this, count ) );
+	public OcclusionQueries CreateOcclusionQueries( int count ) => KeepQueries( count, static ( device, count ) => new OcclusionQueries( device, count ) );
 }

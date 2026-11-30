@@ -17,6 +17,9 @@ public sealed partial class Device
 	/// </summary>
 	static bool UnrollsCountedDraws( uint driverId ) => OperatingSystem.IsMacOS() && driverId == MesaKosmicKrisp;
 
+	/// <summary>The largest indirect draw count the selected adapter supports in one Vulkan command.</summary>
+	public uint MaxDrawIndirectCount => Limits.maxDrawIndirectCount;
+
 	/// <summary>The counts in <see cref="IndirectCounts"/>: 0 to this less one.</summary>
 	internal const int IndirectCountWords = 1 << 16;
 

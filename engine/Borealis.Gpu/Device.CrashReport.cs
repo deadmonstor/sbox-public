@@ -47,12 +47,8 @@ public sealed unsafe partial class Device
 	/// <summary>Where the device's crash diagnostics go (<see cref="DeviceOptions.CrashReporter"/>), or null.</summary>
 	public ICrashReporter CrashReporter => crashReporter;
 
-	// The call that saw the loss and what it returned, and the queue it was on, for the report's first lines and its tags
-	string lostCall;
-	string lostResult;
-	QueueType lostQueue;
-	ulong lostFrame;
 	int lossReported;
+	bool lossSending;
 	GpuCrashReport lossReport;
 
 	/// <summary>A lost device's report is in the crash reports at most once, however many times it's asked for.</summary>
@@ -79,10 +75,10 @@ public sealed unsafe partial class Device
 		/// <summary>Everything submitted completed: not a loss in our GPU work.</summary>
 		AllWorkDone,
 
-		/// <summary>Work was submitted but the GPU started none of it.</summary>
+		/// <summary>No retained incomplete submission has a marker showing progress.</summary>
 		StoppedDead,
 
-		/// <summary>The GPU was part way through the work listed.</summary>
+		/// <summary>Some retained incomplete submissions have a marker showing progress.</summary>
 		StalledInWork,
 	}
 
@@ -97,46 +93,94 @@ public sealed unsafe partial class Device
 	/// </summary>
 	public GpuCrashReport ReportLoss( Func<string, string> shaderSource = null )
 	{
-		if ( !IsLost ) return null;
+		var loss = Volatile.Read( ref lossDetails );
+		if ( loss is null ) return null;
 		lock ( lostLock )
 		{
-			lossReport ??= BuildCrashReport();
-			if ( Interlocked.Exchange( ref lossReported, 1 ) == 0 ) SendCrashReport( lossReport, shaderSource );
+			if ( lossReport is null )
+			{
+				lossReport = BaseCrashReport( loss );
+				try { lossReport = BuildCrashReport( loss ); }
+				catch ( Exception e ) { NoteReportFailure( "GPU crash diagnostics unavailable", e ); }
+			}
+			if ( !LossReported && !lossSending && crashReporter is not null )
+			{
+				lossSending = true;
+				try
+				{
+					SendCrashReport( lossReport, shaderSource, loss.Result );
+					Volatile.Write( ref lossReported, 1 );
+				}
+				catch ( Exception e ) { NoteReportFailure( "GPU crash reporter failed", e ); }
+				finally { lossSending = false; }
+			}
 			return lossReport;
 		}
 	}
 
 	readonly object lostLock = new();
 
-	void SendCrashReport( GpuCrashReport report, Func<string, string> shaderSource )
+	static void NoteReportFailure( string message, Exception error )
+	{
+		// Trace listeners are external callbacks too.
+		try { Trace.TraceError( "{0}: {1}", message, error ); }
+		catch ( Exception ) { }
+	}
+
+	GpuCrashReport BaseCrashReport( LossDetails loss )
+	{
+		const string conclusion = "CONCLUSION: GPU device lost; detailed diagnostics unavailable.";
+		return new()
+		{
+			Conclusion = conclusion,
+			Diagnostics = $"{conclusion}\nFailing call: {loss.Call ?? "(unknown)"} -> {loss.Result ?? "(unknown)"}\nFrame: {loss.Frame}, queue: {loss.Queue}\nAdapter: {Adapter.Name}, driver {Adapter.DriverVersion}\n",
+			Summary = new( FailingCall( loss ), "unavailable", null, false, false ),
+		};
+	}
+
+	static string FailingCall( LossDetails loss )
+	{
+		var call = loss.Call ?? "unknown";
+		var cut = call.AsSpan().IndexOfAny( '(', ' ' );
+		return cut > 0 ? call[..cut] : call;
+	}
+
+	void SendCrashReport( GpuCrashReport report, Func<string, string> shaderSource, string result )
 	{
 		if ( crashReporter is not { } reporter ) return;
 		var summary = report.Summary;
 
-		reporter.Breadcrumb( "gpu_crash", report.Diagnostics );
-
-		// Every device loss otherwise lands in one issue, so group by what the diagnostics actually found
+		// Optional metadata must not stop the report from reaching Send.
 		var fault = string.IsNullOrEmpty( summary.FaultType ) ? "unavailable" : summary.FaultType;
-		var shader = string.IsNullOrEmpty( summary.Shader ) ? null : summary.Shader;
-		reporter.SetTag( "gpu_crash_call", summary.FailingCall );
-		reporter.SetTag( "gpu_crash_fault", fault );
-		reporter.SetTag( "gpu_crash_shader", shader );
-		if ( shader is not null ) reporter.SetTag( "gpu_crash_shader_source", shaderSource?.Invoke( shader ) );
-		reporter.SetTag( "gpu_vram_over_budget", summary.VramOverBudget ? "yes" : summary.VramNearBudget ? "near" : "no" );
+		try
+		{
+			reporter.Breadcrumb( "gpu_crash", report.Diagnostics );
+			var shader = string.IsNullOrEmpty( summary.Shader ) ? null : summary.Shader;
+			reporter.SetTag( "gpu_crash_call", summary.FailingCall );
+			reporter.SetTag( "gpu_crash_fault", fault );
+			reporter.SetTag( "gpu_crash_shader", shader );
+			if ( shader is not null && shaderSource is not null )
+			{
+				string source = null;
+				try { source = shaderSource( shader ); }
+				catch ( Exception e ) { NoteReportFailure( "GPU crash shader source lookup failed", e ); }
+				reporter.SetTag( "gpu_crash_shader_source", source );
+			}
+			reporter.SetTag( "gpu_vram_over_budget", summary.VramOverBudget ? "yes" : summary.VramNearBudget ? "near" : "no" );
+			reporter.SetTag( "gpu_bindless_ring_lapped", "no" );
+			reporter.SetTag( "gpu_bindless_ring_depth", "1" );
 
-		// One update-after-bind set that's never copied, so it can't lap the GPU as native's ring of copies could
-		reporter.SetTag( "gpu_bindless_ring_lapped", "no" );
-		reporter.SetTag( "gpu_bindless_ring_depth", "1" );
+			if ( summary.VramOverBudget ) reporter.SetFingerprint( "gpu_crash", "vram_over_budget" );
+			else if ( shader is not null ) reporter.SetFingerprint( "gpu_crash", fault, shader );
+			else reporter.SetFingerprint( "gpu_crash", fault, summary.FailingCall );
+		}
+		catch ( Exception e ) { NoteReportFailure( "GPU crash metadata could not be attached", e ); }
 
-		if ( summary.VramOverBudget ) reporter.SetFingerprint( "gpu_crash", "vram_over_budget" );
-		else if ( shader is not null ) reporter.SetFingerprint( "gpu_crash", fault, shader );
-		else reporter.SetFingerprint( "gpu_crash", fault, summary.FailingCall );
-
-		reporter.Send( $"GPU crash: {summary.FailingCall} -> {lostResult ?? "unknown"} ({fault})" );
+		reporter.Send( $"GPU crash: {summary.FailingCall} -> {result ?? "unknown"} ({fault})" );
 	}
 
 	/// <summary>Everything the device knows about its loss, in native's report's order. Reads only host memory and instance-level queries.</summary>
-	GpuCrashReport BuildCrashReport()
+	GpuCrashReport BuildCrashReport( LossDetails loss )
 	{
 		var text = new StringBuilder();
 		var hadFaultAddress = false;
@@ -145,11 +189,9 @@ public sealed unsafe partial class Device
 		text.Append( "GPU CRASH DIAGNOSTICS:\n" );
 
 		// The recorded call carries its argument list, the tag only wants the function name
-		var call = lostCall ?? "unknown";
-		var cut = call.IndexOfAny( ['(', ' '] );
-		var failingCall = cut > 0 ? call[..cut] : call;
-		text.Append( $"Failing call: {(lostCall ?? "(unknown)")} -> {lostResult ?? "(unknown)"}\n" );
-		text.Append( $"Frame: {lostFrame}, queue: {(lostQueue == QueueType.Compute ? "compute" : "graphics")}\n" );
+		var failingCall = FailingCall( loss );
+		text.Append( $"Failing call: {(loss.Call ?? "(unknown)")} -> {loss.Result ?? "(unknown)"}\n" );
+		text.Append( $"Frame: {loss.Frame}, queue: {(loss.Queue == QueueType.Compute ? "compute" : "graphics")}\n" );
 
 		var (over, near) = AppendDeviceContext( text );
 		text.Append( $"Diagnostics: device_fault={YesNo( faultReports )} breadcrumbs={YesNo( MarkerWords )} address_binding={YesNo( AddressReports || bufferAddresses )} nv_checkpoints={YesNo( Checkpoints )} aftermath={YesNo( aftermath is not null )}\n" );
@@ -161,18 +203,20 @@ public sealed unsafe partial class Device
 
 		// Aftermath's dump comes on a driver thread some time after the loss is seen, so the report waits for it or it never names a shader
 		string shader = null;
-		if ( aftermath is { } nv )
+		if ( aftermath is { } nv && lostReturned )
 		{
-			nv.WaitForCrashDump();
-			var blamed = nv.CrashShaderNames();
-			if ( blamed.Count > 0 )
+			var dump = nv.ReadCrashDump();
+			var blamed = dump.Shaders;
+			if ( blamed.Length > 0 )
 			{
 				shader = blamed[0];
 				text.Append( "Potentially faulting shaders:\n" );
-				for ( int i = 0; i < blamed.Count; i++ ) text.Append( $"  [{i}] {blamed[i]}\n" );
+				for ( int i = 0; i < blamed.Length; i++ ) text.Append( $"  [{i}] {blamed[i]}\n" );
 			}
 
-			foreach ( var written in nv.WrittenDumps() ) text.Append( $"Aftermath GPU crash dump: {written}\n" );
+			if ( dump.DirectoryEntry is not null ) text.Append( $"Aftermath GPU crash dump: {dump.DirectoryEntry}\n" );
+			if ( dump.Json is not null ) text.Append( $"Aftermath GPU crash diagnostics: {dump.Json}\n" );
+			if ( dump.Problem is not null ) text.Append( $"Aftermath: {dump.Problem}\n" );
 		}
 
 		// State what the evidence adds up to. An empty fault section plus an empty breadcrumb section is a real finding,
@@ -190,20 +234,18 @@ public sealed unsafe partial class Device
 		}
 		else if ( outcome == BreadcrumbOutcome.StoppedDead )
 		{
-			conclusion.Append( "the GPU started none of the work it was given, so it died between the newest\n"
-				+ "completion and the first QUEUED entry. Look at the recent completions rather than the\n"
-				+ "QUEUED list - a corrupting operation can take the GPU down some time after it ran.\n" );
+			conclusion.Append( "none of the unfinished submissions in the retained breadcrumbs show progress.\n"
+				+ "This does not establish when the GPU stopped or identify a cause.\n" );
 		}
 		else if ( outcome == BreadcrumbOutcome.StalledInWork )
 		{
-			conclusion.Append( "no memory fault, but the GPU was part way through the work marked REACHED\n"
-				+ "and never finished it - that is where it hung.\n" );
+			conclusion.Append( "some retained submissions show progress but no recorded completion.\n"
+				+ "The last recorded markers show where work was observed, not where the fault occurred.\n" );
 		}
 		else if ( outcome == BreadcrumbOutcome.AllWorkDone )
 		{
-			conclusion.Append( "no memory fault and no incomplete GPU work: everything submitted finished.\n"
-				+ "The device loss did not originate in our GPU work, so look at the presentation path\n"
-				+ "(swapchain, display mode, full screen transitions) or an external GPU reset/TDR.\n" );
+			conclusion.Append( "no memory fault, and no unfinished work among the retained submitted breadcrumbs.\n"
+				+ "That does not distinguish earlier GPU work from a presentation failure or an external reset/TDR.\n" );
 		}
 		else
 		{
@@ -223,7 +265,7 @@ public sealed unsafe partial class Device
 		AppendRecentTextureUploads( text );
 
 		// Borealis.Gpu's own record: the reason, its fault description, memory, each queue's timeline and the last submissions
-		text.Append( $"[borealis_gpu] {LostReport}\n" );
+		text.Append( $"[borealis_gpu] {LostReport ?? "detailed loss summary was not available yet"}\n" );
 
 		return new GpuCrashReport
 		{
@@ -313,10 +355,10 @@ public sealed unsafe partial class Device
 
 		foreach ( var (description, code, data) in fault.Vendors ) text.Append( $"  Vendor: {description} (code:0x{code:X16} data:0x{data:X16})\n" );
 
-		if ( fault.Binary is { Length: > 0 } binary )
+		if ( fault.BinaryLength > 0 )
 		{
-			var path = WriteDump( "gpu_crash_dumps", "device_fault", ".bin", binary );
-			text.Append( path is not null ? $"  Vendor binary: {binary.Length} bytes written to {path}\n" : $"  Vendor binary: {binary.Length} bytes (failed to write to disk)\n" );
+			var path = WriteDump( "gpu_crash_dumps", "device_fault", ".bin", fault.Binary.AsSpan( 0, fault.BinaryLength ) );
+			text.Append( path is not null ? $"  Vendor binary: {fault.BinaryLength} bytes written to {path}\n" : $"  Vendor binary: {fault.BinaryLength} bytes (failed to write to disk)\n" );
 		}
 
 		return faultType;
@@ -342,6 +384,7 @@ public sealed unsafe partial class Device
 		public (int Type, ulong Address, ulong Precision)[] Addresses = [];
 		public (string Description, ulong Code, ulong Data)[] Vendors = [];
 		public byte[] Binary;
+		public int BinaryLength;
 	}
 
 	FaultReport faultReport;
@@ -354,9 +397,6 @@ public sealed unsafe partial class Device
 	{
 		if ( faultReport is { } read ) return read;
 
-		// One that signalled everything pending has lost the device without saying so yet: waiting for the device then
-		// returns at once and says it
-		if ( driverLost && !lostReturned && Vk.vkDeviceWaitIdle( Vk.Device ) == VkResult.ErrorDeviceLost ) lostReturned = true;
 		if ( !lostReturned ) return null;
 
 		var report = new FaultReport();
@@ -368,9 +408,13 @@ public sealed unsafe partial class Device
 			return faultReport = report;
 		}
 
+		const uint MaxEntries = 4096;
+		const ulong MaxBinaryBytes = 16 * 1024 * 1024;
+		counts.addressInfoCount = Math.Min( counts.addressInfoCount, MaxEntries );
+		counts.vendorInfoCount = Math.Min( counts.vendorInfoCount, MaxEntries );
+		counts.vendorBinarySize = faultVendorBinary ? Math.Min( counts.vendorBinarySize, MaxBinaryBytes ) : 0;
 		var addresses = new VkDeviceFaultAddressInfoEXT[Math.Max( counts.addressInfoCount, 1u )];
 		var vendors = new VkDeviceFaultVendorInfoEXT[Math.Max( counts.vendorInfoCount, 1u )];
-		if ( !faultVendorBinary ) counts.vendorBinarySize = 0;
 		var binary = new byte[Math.Max( counts.vendorBinarySize, 1ul )];
 		var info = new VkDeviceFaultInfoEXT { sType = VkStructureType.DeviceFaultInfoExt };
 		fixed ( VkDeviceFaultAddressInfoEXT* a = addresses )
@@ -389,6 +433,10 @@ public sealed unsafe partial class Device
 			return faultReport = report;
 		}
 
+		counts.addressInfoCount = Math.Min( counts.addressInfoCount, (uint)addresses.Length );
+		counts.vendorInfoCount = Math.Min( counts.vendorInfoCount, (uint)vendors.Length );
+		counts.vendorBinarySize = Math.Min( counts.vendorBinarySize, (ulong)binary.Length );
+
 		report.Description = Marshal.PtrToStringUTF8( (nint)info.description ) ?? "";
 		report.Addresses = new (int, ulong, ulong)[counts.addressInfoCount];
 		for ( int i = 0; i < counts.addressInfoCount; i++ ) report.Addresses[i] = (addresses[i].addressType, addresses[i].reportedAddress, addresses[i].addressPrecision);
@@ -399,7 +447,8 @@ public sealed unsafe partial class Device
 				report.Vendors[i] = (Marshal.PtrToStringUTF8( (nint)v->description ) ?? "", v->vendorFaultCode, v->vendorFaultData);
 		}
 
-		if ( counts.vendorBinarySize > 0 ) report.Binary = binary.AsSpan( 0, (int)counts.vendorBinarySize ).ToArray();
+		report.Binary = binary;
+		report.BinaryLength = (int)counts.vendorBinarySize;
 		return faultReport = report;
 	}
 
@@ -487,46 +536,63 @@ public sealed unsafe partial class Device
 			return BreadcrumbOutcome.Unknown;
 		}
 
-		var oldest = Math.Max( highest - MarkerSlots + 1, 1 );
+		var retained = new List<long>( MarkerSlots );
+		foreach ( var trail in markerTrails )
+		{
+			var id = Volatile.Read( ref trail.Id );
+			if ( id != 0 ) retained.Add( id );
+		}
+		retained.Sort();
 		var completed = new List<(long Id, string Name)>[2] { new(), new() };
 		var submittedOn = new bool[2];
-		int reachedCount = 0, stalledCount = 0, neverSubmitted = 0;
+		int reachedCount = 0, stalledCount = 0, held = 0, neverSubmitted = 0;
 		var outstanding = new StringBuilder();
-		var outstandingSlots = new List<int>();
+		var outstandingShaders = new List<(string Name, string Pipelines)>();
 
-		for ( var id = oldest; id <= highest; id++ )
+		foreach ( var id in retained )
 		{
 			var slot = (int)(id % MarkerSlots);
 			var trail = markerTrails[slot];
 			if ( Volatile.Read( ref trail.Id ) != id ) continue;
-			if ( !Volatile.Read( ref trail.Submitted ) )
-			{
-				// Still being recorded on the CPU, never handed to the GPU
-				neverSubmitted++;
-				continue;
-			}
-
+			var submitted = Volatile.Read( ref trail.Submitted );
+			var heldNow = Volatile.Read( ref trail.Held );
 			var lane = trail.Queue == QueueType.Compute ? 1 : 0;
-			submittedOn[lane] = true;
 			var count = Volatile.Read( ref trail.Count );
 			var done = Volatile.Read( ref markerWords[slot * 2 + 1] );
 			var reached = Volatile.Read( ref markerWords[slot * 2] );
-			if ( count > 0 && done >= count )
+			var name = trail.List;
+			var frame = trail.Frame;
+			var finished = count > 0 && done >= count;
+			var show = submitted && !finished && reachedCount + stalledCount < ReportedBreadcrumbs;
+			var markers = show ? DescribeMarkers( slot ) : null;
+			var pipelines = show ? DescribePipelines( slot ) : null;
+			Thread.MemoryBarrier();
+			if ( Volatile.Read( ref trail.Id ) != id ) continue;
+
+			if ( !submitted )
 			{
-				completed[lane].Add( (id, trail.List) );
+				if ( heldNow ) held++;
+				else neverSubmitted++;
+				continue;
+			}
+
+			submittedOn[lane] = true;
+			if ( finished )
+			{
+				completed[lane].Add( (id, name) );
 				continue;
 			}
 
 			if ( reached > 0 ) reachedCount++;
 			else stalledCount++;
-			if ( outstandingSlots.Count < ReportedBreadcrumbs ) outstandingSlots.Add( slot );
-			if ( reachedCount + stalledCount <= ReportedBreadcrumbs )
-				outstanding.Append( $"  {id}  {(reached > 0 ? "REACHED " : "QUEUED  ")}  frame {trail.Frame}  {trail.List ?? "(unnamed)"}{DescribeMarkers( slot )}  [{(lane == 1 ? "compute" : "graphics")}]\n" );
+			if ( pipelines is not null ) outstandingShaders.Add( (name, pipelines) );
+			if ( show )
+				outstanding.Append( $"  {id}  {(reached > 0 ? "REACHED " : "QUEUED  ")}  frame {frame}  {name ?? "(unnamed)"}{markers}  [{(lane == 1 ? "compute" : "graphics")}]\n" );
 		}
 
 		var total = reachedCount + stalledCount;
-		lastOutstanding = outstandingSlots;
-		text.Append( $"[breadcrumbs] {highest} recorded, {total} submitted and incomplete ({reachedCount} reached by the GPU), {neverSubmitted} never submitted\n" );
+		lastOutstanding = outstandingShaders;
+		text.Append( $"[breadcrumbs] {retained.Count} retained of {highest} slots requested, {total} submitted and incomplete ({reachedCount} reached by the GPU), {held} held, {neverSubmitted} not submitted\n" );
 		for ( int lane = 0; lane < 2; lane++ )
 		{
 			var name = lane == 1 ? "compute" : "graphics";
@@ -535,21 +601,20 @@ public sealed unsafe partial class Device
 				for ( int i = completed[lane].Count - 1; i >= Math.Max( completed[lane].Count - ReportedCompletions, 0 ); i-- )
 					text.Append( $"  {completed[lane][i].Id}  completed  {completed[lane][i].Name ?? "(unnamed)"}  [{name}]\n" );
 			}
-			else if ( !submittedOn[lane] ) text.Append( $"  nothing was ever submitted on {name}\n" );
+			else if ( !submittedOn[lane] ) text.Append( $"  no retained submitted breadcrumbs on {name}\n" );
 			else text.Append( $"  nothing completed on {name} despite work being submitted\n" );
 		}
 
 		text.Append( outstanding );
 		if ( total > ReportedBreadcrumbs ) text.Append( $"  ... {total - ReportedBreadcrumbs} more, newer than these, not shown\n" );
-		if ( total == 0 ) return BreadcrumbOutcome.AllWorkDone;
+		if ( total == 0 ) return submittedOn[0] || submittedOn[1] ? BreadcrumbOutcome.AllWorkDone : BreadcrumbOutcome.Unknown;
 
-		// Nothing outstanding was even started, so the GPU stopped at the last thing it completed rather than part way
-		// through the list above
+		// The labels describe only outstanding submissions retained in the bounded ring.
 		return reachedCount == 0 ? BreadcrumbOutcome.StoppedDead : BreadcrumbOutcome.StalledInWork;
 	}
 
-	// The slots of the lists the breadcrumbs listed outstanding, oldest first, for the pipelines bound in them
-	List<int> lastOutstanding;
+	// Pipeline names captured with the retained breadcrumb generation, oldest list first.
+	List<(string Name, string Pipelines)> lastOutstanding;
 
 	/// <summary>
 	/// Native's <c>[recent_shaders]</c>: the pipelines bound in the lists the GPU hadn't finished, the last few of each list,
@@ -558,12 +623,10 @@ public sealed unsafe partial class Device
 	/// </summary>
 	void AppendRecentShaders( StringBuilder text )
 	{
-		if ( lastOutstanding is not { Count: > 0 } slots ) return;
-		text.Append( "[recent_shaders] pipelines bound in the lists the GPU hadn't finished, oldest list first; may include the faulting shader, but inclusion does not confirm it caused the crash\n" );
-		foreach ( var slot in slots )
-		{
-			if ( DescribePipelines( slot ) is { } bound ) text.Append( $"  {markerTrails[slot].List ?? "(unnamed)"}: {bound}\n" );
-		}
+		if ( lastOutstanding is not { Count: > 0 } lists ) return;
+		text.Append( "[recent_shaders] pipelines bound in lists without a recorded completion, oldest first; inclusion does not confirm a cause\n" );
+		foreach ( var (name, pipelines) in lists )
+			text.Append( $"  {name ?? "(unnamed)"}: {pipelines}\n" );
 	}
 
 	/// <summary>NVIDIA's checkpoints after a loss: for each queue, the last marker each stage of the GPU reached, by name.</summary>
@@ -571,13 +634,10 @@ public sealed unsafe partial class Device
 	{
 		if ( !Checkpoints ) return;
 
-		// The driver keeps them for a device it says is lost. A GPU stopped on a fault it never reports (NVIDIA's vGPU stalls
-		// on an MMU fault rather than losing the device) is a host timeout, and that's when they say most: read then too,
-		// except under validation, which holds the call to a lost device
-		var hung = !lostReturned;
-		if ( hung && ValidationEnabled )
+		// Checkpoints may only be read once Vulkan has returned VK_ERROR_DEVICE_LOST.
+		if ( !lostReturned )
 		{
-			text.Append( "Checkpoints: not read, the driver hasn't said the device is lost (a host timeout, under validation)\n" );
+			text.Append( "Checkpoints: not read, the driver hasn't said the device is lost\n" );
 			return;
 		}
 
@@ -591,7 +651,7 @@ public sealed unsafe partial class Device
 				for ( int i = 0; i < count; i++ ) data[i].sType = VkStructureType.CheckpointDataNv;
 				fixed ( VkCheckpointDataNV* p = data ) Vk.vkGetQueueCheckpointDataNV( queue.Handle, &count, p );
 
-				text.Append( $"Checkpoints ({(queue.Type == QueueType.Compute ? "compute" : "graphics")}{(hung ? ", read on a device the driver hasn't said is lost" : "")}):\n" );
+				text.Append( $"Checkpoints ({(queue.Type == QueueType.Compute ? "compute" : "graphics")}):\n" );
 				for ( int i = 0; i < count; i++ ) text.Append( $"  [{i}] {CheckpointStage( data[i].stage )} - {DescribeCheckpoint( (ulong)data[i].pCheckpointMarker )}\n" );
 			}
 
@@ -609,14 +669,20 @@ public sealed unsafe partial class Device
 		return $"UNKNOWN (0x{stage:X})";
 	}
 
-	/// <summary>A checkpoint's data (its list's slot and the marker's number, <see cref="WriteMarker"/>) as the list and marker it names.</summary>
+	/// <summary>A checkpoint's list generation and marker number, resolved only while the matching trail is retained.</summary>
 	string DescribeCheckpoint( ulong data )
 	{
 		if ( data == 0 ) return "(null)";
-		var slot = (int)(data >> 32);
-		var number = (uint)data;
-		if ( slot < 0 || slot >= MarkerSlots || markerTrails[slot] is not { } trail ) return $"(0x{data:X})";
-		return $"'{(number >= 1 && number <= trail.Count ? MarkerName( slot, number ) : "(unnamed)")}' (marker {number}) in {trail.List ?? "(unnamed)"}, frame {trail.Frame}";
+		var id = (long)(data >> 16);
+		var slot = (int)(id % MarkerSlots);
+		var number = (uint)(data & ushort.MaxValue);
+		if ( id == 0 || markerTrails[slot] is not { } trail || Volatile.Read( ref trail.Id ) != id ) return $"(expired: 0x{data:X})";
+		var name = number >= 1 && number <= Volatile.Read( ref trail.Count ) ? MarkerName( slot, number ) : "(unnamed)";
+		var list = trail.List;
+		var frame = trail.Frame;
+		Thread.MemoryBarrier();
+		if ( Volatile.Read( ref trail.Id ) != id ) return $"(expired: 0x{data:X})";
+		return $"'{name}' (marker {number}) in {list ?? "(unnamed)"}, frame {frame}";
 	}
 
 	/// <summary>

@@ -3,7 +3,7 @@ namespace Borealis.Gpu;
 /// <summary>
 /// The layout a texture's image is in, as the device follows it from the barriers of the lists submitted so far (applied
 /// at submission, in queue order): one for the whole image, or one per mip and layer once a barrier moves only some of
-/// them, for up to <see cref="MaxSubresources"/>; past that, a partial barrier leaves it unknown until a whole one.
+/// them. Small images fit inline; larger images allocate packed storage only while their layouts differ.
 /// </summary>
 internal struct SubresourceLayouts
 {
@@ -16,23 +16,30 @@ internal struct SubresourceLayouts
 	/// <summary>Subresources are in different layouts, held in the packed words (4 bits each, mip-major).</summary>
 	public bool Mixed;
 
-	/// <summary>A partial barrier on an image with more subresources than followed: not known until a whole barrier.</summary>
-	public bool Unknown;
-
 	ulong p0, p1, p2, p3;
+	ulong[] overflow;
+
+	readonly ulong Word( int at ) => overflow is not null ? overflow[at] : at switch { 0 => p0, 1 => p1, 2 => p2, _ => p3 };
 
 	/// <summary>The layout of mip <paramref name="mip"/>, layer <paramref name="layer"/> of an image with <paramref name="layers"/> layers.</summary>
 	public readonly ImageLayout Of( int mip, int layer, int layers )
 	{
 		if ( !Mixed ) return Whole;
 		var at = mip * layers + layer;
-		var word = (at >> 4) switch { 0 => p0, 1 => p1, 2 => p2, _ => p3 };
+		var word = Word( at >> 4 );
 		return (ImageLayout)((word >> ((at & 15) * 4)) & 0xF);
 	}
 
 	void Set( int at, ImageLayout layout )
 	{
 		var shift = (at & 15) * 4;
+		if ( overflow is not null )
+		{
+			ref var entry = ref overflow[at >> 4];
+			entry = (entry & ~(0xFul << shift)) | ((ulong)layout << shift);
+			return;
+		}
+
 		ref var word = ref p0;
 		switch ( at >> 4 )
 		{
@@ -52,20 +59,22 @@ internal struct SubresourceLayouts
 		if ( baseMip == 0 && mipEnd == mips && baseLayer == 0 && layerEnd == layers )
 		{
 			Whole = layout;
-			Mixed = Unknown = false;
-			return;
-		}
-
-		if ( mips * layers > MaxSubresources )
-		{
-			Unknown = true;
+			Mixed = false;
+			overflow = null;
 			return;
 		}
 
 		var total = mips * layers;
 		if ( !Mixed )
 		{
-			p0 = p1 = p2 = p3 = Alike * (ulong)Whole;
+			if ( Whole == layout ) return;
+			var fill = Alike * (ulong)Whole;
+			if ( total > MaxSubresources )
+			{
+				overflow = new ulong[(total + 15) / 16];
+				Array.Fill( overflow, fill );
+			}
+			else p0 = p1 = p2 = p3 = fill;
 			Mixed = true;
 		}
 
@@ -81,12 +90,13 @@ internal struct SubresourceLayouts
 		{
 			var left = total - w * 16;
 			var mask = left >= 16 ? ulong.MaxValue : (1UL << (left * 4)) - 1;
-			var word = w switch { 0 => p0, 1 => p1, 2 => p2, _ => p3 };
+			var word = Word( w );
 			if ( ((word ^ pattern) & mask) != 0 ) return;
 		}
 
 		Whole = first;
 		Mixed = false;
+		overflow = null;
 	}
 
 	// A layout in every nibble of a word, per unit of layout

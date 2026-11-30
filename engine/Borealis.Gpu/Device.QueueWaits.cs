@@ -21,7 +21,7 @@ public enum QueueWaitReason
 	/// <summary>A caller's own <see cref="Device.Wait(SyncPoint)"/>: readbacks, tests, tools.</summary>
 	Caller,
 
-	/// <summary>A swap chain's present waiting for its frame to be drawn (<see cref="SwapChain.PresentWaitsForGpu"/>): pacing, not a stall.</summary>
+	/// <summary>A swap chain's optional CPU wait before presentation (<see cref="SwapChain.WaitsForDrawing"/>).</summary>
 	Present,
 
 	/// <summary>Everything earlier waited for at once: <see cref="Device.WaitForEarlierFrames"/> (a growing cache), <see cref="Device.WaitIdle"/>.</summary>

@@ -367,6 +367,12 @@ public struct GraphicsPipelineInfo
 	/// <summary>Write coverage from alpha.</summary>
 	public bool AlphaToCoverage;
 
+	/// <summary>Samples enabled for rasterization; null enables all samples.</summary>
+	public uint? SampleMask;
+
+	/// <summary>Direct3D's line mode for MSAA attachments; null if the pipeline has no such legacy state.</summary>
+	public bool? MultisampleLines;
+
 	/// <summary>The colour targets' formats.</summary>
 	public Format[] ColorFormats;
 
@@ -496,6 +502,12 @@ public struct ColorTarget
 
 	/// <summary>The clear colour, for <see cref="LoadOp.Clear"/>.</summary>
 	public Vector4 ClearColor;
+
+	/// <summary>The exact unsigned clear colour for an unsigned integer attachment.</summary>
+	public (uint R, uint G, uint B, uint A)? ClearColorUint;
+
+	/// <summary>The exact signed clear colour for a signed integer attachment.</summary>
+	public (int R, int G, int B, int A)? ClearColorSint;
 
 	/// <summary>A single-sample texture to resolve into at the end, in <see cref="ImageLayout.ColorTarget"/>; none for no resolve.</summary>
 	public TextureHandle ResolveTarget;

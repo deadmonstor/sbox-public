@@ -41,18 +41,25 @@ internal sealed unsafe class Aftermath
 	readonly delegate* unmanaged[Cdecl]< uint, SpirvCode*, ulong*, uint > getShaderHashSpirv;
 	readonly delegate* unmanaged[Cdecl]< uint, void*, uint, ulong*, uint > getShaderDebugInfoIdentifier;
 
-	// Each module's name by Aftermath's hash of its SPIR-V, and the SPIR-V itself with -gpu_diagnostics (for the decoder's
-	// source-level detail; without it only the names are kept)
-	readonly Dictionary<ulong, (string Name, byte[] Spirv)> shaders = new();
+	// Module metadata can outlive the recent binary cache. Older bytecode comes from the renderer's shader artifacts.
+	readonly Dictionary<ulong, (string Name, string Artifact)> shaders = new();
+	readonly Dictionary<ulong, byte[]> spirvCache = new();
+	readonly Queue<ulong> spirvOrder = new();
 	readonly Dictionary<(ulong, ulong), byte[]> debugInfo = new();
+	readonly Queue<(ulong, ulong)> debugOrder = new();
+	const int ShaderCacheBytes = 16 * 1024 * 1024;
+	int spirvBytes, debugBytes;
 	readonly object shaderLock = new();
 	readonly object dumpLock = new();
 	readonly List<string> crashShaderNames = new();
-	readonly List<string> written = new();
 	readonly string dumpFolder;
 	readonly string applicationName;
-	bool keepSpirv;
+	volatile bool keepSpirv;
+	int registrations;
+	CrashResult lastDump;
 	GCHandle self;
+
+	internal sealed record CrashResult( string DirectoryEntry, string Json, string[] Shaders, string Problem );
 
 	static Aftermath process;
 	static readonly object processLock = new();
@@ -64,24 +71,24 @@ internal sealed unsafe class Aftermath
 	public static Aftermath ForProcess( uint vendorId, string dumpFolder, string applicationName, bool keepSpirv, out string why )
 	{
 		why = null;
+		if ( vendorId != 0x10DE )
+		{
+			why = "not an NVIDIA GPU";
+			return null;
+		}
+
+		if ( Environment.GetEnvironmentVariable( "NV_AFTERMATH_FORCE_OFF" ) == "1" )
+		{
+			why = "NV_AFTERMATH_FORCE_OFF is set";
+			return null;
+		}
+
 		lock ( processLock )
 		{
 			if ( process is { } running )
 			{
-				running.keepSpirv |= keepSpirv;
+				if ( keepSpirv ) running.keepSpirv = true;
 				return running;
-			}
-
-			if ( vendorId != 0x10DE )
-			{
-				why = "not an NVIDIA GPU";
-				return null;
-			}
-
-			if ( Environment.GetEnvironmentVariable( "NV_AFTERMATH_FORCE_OFF" ) == "1" )
-			{
-				why = "NV_AFTERMATH_FORCE_OFF is set";
-				return null;
 			}
 
 			if ( !TryLoad( out var library ) )
@@ -90,14 +97,18 @@ internal sealed unsafe class Aftermath
 				return null;
 			}
 
-			var aftermath = new Aftermath( library, dumpFolder, applicationName ) { keepSpirv = keepSpirv };
-			if ( aftermath.Enable() is { } failed )
+			try
 			{
-				why = failed;
-				return null;
+				var aftermath = new Aftermath( library, dumpFolder, applicationName ) { keepSpirv = keepSpirv };
+				why = aftermath.Enable();
+				if ( why is null ) return process = aftermath;
 			}
-
-			return process = aftermath;
+			catch ( EntryPointNotFoundException e ) { why = e.Message; }
+			finally
+			{
+				if ( process is null ) NativeLibrary.Free( library );
+			}
+			return null;
 		}
 	}
 
@@ -145,7 +156,7 @@ internal sealed unsafe class Aftermath
 	/// Note a shader module the device made: its name, by the hash Aftermath's dump names it with. Once per module, on the
 	/// thread making it.
 	/// </summary>
-	public void AddShader( ReadOnlySpan<byte> spirv, string name )
+	public void AddShader( ReadOnlySpan<byte> spirv, string name, string artifact = null )
 	{
 		ulong hash;
 		fixed ( byte* code = spirv )
@@ -156,43 +167,56 @@ internal sealed unsafe class Aftermath
 
 		lock ( shaderLock )
 		{
-			if ( shaders.ContainsKey( hash ) ) return;
-			shaders[hash] = (name ?? "", keepSpirv ? spirv.ToArray() : null);
+			if ( !shaders.TryGetValue( hash, out var known ) || known.Artifact is null && artifact is not null )
+				shaders[hash] = (name ?? "", artifact);
+			if ( keepSpirv ) Cache( spirvCache, spirvOrder, ref spirvBytes, hash, spirv );
 		}
 	}
 
-	/// <summary>Wait until the driver has delivered the dump and it's been decoded, or 5 s: the dump comes on a driver thread some time after the loss is seen.</summary>
-	public void WaitForCrashDump()
+	// Enable the SDK before creating VkDevice, but count only devices whose construction succeeds.
+	internal void RegisterDevice() => Interlocked.Increment( ref registrations );
+
+	// The SDK delivers process-global dumps, without the originating VkDevice. Once more than one renderer has
+	// registered, keep writing dumps but don't attribute them to a specific device.
+	public CrashResult ReadCrashDump()
 	{
+		if ( Volatile.Read( ref registrations ) != 1 )
+			return new( null, null, [], "more than one device used the process-global SDK; attribution unavailable" );
+
 		var deadline = Environment.TickCount64 + 5000;
 		int status = 0;
-		getCrashDumpStatus( &status );
+		if ( !Succeeded( getCrashDumpStatus( &status ) ) )
+			return new( null, null, [], "could not read the Aftermath capture status" );
 		while ( status != StatusCollectingDataFailed && status != StatusFinished && Environment.TickCount64 < deadline )
 		{
 			Thread.Sleep( 50 );
-			getCrashDumpStatus( &status );
+			if ( !Succeeded( getCrashDumpStatus( &status ) ) ) break;
 		}
-	}
 
-	/// <summary>The shaders the decoded dump named, the faulted warp's first; none while a dump is still being decoded.</summary>
-	public List<string> CrashShaderNames()
-	{
-		if ( !Monitor.TryEnter( dumpLock ) ) return [];
-		try { return [.. crashShaderNames]; }
+		if ( Volatile.Read( ref registrations ) != 1 || !Monitor.TryEnter( dumpLock ) )
+			return new( null, null, [], "attribution unavailable or dump still being decoded" );
+		try { return lastDump ?? new( null, null, [], "no dump delivered" ); }
 		finally { Monitor.Exit( dumpLock ); }
 	}
 
-	/// <summary>The dump files written.</summary>
-	public List<string> WrittenDumps()
+	static void Cache<T>( Dictionary<T, byte[]> entries, Queue<T> order, ref int bytes, T key, ReadOnlySpan<byte> data )
 	{
-		lock ( written ) return [.. written];
+		if ( data.Length > ShaderCacheBytes || entries.ContainsKey( key ) ) return;
+		while ( bytes + data.Length > ShaderCacheBytes )
+		{
+			entries.Remove( order.Dequeue(), out var evicted );
+			bytes -= evicted.Length;
+		}
+		entries.Add( key, data.ToArray() );
+		order.Enqueue( key );
+		bytes += data.Length;
 	}
 
 	[UnmanagedCallersOnly( CallConvs = [typeof( System.Runtime.CompilerServices.CallConvCdecl )] )]
 	static void OnCrashDump( void* dump, uint size, void* user )
 	{
 		try { From( user )?.CrashDump( new ReadOnlySpan<byte>( dump, (int)size ) ); }
-		catch ( Exception ) { }
+		catch ( Exception e ) { From( user )?.RecordDecodeFailure( e ); }
 	}
 
 	[UnmanagedCallersOnly( CallConvs = [typeof( System.Runtime.CompilerServices.CallConvCdecl )] )]
@@ -222,7 +246,9 @@ internal sealed unsafe class Aftermath
 		{
 			if ( From( user ) is not { } aftermath ) return;
 			byte[] data;
-			lock ( aftermath.shaderLock ) aftermath.debugInfo.TryGetValue( (identifier[0], identifier[1]), out data );
+			var key = (identifier[0], identifier[1]);
+			lock ( aftermath.shaderLock ) aftermath.debugInfo.TryGetValue( key, out data );
+			data ??= ReadArtifact( aftermath.DumpPath( $"shader-{key.Item1:x16}-{key.Item2:x16}.nvdbg" ) );
 			if ( data is null ) return;
 			fixed ( byte* p = data ) set( p, (uint)data.Length );
 		}
@@ -235,14 +261,18 @@ internal sealed unsafe class Aftermath
 		try
 		{
 			if ( From( user ) is not { } aftermath ) return;
-			(string Name, byte[] Spirv) shader;
-			bool found;
-			lock ( aftermath.shaderLock ) found = aftermath.shaders.TryGetValue( *hash, out shader );
-			if ( !found ) return;
+			(string Name, string Artifact) shader;
+			byte[] bytes;
+			lock ( aftermath.shaderLock )
+			{
+				if ( !aftermath.shaders.TryGetValue( *hash, out shader ) ) return;
+				aftermath.spirvCache.TryGetValue( *hash, out bytes );
+			}
 			if ( !aftermath.crashShaderNames.Contains( shader.Name ) ) aftermath.crashShaderNames.Add( shader.Name );
-			if ( shader.Spirv is null ) return;
-			fixed ( byte* p = shader.Spirv ) set( p, (uint)shader.Spirv.Length );
-			aftermath.Write( $"shader-{*hash:x16}-{SafeName( shader.Name )}.spv", shader.Spirv );
+			bytes ??= ReadArtifact( shader.Artifact );
+			if ( bytes is null ) return;
+			fixed ( byte* p = bytes ) set( p, (uint)bytes.Length );
+			aftermath.Write( $"shader-{*hash:x16}-{SafeName( shader.Name )}.spv", bytes );
 		}
 		catch ( Exception ) { }
 	}
@@ -251,8 +281,8 @@ internal sealed unsafe class Aftermath
 	{
 		var id = stackalloc ulong[2];
 		if ( !Succeeded( getShaderDebugInfoIdentifier( VersionApi, info, size, id ) ) ) return;
-		var data = new ReadOnlySpan<byte>( info, (int)size ).ToArray();
-		lock ( shaderLock ) debugInfo[(id[0], id[1])] = data;
+		var data = new ReadOnlySpan<byte>( info, checked((int)size) );
+		lock ( shaderLock ) Cache( debugInfo, debugOrder, ref debugBytes, (id[0], id[1]), data );
 		Write( $"shader-{id[0]:x16}-{id[1]:x16}.nvdbg", data );
 	}
 
@@ -260,6 +290,9 @@ internal sealed unsafe class Aftermath
 	{
 		lock ( dumpLock )
 		{
+			crashShaderNames.Clear();
+			var dumpPath = Write( $"{SafeName( applicationName )}.nv-gpudmp", dump, numbered: true );
+			lastDump = new( dumpPath, null, [], "Aftermath could not create a decoder for the raw dump" );
 			nint decoder;
 			fixed ( byte* p = dump )
 			{
@@ -268,34 +301,49 @@ internal sealed unsafe class Aftermath
 
 			try
 			{
-				var name = applicationName;
-				uint nameSize = 0;
-				if ( Succeeded( getDescriptionSize( decoder, DescriptionApplicationName, &nameSize ) ) && nameSize > 0 )
-				{
-					var buffer = new byte[nameSize + 1];
-					fixed ( byte* b = buffer )
-					{
-						if ( Succeeded( getDescription( decoder, DescriptionApplicationName, nameSize, b ) ) ) name = Marshal.PtrToStringUTF8( (nint)b ) ?? name;
-					}
-				}
-
-				var dumpPath = Write( $"{SafeName( name )}_{{0}}.nv-gpudmp", dump, numbered: true );
+				lastDump = new( dumpPath, null, [], "Aftermath could not generate JSON for the raw dump" );
 
 				uint jsonSize = 0;
 				var user = (void*)GCHandle.ToIntPtr( self );
-				if ( !Succeeded( generateJson( decoder, DecoderAllInfo, 0, &OnShaderDebugInfoLookup, &OnShaderLookup, null, user, &jsonSize ) ) || jsonSize == 0 ) return;
+				if ( !Succeeded( generateJson( decoder, DecoderAllInfo, 0, &OnShaderDebugInfoLookup, &OnShaderLookup, null, user, &jsonSize ) )
+					|| jsonSize == 0 || jsonSize > 64 * 1024 * 1024 ) return;
 				var json = new byte[jsonSize];
-				fixed ( byte* j = json ) getJson( decoder, jsonSize, j );
-				var text = Encoding.UTF8.GetString( json ).TrimEnd( '\0' );
-
-				text = NameShaders( text );
-				if ( dumpPath is not null ) Write( System.IO.Path.GetFileName( dumpPath ) + ".json", Encoding.UTF8.GetBytes( text ) );
+				fixed ( byte* j = json )
+				{
+					if ( !Succeeded( getJson( decoder, jsonSize, j ) ) ) return;
+				}
+				var text = NameShaders( Encoding.UTF8.GetString( json ).TrimEnd( '\0' ) );
+				var path = dumpPath is null ? null : Write( System.IO.Path.GetFileName( dumpPath ) + ".json", Encoding.UTF8.GetBytes( text ) );
+				lastDump = new( dumpPath, path, [.. crashShaderNames], null );
 			}
 			finally
 			{
 				destroyDecoder( decoder );
 			}
 		}
+	}
+
+	void RecordDecodeFailure( Exception error )
+	{
+		lock ( dumpLock )
+		{
+			var details = error.Message;
+			lastDump = new( lastDump?.DirectoryEntry, null, [], $"Aftermath decode failed: {details[..Math.Min( details.Length, 512 )]}" );
+		}
+	}
+
+	static byte[] ReadArtifact( string path )
+	{
+		if ( path is null ) return null;
+		try
+		{
+			using var file = System.IO.File.OpenRead( path );
+			if ( file.Length > ShaderCacheBytes ) return null;
+			var data = new byte[file.Length];
+			file.ReadExactly( data );
+			return data;
+		}
+		catch ( Exception e ) when ( e is System.IO.IOException or UnauthorizedAccessException ) { return null; }
 	}
 
 	/// <summary>
@@ -359,7 +407,9 @@ internal sealed unsafe class Aftermath
 		return safe.ToString();
 	}
 
-	/// <summary>Write a file under the dump folder's <c>aftermath_dumps</c>: its path, or null. <paramref name="numbered"/> fills <c>{0}</c> with the first free number.</summary>
+	string DumpPath( string name ) => dumpFolder is null ? null : System.IO.Path.Combine( dumpFolder, "aftermath_dumps", name );
+
+	/// <summary>Write bytes directly; numbered names reserve the first unused filename without overwriting a dump.</summary>
 	string Write( string name, ReadOnlySpan<byte> data, bool numbered = false )
 	{
 		if ( dumpFolder is null ) return null;
@@ -369,10 +419,14 @@ internal sealed unsafe class Aftermath
 			System.IO.Directory.CreateDirectory( directory );
 			for ( int i = 0; i < 1000; i++ )
 			{
-				var path = System.IO.Path.Combine( directory, numbered ? string.Format( name, i ) : name );
-				if ( numbered && System.IO.File.Exists( path ) ) continue;
-				System.IO.File.WriteAllBytes( path, data.ToArray() );
-				lock ( written ) written.Add( path );
+				var entry = numbered ? $"{System.IO.Path.GetFileNameWithoutExtension( name )}_{i}{System.IO.Path.GetExtension( name )}" : name;
+				var path = DumpPath( entry );
+				try
+				{
+					using var file = new System.IO.FileStream( path, numbered ? System.IO.FileMode.CreateNew : System.IO.FileMode.Create, System.IO.FileAccess.Write );
+					file.Write( data );
+				}
+				catch ( System.IO.IOException ) when ( numbered && System.IO.File.Exists( path ) ) { continue; }
 				return path;
 			}
 		}

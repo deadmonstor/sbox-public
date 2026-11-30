@@ -6,7 +6,8 @@ namespace Borealis.Gpu;
 
 public sealed partial class Device
 {
-	int lost;
+	sealed record LossDetails( string Call, string Result, QueueType Queue, ulong Frame );
+	LossDetails lossDetails;
 
 	// Whether the driver lost the device: a call returned VK_ERROR_DEVICE_LOST, or it signalled everything pending
 	volatile bool driverLost;
@@ -19,7 +20,7 @@ public sealed partial class Device
 	/// waited for (<see cref="HangSeconds"/>, which keeps what's in flight until the GPU is seen to finish it). Nothing submitted finishes after it; waits return at once and submissions
 	/// throw a <see cref="GpuException"/> whose <see cref="GpuException.IsDeviceLost"/> is set.
 	/// </summary>
-	public bool IsLost => Volatile.Read( ref lost ) != 0;
+	public bool IsLost => Volatile.Read( ref lossDetails ) is not null;
 
 	/// <summary>
 	/// Whether the device was taken as lost on the host's word alone: a wait or an acquire ran past <see cref="HangSeconds"/>
@@ -28,15 +29,23 @@ public sealed partial class Device
 	/// </summary>
 	internal bool IsHung => IsLost && !driverLost;
 
+	// Observe the loss latch first. Once lost, only native confirmation can make abandoning unfinished work safe.
+	internal bool LossAllowsRetirement( string call )
+	{
+		if ( !IsLost ) return false;
+		if ( !driverLost ) ThrowIfLost( call );
+		return true;
+	}
+
 	/// <summary>
 	/// After a timeline query failed with <paramref name="result"/> while the device is already lost: true when the driver
 	/// says it's lost (everything submitted is done then), false for anything else.
 	/// </summary>
-	internal bool DriverSaysLost( VkResult result, string call )
+	internal bool DriverSaysLost( VkResult result, string call, QueueType queue = QueueType.Graphics )
 	{
 		if ( result != VkResult.ErrorDeviceLost ) return false;
 		lostReturned = true;
-		MarkLost( $"{call} returned VK_ERROR_DEVICE_LOST", byDriver: true, call: call );
+		MarkLost( $"{call} returned VK_ERROR_DEVICE_LOST", byDriver: true, call: call, queue: queue );
 		return true;
 	}
 
@@ -65,30 +74,29 @@ public sealed partial class Device
 	internal void MarkLost( string reason, bool byDriver = false, string call = null, string result = null, QueueType queue = QueueType.Graphics )
 	{
 		if ( byDriver ) driverLost = true;
-		if ( Interlocked.Exchange( ref lost, 1 ) != 0 ) return;
-		lostCall = call;
-		lostResult = result ?? (byDriver ? "VK_ERROR_DEVICE_LOST" : null);
-		lostQueue = queue;
-		lostFrame = FrameNumber;
+		if ( IsLost ) return;
+		var details = new LossDetails( call, result ?? (byDriver ? "VK_ERROR_DEVICE_LOST" : null), queue, FrameNumber );
+		if ( Interlocked.CompareExchange( ref lossDetails, details, null ) is not null ) return;
 
 		string report;
 		try { report = DescribeRecentSubmissions(); }
 		catch ( Exception e ) { report = $"(couldn't describe the recent submissions: {e.Message})"; }
 
 		LostReport = $"{reason}\n{report}";
-		message?.Invoke( new DeviceMessage( MessageSeverity.Error, "Borealis.Gpu.DeviceLost", $"Device lost: {reason}" ) );
+		try { message?.Invoke( new DeviceMessage( MessageSeverity.Error, "Borealis.Gpu.DeviceLost", $"Device lost: {reason}" ) ); }
+		catch ( Exception ) { } // An observer cannot interfere with loss handling.
 	}
 
 	/// <summary>A warning in the device's messages.</summary>
 	internal void Warn( string id, string text ) => message?.Invoke( new DeviceMessage( MessageSeverity.Warning, id, text ) );
 
 	/// <summary>Throw for a failed Vulkan call, taking the device as lost first when that's why it failed.</summary>
-	internal void Check( VkResult result, string call )
+	internal void Check( VkResult result, string call, QueueType queue = QueueType.Graphics )
 	{
 		if ( result == VkResult.ErrorDeviceLost )
 		{
 			lostReturned = true;
-			MarkLost( $"{call} returned VK_ERROR_DEVICE_LOST", byDriver: true, call: call );
+			MarkLost( $"{call} returned VK_ERROR_DEVICE_LOST", byDriver: true, call: call, queue: queue );
 		}
 
 		result.Check( call );
@@ -110,6 +118,8 @@ public sealed partial class Device
 		var semaphore = queue.Timeline;
 		var info = new VkSemaphoreWaitInfo { sType = VkStructureType.SemaphoreWaitInfo, semaphoreCount = 1, pSemaphores = &semaphore, pValues = &value };
 		var start = Stopwatch.GetTimestamp();
+		var progress = start;
+		var completed = queue.CompletedSeen;
 		var said = false;
 		using var _ = Enter( "vkWaitSemaphores" );
 
@@ -119,14 +129,23 @@ public sealed partial class Device
 			if ( result == VkResult.Success ) return;
 			if ( result != VkResult.Timeout )
 			{
-				Check( result, "vkWaitSemaphores" );
+				Check( result, "vkWaitSemaphores", queue.Type );
 				return;
 			}
 
-			var waited = Stopwatch.GetElapsedTime( start ).TotalSeconds;
-			if ( waited >= HangSeconds )
+			var current = queue.Completed;
+			if ( IsLost || current >= value ) return;
+			if ( current > completed )
 			{
-				MarkLost( $"The GPU didn't reach {queue.Type} {value} in {waited:F0} s (completed {queue.CompletedSeen})", call: "host_timeout", result: $"no progress in {waited:F0} s (vkWaitSemaphores)", queue: queue.Type );
+				completed = current;
+				progress = Stopwatch.GetTimestamp();
+			}
+
+			var waited = Stopwatch.GetElapsedTime( start ).TotalSeconds;
+			var stalled = Stopwatch.GetElapsedTime( progress ).TotalSeconds;
+			if ( stalled >= HangSeconds )
+			{
+				MarkLost( $"The GPU didn't reach {queue.Type} {value} (completed {completed}, stalled {stalled:F0} s)", call: "host_timeout", result: $"no progress in {stalled:F0} s (vkWaitSemaphores)", queue: queue.Type );
 				return;
 			}
 

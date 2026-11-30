@@ -46,6 +46,8 @@ public sealed unsafe partial class Device : IDisposable
 	/// <summary>What it can do beyond the baseline.</summary>
 	public DeviceCapabilities Capabilities { get; }
 
+	readonly bool cubeArrayViews;
+
 	/// <summary>
 	/// Every shader stage Borealis uses (<c>VkShaderStageFlags</c>): vertex, fragment and compute, and task and mesh with
 	/// <see cref="DeviceCapabilities.MeshShaders"/>. Not tessellation or geometry, which it has none of: push constants
@@ -90,6 +92,7 @@ public sealed unsafe partial class Device : IDisposable
 		crashDumpFolder = options.CrashDumpFolder;
 		WatchStaleHandles();
 		FramesInFlight = Math.Clamp( options.FramesInFlight, 1, 4 );
+		using var startup = new InstanceStartup( this );
 		self = GCHandle.Alloc( this, GCHandleType.Weak );
 
 		uint loaderVersion = Vulkan.Vk.ApiVersion13;
@@ -119,6 +122,14 @@ public sealed unsafe partial class Device : IDisposable
 				if ( available.Contains( name ) ) extensions.Add( name );
 			}
 		}
+
+		khrSurfaceMaintenance = extensions.Contains( "VK_KHR_surface" ) && available.Contains( "VK_KHR_get_surface_capabilities2" )
+			&& available.Contains( "VK_KHR_surface_maintenance1" );
+		extSurfaceMaintenance = extensions.Contains( "VK_KHR_surface" ) && available.Contains( "VK_KHR_get_surface_capabilities2" )
+			&& available.Contains( "VK_EXT_surface_maintenance1" );
+		if ( khrSurfaceMaintenance || extSurfaceMaintenance ) extensions.Add( "VK_KHR_get_surface_capabilities2" );
+		if ( khrSurfaceMaintenance ) extensions.Add( "VK_KHR_surface_maintenance1" );
+		if ( extSurfaceMaintenance ) extensions.Add( "VK_EXT_surface_maintenance1" );
 
 		foreach ( var name in options.InstanceExtensions ?? [] )
 		{
@@ -212,6 +223,7 @@ public sealed unsafe partial class Device : IDisposable
 		nint instance;
 		var created = VkGlobal.vkCreateInstance( &instanceInfo, null, &instance );
 		if ( created != VkResult.Success ) throw new GpuException( "vkCreateInstance", created ) { Stage = "instance" };
+		startup.Instance = instance;
 		Instance = new VkInstanceApi( instance );
 
 		if ( debugUtils && Instance.vkCreateDebugUtilsMessengerEXT != null )
@@ -225,7 +237,18 @@ public sealed unsafe partial class Device : IDisposable
 		try
 		{
 			rejectAdapters = options.RejectAdaptersForTests;
-			PhysicalDevice = ChooseAdapter( options.PreferredAdapter, out var properties );
+			ulong surface = 0;
+			if ( options.Presentation && options.PresentationSurface.Type != SurfaceSource.Kind.None )
+			{
+				try { surface = options.PresentationSurface.CreateSurface( Instance ); }
+				catch ( GpuException e ) { e.Stage ??= "presentation_probe"; throw; }
+			}
+			VkPhysicalDeviceProperties properties;
+			try { PhysicalDevice = ChooseAdapter( options, surface, out properties ); }
+			finally
+			{
+				if ( surface != 0 ) Instance.vkDestroySurfaceKHR( Instance.Instance, surface, null );
+			}
 			Limits = properties.limits;
 			maxGroups = (properties.limits.maxComputeWorkGroupCount[0], properties.limits.maxComputeWorkGroupCount[1], properties.limits.maxComputeWorkGroupCount[2]);
 			VkPhysicalDeviceMemoryProperties memory;
@@ -246,13 +269,6 @@ public sealed unsafe partial class Device : IDisposable
 				DeviceLocalBytes = deviceLocal,
 			};
 
-			if ( Limits.maxBoundDescriptorSets < ShaderAbi.SetCount )
-				throw new GpuException( $"{Adapter.Name} binds {Limits.maxBoundDescriptorSets} descriptor sets; s&box's shaders use {ShaderAbi.SetCount}" )
-				{
-					Stage = "adapter",
-					Adapters = [new GpuAdapterProblem( Adapter.Name, Adapter.VendorId, Adapter.DeviceId, Adapter.DriverVersion, Adapter.ApiVersion, $"maxBoundDescriptorSets {Limits.maxBoundDescriptorSets} < {ShaderAbi.SetCount}" )],
-				};
-
 			deviceExtensions = DeviceExtensions( PhysicalDevice );
 			ReportAdapter();
 
@@ -269,6 +285,13 @@ public sealed unsafe partial class Device : IDisposable
 			ComputePushStages = pipelineLibraries ? StageAll : Vulkan.Vk.StageCompute;
 			graphicsQueue = new DeviceQueue( this, Vk, queueFamilies[0], QueueType.Graphics );
 			computeQueue = computeFamily ? new DeviceQueue( this, Vk, queueFamilies[1], QueueType.Compute ) : graphicsQueue;
+			if ( options.Presentation && presentQueues.Length == 0 ) graphicsPresentLane = new( graphicsQueue.Handle, graphicsQueue.HandleLock );
+			for ( int i = 0; i < presentQueues.Length; i++ )
+			{
+				nint present;
+				Vk.vkGetDeviceQueue( Vk.Device, queueFamilies[0], (uint)i + 1, &present );
+				presentQueues[i] = new( present, new() );
+			}
 			if ( AddressReports ) ListenForAddressBindings();
 
 			var driver = new VkPhysicalDeviceDriverProperties { sType = VkStructureType.PhysicalDeviceDriverProperties };
@@ -281,7 +304,7 @@ public sealed unsafe partial class Device : IDisposable
 			// VK_DRIVER_ID_AMD_PROPRIETARY and _AMD_OPEN_SOURCE: fast links draw what a pixel shader discards
 			LinksDiscardsOptimised = pipelineLibraries && driver.driverID is 1 or 2 && Environment.GetEnvironmentVariable( "BOREALIS_DISCARD_FAST_LINKS" ) != "1";
 
-			Allocator = new MemoryAllocator( Vk, memory, Adapter.Integrated ) { Owner = this, BudgetLimit = options.MemoryBudgetBytes, SpareSeconds = MemoryAllocator.DeviceSpareSeconds, DeviceAddresses = BufferAddresses, OwnBigContentImages = MemoryAllocator.BigContentImagesOwn, MakeDrainBlocksAhead = MemoryAllocator.DrainBlocksAheadDefault, SparesFreedPerTrim = MemoryAllocator.DeviceSparesFreedPerTrim, ReuseImageAllocations = MemoryAllocator.ImageAllocationReuse };
+			Allocator = new MemoryAllocator( Vk, memory, Adapter.Integrated ) { Owner = this, MaxMemoryAllocations = Limits.maxMemoryAllocationCount, BudgetLimit = options.MemoryBudgetBytes, SpareSeconds = MemoryAllocator.DeviceSpareSeconds, DeviceAddresses = BufferAddresses, OwnBigContentImages = MemoryAllocator.BigContentImagesOwn, MakeDrainBlocksAhead = MemoryAllocator.DrainBlocksAheadDefault, SparesFreedPerTrim = MemoryAllocator.DeviceSparesFreedPerTrim, ReuseImageAllocations = MemoryAllocator.ImageAllocationReuse };
 			Allocator.Warn = text => message?.Invoke( new DeviceMessage( MessageSeverity.Warning, "Borealis.Gpu.MemoryBudget", text ) );
 			RefreshMemoryBudget();
 			if ( options.MemoryBudgetBytes > 0 ) message?.Invoke( new DeviceMessage( MessageSeverity.Warning, "Borealis.Gpu.MemoryBudget", $"video memory budget capped at {options.MemoryBudgetBytes >> 20} MiB" ) );
@@ -291,14 +314,16 @@ public sealed unsafe partial class Device : IDisposable
 			var bindlessSamplers = (int)Math.Min( 2048u, Math.Min( indexing.maxDescriptorSetUpdateAfterBindSamplers, indexing.maxPerStageDescriptorUpdateAfterBindSamplers ) );
 			var bindlessStorage = (int)Math.Min( 4096u, Math.Min( indexing.maxDescriptorSetUpdateAfterBindStorageImages, indexing.maxPerStageDescriptorUpdateAfterBindStorageImages ) );
 
+			cubeArrayViews = features.cubeArrayViews;
 			Capabilities = new DeviceCapabilities
 			{
 				AsyncCompute = computeFamily,
 				DrawIndirectCount = features.drawIndirectCount,
+				DrawIndirectFirstInstance = features.drawIndirectFirstInstance,
 				CountedDrawsUnrolled = features.drawIndirectCount && UnrollsCountedDraws( driver.driverID ),
 				TextureCompressionBC = features.bc,
 				MaxAnisotropy = features.anisotropy ? Limits.maxSamplerAnisotropy : 1,
-				Timestamps = Limits.timestampComputeAndGraphics != 0,
+				Timestamps = graphicsTimestampBits != 0,
 				PreciseOcclusion = features.preciseOcclusion,
 				PipelineStatistics = features.pipelineStatistics,
 				HostQueryReset = features.hostQueryReset,
@@ -314,13 +339,18 @@ public sealed unsafe partial class Device : IDisposable
 				BindlessStorageTextures = bindlessStorage,
 				MeshShaders = features.meshShaders,
 				PipelineLibraries = pipelineLibraries,
-				// VK_SHADER_STAGE_VERTEX_BIT, and the vote (2) and ballot (8) operations wave-uniform vertex code uses
-				VertexWaveOps = (subgroups.supportedStages & 1) != 0 && (subgroups.supportedOperations & 0xA) == 0xA,
+				// Vote (2), arithmetic (4) and ballot (8) used by the Borealis wave paths.
+				VertexWaveOps = (subgroups.supportedStages & Vulkan.Vk.StageVertex) != 0 && (subgroups.supportedOperations & 0xE) == 0xE,
+				ComputeWaveOps = (subgroups.supportedStages & Vulkan.Vk.StageCompute) != 0 && (subgroups.supportedOperations & 0xE) == 0xE,
+				ComputeGroup256 = Limits.maxComputeWorkGroupInvocations >= 256 && Limits.maxComputeWorkGroupSize[0] >= 256,
+				MeshletDepthSort = Limits.maxComputeWorkGroupInvocations >= 512 && Limits.maxComputeWorkGroupSize[0] >= 512
+					&& Limits.maxComputeSharedMemorySize >= 31760,
 				FragmentWave32 = features.subgroupSizeControl && (subgroupSizes.requiredSubgroupSizeStages & Vulkan.Vk.StageFragment) != 0
 					&& subgroupSizes.minSubgroupSize <= 32 && subgroupSizes.maxSubgroupSize >= 32,
 			};
+			MultiDrawIndirect = features.multiDrawIndirect;
 
-			Bindless = new BindlessTable( this, bindlessTextures, bindlessSamplers, bindlessStorage, features.storageBufferUpdateAfterBind );
+			Bindless = new BindlessTable( this, bindlessTextures, bindlessSamplers, bindlessStorage, features.storageBufferUpdateAfterBind, indexing.maxUpdateAfterBindDescriptorsInAllPools );
 			if ( options.PipelineCacheFolder is { } folder ) pipelineCachePath = PipelineCacheFile.PathFor( folder, properties.vendorID, properties.deviceID, properties.driverVersion, new ReadOnlySpan<byte>( properties.pipelineCacheUUID, 16 ) );
 			var cacheData = pipelineCachePath is null ? null : PipelineCacheFile.Load( pipelineCachePath );
 			CreatePipelineCache( cacheData ?? options.PipelineCacheData );
@@ -330,8 +360,10 @@ public sealed unsafe partial class Device : IDisposable
 			CreateBindlessDefaults();
 			CreateIndirectCounts( driver.driverID, features.drawIndirectCount );
 			LoadPartManifest( options );
-			if ( options.HangWatch ) StartWatch();
 			if ( countersPrepared ) OpenCounters( counterSelection );
+			if ( options.HangWatch ) StartWatch();
+			aftermath?.RegisterDevice();
+			startup.Complete = true;
 		}
 		catch ( Exception e )
 		{
@@ -342,17 +374,48 @@ public sealed unsafe partial class Device : IDisposable
 				failed.Adapters = [new GpuAdapterProblem( chosen.Name, chosen.VendorId, chosen.DeviceId, chosen.DriverVersion, chosen.ApiVersion, e.Message )];
 			}
 
-			if ( Vk is not null )
-			{
-				Vk.vkDeviceWaitIdle( Vk.Device );
-				graphicsQueue?.Dispose();
-				if ( computeQueue != graphicsQueue ) computeQueue?.Dispose();
-				Vk.vkDestroyDevice( Vk.Device, null );
-			}
-
-			DestroyInstance();
+			AbortSetup();
 			throw;
 		}
+	}
+
+	sealed class InstanceStartup( Device owner ) : IDisposable
+	{
+		public nint Instance;
+		public bool Complete;
+		public void Dispose()
+		{
+			if ( !Complete ) owner.DestroyInstance( Instance );
+		}
+	}
+
+	void AbortSetup()
+	{
+		StopWatch();
+		if ( Vk is null ) return;
+
+		disposed = true;
+		try { spirvLoad?.GetAwaiter().GetResult(); }
+		catch ( Exception e ) { System.Diagnostics.Debug.WriteLine( e ); }
+		StopBuilding();
+		StopOptimising();
+		Allocator?.StopWorkers();
+		Counters?.Close();
+		Vk.vkDeviceWaitIdle( Vk.Device );
+		if ( Bindless is not null )
+		{
+			Bindless.ForgetDefaults();
+			DestroyFrames();
+			DestroyQueryPools();
+			if ( graphicsQueue is not null && computeQueue is not null ) CollectGarbage( force: true );
+			DestroyAllResources();
+			Bindless.Dispose();
+		}
+		DestroyPipelineCache();
+		if ( computeQueue != graphicsQueue ) computeQueue?.Dispose();
+		graphicsQueue?.Dispose();
+		Allocator?.Dispose();
+		Vk.vkDestroyDevice( Vk.Device, null );
 	}
 
 	/// <summary>
@@ -363,7 +426,10 @@ public sealed unsafe partial class Device : IDisposable
 	internal readonly struct Features
 	{
 		public bool drawIndirectCount { get; init; }
+		public bool multiDrawIndirect { get; init; }
+		public bool drawIndirectFirstInstance { get; init; }
 		public bool bc { get; init; }
+		public bool cubeArrayViews { get; init; }
 		public bool anisotropy { get; init; }
 		public bool preciseOcclusion { get; init; }
 		public bool pipelineStatistics { get; init; }
@@ -435,7 +501,7 @@ public sealed unsafe partial class Device : IDisposable
 
 	bool rejectAdapters;
 
-	nint ChooseAdapter( string preferred, out VkPhysicalDeviceProperties chosen )
+	nint ChooseAdapter( DeviceOptions options, ulong surface, out VkPhysicalDeviceProperties chosen )
 	{
 		uint count;
 		Instance.vkEnumeratePhysicalDevices( Instance.Instance, &count, null ).Check( "vkEnumeratePhysicalDevices" );
@@ -465,11 +531,33 @@ public sealed unsafe partial class Device : IDisposable
 				continue;
 			}
 
-			if ( properties.apiVersion < Vulkan.Vk.ApiVersion13 || MissingFeatures( device ) is { Length: > 0 } )
+			var missing = properties.apiVersion < Vulkan.Vk.ApiVersion13 ? "Vulkan 1.3" : MissingFeatures( device );
+			if ( missing?.Length > 0 )
 			{
-				var missing = properties.apiVersion < Vulkan.Vk.ApiVersion13 ? "Vulkan 1.3" : MissingFeatures( device );
-				rejected.Append( $" {name}: no Vulkan 1.3 with dynamic rendering, synchronization2, timeline semaphores and descriptor indexing (missing {missing})." );
+				rejected.Append( $" {name}: required features unavailable ({missing})." );
 				problems.Add( Problem( missing ) );
+				continue;
+			}
+			if ( properties.limits.maxBoundDescriptorSets < ShaderAbi.SetCount )
+			{
+				var why = $"maxBoundDescriptorSets {properties.limits.maxBoundDescriptorSets} < {ShaderAbi.SetCount}";
+				rejected.Append( $" {name}: {why}." );
+				problems.Add( Problem( why ) );
+				continue;
+			}
+
+			if ( options.Presentation && !DeviceExtensions( device ).Contains( "VK_KHR_swapchain" ) )
+			{
+				rejected.Append( $" {name}: no VK_KHR_swapchain." );
+				problems.Add( Problem( "VK_KHR_swapchain" ) );
+				continue;
+			}
+
+			if ( !FindQueues( device, surface, options.Presentation, out var graphics, out var compute, out var graphicsBits, out var computeBits, out var graphicsQueueCount ) )
+			{
+				var why = surface == 0 ? "no graphics and compute queue" : "no graphics and compute queue for this surface";
+				rejected.Append( $" {name}: {why}." );
+				problems.Add( Problem( why ) );
 				continue;
 			}
 
@@ -484,12 +572,17 @@ public sealed unsafe partial class Device : IDisposable
 			}
 
 			var score = properties.deviceType switch { 2 => 300, 1 => 200, 3 => 100, _ => 0 };
-			if ( preferred is not null && name.Contains( preferred, StringComparison.OrdinalIgnoreCase ) ) score += 1000;
+			if ( options.PreferredAdapter is { } preferred && name.Contains( preferred, StringComparison.OrdinalIgnoreCase ) ) score += 1000;
 			if ( score > bestScore )
 			{
 				bestScore = score;
 				best = device;
 				chosen = properties;
+				queueFamilies = compute < 0 ? [(uint)graphics] : [(uint)graphics, (uint)compute];
+				graphicsTimestampBits = graphicsBits;
+				computeTimestampBits = computeBits;
+				var dedicated = options.Presentation ? Math.Min( graphicsQueueCount - 1, MaxPresentQueues ) : 0;
+				presentQueues = dedicated > 0 ? new PresentLane[dedicated] : [];
 			}
 		}
 
@@ -551,30 +644,43 @@ public sealed unsafe partial class Device : IDisposable
 		return string.Join( ", ", missing );
 	}
 
-	VkDeviceApi CreateLogicalDevice( DeviceOptions options, out Features enabled, out bool asyncCompute )
+	bool FindQueues( nint adapter, ulong surface, bool preferSpare, out int graphics, out int compute, out int graphicsBits, out int computeBits, out int graphicsQueueCount )
 	{
-		// Queues: a graphics family that also computes, and a compute-only family for async compute if there is one
-		uint familyCount;
-		Instance.vkGetPhysicalDeviceQueueFamilyProperties( PhysicalDevice, &familyCount, null );
-		var families = new VkQueueFamilyProperties[familyCount];
-		fixed ( VkQueueFamilyProperties* p = families ) Instance.vkGetPhysicalDeviceQueueFamilyProperties( PhysicalDevice, &familyCount, p );
+		uint count;
+		Instance.vkGetPhysicalDeviceQueueFamilyProperties( adapter, &count, null );
+		var families = new VkQueueFamilyProperties[count];
+		fixed ( VkQueueFamilyProperties* p = families ) Instance.vkGetPhysicalDeviceQueueFamilyProperties( adapter, &count, p );
 
-		int graphics = -1, compute = -1;
-		for ( int i = 0; i < familyCount; i++ )
+		graphics = compute = -1;
+		for ( int i = 0; i < count; i++ )
 		{
 			var flags = families[i].queueFlags;
 			var both = Vulkan.Vk.QueueGraphics | Vulkan.Vk.QueueCompute;
-			if ( graphics < 0 && (flags & both) == both ) graphics = i;
+			if ( (flags & both) == both && (graphics < 0 || (preferSpare && families[i].queueCount > families[graphics].queueCount)) )
+			{
+				uint supported = 1;
+				if ( surface != 0 && Instance.vkGetPhysicalDeviceSurfaceSupportKHR( adapter, (uint)i, surface, &supported ) != VkResult.Success ) supported = 0;
+				if ( supported != 0 ) graphics = i;
+			}
 			if ( compute < 0 && (flags & Vulkan.Vk.QueueCompute) != 0 && (flags & Vulkan.Vk.QueueGraphics) == 0 ) compute = i;
 		}
+		graphicsBits = graphics >= 0 ? (int)families[graphics].timestampValidBits : 0;
+		computeBits = compute >= 0 ? (int)families[compute].timestampValidBits : graphicsBits;
+		graphicsQueueCount = graphics >= 0 ? (int)families[graphics].queueCount : 0;
+		return graphics >= 0;
+	}
 
-		if ( graphics < 0 ) throw new GpuException( $"{Adapter.Name} has no graphics queue" );
-		asyncCompute = compute >= 0;
+	VkDeviceApi CreateLogicalDevice( DeviceOptions options, out Features enabled, out bool asyncCompute )
+	{
+		var graphics = queueFamilies[0];
+		asyncCompute = queueFamilies.Length > 1;
+		var compute = asyncCompute ? queueFamilies[1] : graphics;
 
-		var priority = 1.0f;
+		var priorities = stackalloc float[1 + MaxPresentQueues];
+		for ( int i = 0; i <= presentQueues.Length; i++ ) priorities[i] = 1.0f;
 		var queueInfos = stackalloc VkDeviceQueueCreateInfo[2];
-		queueInfos[0] = new VkDeviceQueueCreateInfo { sType = VkStructureType.DeviceQueueCreateInfo, queueFamilyIndex = (uint)graphics, queueCount = 1, pQueuePriorities = &priority };
-		queueInfos[1] = new VkDeviceQueueCreateInfo { sType = VkStructureType.DeviceQueueCreateInfo, queueFamilyIndex = (uint)compute, queueCount = 1, pQueuePriorities = &priority };
+		queueInfos[0] = new VkDeviceQueueCreateInfo { sType = VkStructureType.DeviceQueueCreateInfo, queueFamilyIndex = graphics, queueCount = (uint)(1 + presentQueues.Length), pQueuePriorities = priorities };
+		queueInfos[1] = new VkDeviceQueueCreateInfo { sType = VkStructureType.DeviceQueueCreateInfo, queueFamilyIndex = compute, queueCount = 1, pQueuePriorities = priorities };
 
 		// Features: what's required, and what's wanted where it's there
 		var s13 = new VkPhysicalDeviceVulkan13Features { sType = VkStructureType.PhysicalDeviceVulkan13Features };
@@ -632,7 +738,10 @@ public sealed unsafe partial class Device : IDisposable
 		enabled = new Features
 		{
 			drawIndirectCount = e12.values[VkPhysicalDeviceVulkan12Features.DrawIndirectCount] != 0,
+			multiDrawIndirect = features.features.values[(int)VkFeature.MultiDrawIndirect] != 0,
+			drawIndirectFirstInstance = features.features.values[(int)VkFeature.DrawIndirectFirstInstance] != 0,
 			bc = features.features.values[(int)VkFeature.TextureCompressionBc] != 0,
+			cubeArrayViews = features.features.values[(int)VkFeature.ImageCubeArray] != 0,
 			anisotropy = features.features.values[(int)VkFeature.SamplerAnisotropy] != 0,
 			preciseOcclusion = features.features.values[(int)VkFeature.OcclusionQueryPrecise] != 0,
 			pipelineStatistics = features.features.values[(int)VkFeature.PipelineStatisticsQuery] != 0,
@@ -724,6 +833,22 @@ public sealed unsafe partial class Device : IDisposable
 				latestReady.pNext = e13.pNext;
 				e13.pNext = &latestReady;
 				FifoLatestReady = true;
+			}
+		}
+
+		var maintenance = new VkPhysicalDeviceSwapchainMaintenance1Features { sType = VkStructureType.PhysicalDeviceSwapchainMaintenance1Features };
+		var maintenanceExtension = khrSurfaceMaintenance && deviceExtensions.Contains( "VK_KHR_swapchain_maintenance1" ) ? "VK_KHR_swapchain_maintenance1"
+			: extSurfaceMaintenance && deviceExtensions.Contains( "VK_EXT_swapchain_maintenance1" ) ? "VK_EXT_swapchain_maintenance1" : null;
+		if ( extensions.Contains( "VK_KHR_swapchain" ) && maintenanceExtension is not null )
+		{
+			var query = new VkPhysicalDeviceFeatures2 { sType = VkStructureType.PhysicalDeviceFeatures2, pNext = &maintenance };
+			Instance.vkGetPhysicalDeviceFeatures2( PhysicalDevice, &query );
+			if ( maintenance.swapchainMaintenance1 != 0 )
+			{
+				extensions.Add( maintenanceExtension );
+				maintenance.pNext = e13.pNext;
+				e13.pNext = &maintenance;
+				PresentFences = true;
 			}
 		}
 
@@ -819,12 +944,46 @@ public sealed unsafe partial class Device : IDisposable
 		shaderStatistics = extensions.Contains( "VK_KHR_pipeline_executable_properties" );
 		pipelineLibraries = extensions.Contains( "VK_EXT_graphics_pipeline_library" );
 		enabled = enabled with { meshShaders = extensions.Contains( "VK_EXT_mesh_shader" ) && vk.vkCmdDrawMeshTasksIndirectEXT != null && vk.vkCmdDrawMeshTasksIndirectCountEXT != null };
-		queueFamilies = asyncCompute ? [(uint)graphics, (uint)compute] : [(uint)graphics];
 		return vk;
 	}
 
 	/// <summary>Whether swap chains can be made.</summary>
 	internal bool Presentation { get; private set; }
+
+	bool khrSurfaceMaintenance, extSurfaceMaintenance;
+	const int MaxPresentQueues = 4;
+	PresentLane[] presentQueues = [];
+	readonly PresentLane graphicsPresentLane;
+
+	internal sealed class PresentLane( nint handle, object gate )
+	{
+		public readonly nint Handle = handle;
+		public readonly object Gate = gate;
+		public int Windows;
+	}
+
+	internal PresentLane AcquirePresentLane()
+	{
+		if ( presentQueues.Length == 0 ) return graphicsPresentLane;
+		lock ( presentQueues )
+		{
+			var lane = presentQueues[0];
+			foreach ( var candidate in presentQueues )
+			{
+				if ( candidate.Windows < lane.Windows ) lane = candidate;
+				if ( lane.Windows == 0 ) break;
+			}
+			lane.Windows++;
+			return lane;
+		}
+	}
+
+	internal void ReleasePresentLane( PresentLane lane )
+	{
+		if ( lane == graphicsPresentLane ) return;
+		lock ( presentQueues ) lane.Windows--;
+	}
+	internal bool PresentFences { get; private set; }
 
 	/// <summary>Whether swap chains can present with <see cref="PresentMode.FifoLatestReady"/> (VK_EXT_present_mode_fifo_latest_ready).</summary>
 	internal bool FifoLatestReady { get; private set; }
@@ -961,12 +1120,29 @@ public sealed unsafe partial class Device : IDisposable
 
 		var budget = new VkPhysicalDeviceMemoryBudgetPropertiesEXT { sType = VkStructureType.PhysicalDeviceMemoryBudgetPropertiesExt };
 		var properties = new VkPhysicalDeviceMemoryProperties2 { sType = VkStructureType.PhysicalDeviceMemoryProperties2, pNext = &budget };
+		var sample = Allocator.BeginBudgetSample();
 		Instance.vkGetPhysicalDeviceMemoryProperties2( PhysicalDevice, &properties );
-		Allocator.UpdateBudget( new ReadOnlySpan<ulong>( budget.heapUsage, 16 ), new ReadOnlySpan<ulong>( budget.heapBudget, 16 ) );
+		Allocator.UpdateBudget( new ReadOnlySpan<ulong>( budget.heapUsage, 16 ), new ReadOnlySpan<ulong>( budget.heapBudget, 16 ), sample );
 	}
 
 	/// <summary>The families resources are shared between: one, or graphics and compute.</summary>
 	internal uint[] queueFamilies;
+
+	int graphicsTimestampBits, computeTimestampBits;
+
+	/// <summary>Whether an indirect draw may consume more than one command.</summary>
+	public bool MultiDrawIndirect { get; }
+
+	/// <summary>The number of valid timestamp bits on the chosen queue, or zero if it cannot write timestamps.</summary>
+	public int TimestampValidBits( QueueType queue ) => queue switch
+	{
+		QueueType.Graphics => graphicsTimestampBits,
+		QueueType.Compute => computeTimestampBits,
+		_ => throw new ArgumentOutOfRangeException( nameof( queue ) ),
+	};
+
+	/// <summary>The maximum range, in bytes, of a storage-buffer descriptor.</summary>
+	public uint MaxStorageBufferRange => Limits.maxStorageBufferRange;
 
 	[UnmanagedCallersOnly]
 	static uint DebugCallback( uint severity, uint types, VkDebugUtilsMessengerCallbackDataEXT* data, void* user )
@@ -1071,20 +1247,38 @@ public sealed unsafe partial class Device : IDisposable
 	public void WaitIdle()
 	{
 		using var _ = Enter( "WaitIdle" );
-		Flush();
-		WaitFlushed();
+		lock ( graphicsQueue.SubmitLock )
+			lock ( computeQueue.SubmitLock )
+			{
+				FlushLocked( graphicsQueue );
+				if ( computeQueue != graphicsQueue ) FlushLocked( computeQueue );
+				WaitFlushed();
+			}
 	}
 
 	/// <summary>
-	/// Wait for what reached the GPU, each queue's timeline first so a GPU that stopped is noticed
-	/// (<see cref="HangSeconds"/>) rather than waited for forever. Nothing when the device is lost.
+	/// Wait for what reached the GPU, each queue's timeline first so a GPU that stopped is noticed. A timeout does not
+	/// prove the GPU is idle: throw without giving callers permission to free its resources.
 	/// </summary>
 	void WaitFlushed()
 	{
-		if ( IsLost ) return;
+		if ( LossAllowsRetirement( "WaitIdle" ) ) return;
 		Waited( QueueWaitReason.Drain, graphicsQueue.Wait( Volatile.Read( ref graphicsQueue.Flushed ) ) );
 		if ( computeQueue != graphicsQueue ) Waited( QueueWaitReason.Drain, computeQueue.Wait( Volatile.Read( ref computeQueue.Flushed ) ) );
-		if ( !IsLost ) Check( Vk.vkDeviceWaitIdle( Vk.Device ), "vkDeviceWaitIdle" );
+		if ( LossAllowsRetirement( "WaitIdle" ) ) return;
+
+		VkResult result;
+		lock ( graphicsQueue.HandleLock )
+			lock ( computeQueue.HandleLock )
+				result = WaitNativeIdle( 0 );
+		Check( result, "vkDeviceWaitIdle" );
+	}
+
+	VkResult WaitNativeIdle( int lane )
+	{
+		if ( lane == presentQueues.Length )
+			return LossAllowsRetirement( "WaitIdle" ) ? VkResult.Success : Vk.vkDeviceWaitIdle( Vk.Device );
+		lock ( presentQueues[lane].Gate ) return WaitNativeIdle( lane + 1 );
 	}
 
 	/// <summary>
@@ -1109,14 +1303,27 @@ public sealed unsafe partial class Device : IDisposable
 		// Upload pages being made ahead finish first: they allocate on this device
 		while ( Volatile.Read( ref makingUploadPages ) != 0 ) Thread.Sleep( 1 );
 
-		// Bounded: a GPU that stopped mustn't hold the process at exit
+		// The native objects must outlive a GPU that the driver has not confirmed lost and which may still be using them.
 		try { WaitFlushed(); }
-		catch ( GpuException ) { }
+		catch ( GpuException e ) when ( e.IsDeviceLost ) { }
 		try { spirvLoad?.Wait(); }
 		catch ( AggregateException ) { }
 		StopBuilding();
 		StopOptimising();
-		foreach ( var swapChain in swapChains.ToArray() ) swapChain.Dispose();
+		if ( !IsHung )
+		{
+			try
+			{
+				foreach ( var swapChain in swapChains.ToArray() ) swapChain.Dispose();
+			}
+			catch ( GpuException e ) when ( e.IsDeviceLost && IsHung ) { }
+		}
+		if ( IsHung )
+		{
+			FinishResets();
+			Allocator.StopWorkers();
+			return;
+		}
 
 		// Nothing reads the table any more, and the defaults are about to go with everything else
 		Bindless.ForgetDefaults();
@@ -1137,11 +1344,19 @@ public sealed unsafe partial class Device : IDisposable
 		tornDown = true;
 	}
 
-	void DestroyInstance()
+	void DestroyInstance( nint rawInstance = 0 )
 	{
-		if ( bindingMessenger != 0 ) Instance.vkDestroyDebugUtilsMessengerEXT( Instance.Instance, bindingMessenger, null );
-		if ( messenger != 0 ) Instance.vkDestroyDebugUtilsMessengerEXT( Instance.Instance, messenger, null );
-		Instance.vkDestroyInstance( Instance.Instance, null );
+		if ( Instance is not null )
+		{
+			if ( bindingMessenger != 0 ) Instance.vkDestroyDebugUtilsMessengerEXT( Instance.Instance, bindingMessenger, null );
+			if ( messenger != 0 ) Instance.vkDestroyDebugUtilsMessengerEXT( Instance.Instance, messenger, null );
+			Instance.vkDestroyInstance( Instance.Instance, null );
+		}
+		else if ( rawInstance != 0 )
+		{
+			var destroy = (delegate* unmanaged< nint, void*, void >)VkLoader.GetInstanceProcAddr( rawInstance, "vkDestroyInstance" );
+			if ( destroy != null ) destroy( rawInstance, null );
+		}
 		if ( countersPrepared ) GpuCounters.Release();
 		if ( self.IsAllocated ) self.Free();
 	}

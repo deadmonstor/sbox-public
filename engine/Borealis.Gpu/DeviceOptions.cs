@@ -169,6 +169,9 @@ public sealed class DeviceOptions
 	/// <summary>Whether swap chains will be made: enables the surface extensions. Offscreen devices can leave it off.</summary>
 	public bool Presentation { get; init; } = true;
 
+	/// <summary>An optional initial window to test when choosing a graphics queue and adapter.</summary>
+	public SurfaceSource PresentationSurface { get; init; }
+
 	/// <summary>
 	/// More instance extensions to enable: the ones a window system asks for to make its own surfaces
 	/// (<see cref="SurfaceSource.Custom"/>, such as SDL's <c>SDL_Vulkan_GetInstanceExtensions</c>). Creating the device
@@ -285,6 +288,9 @@ public sealed class DeviceCapabilities
 	/// <summary>Whether indirect draws can take their count from a buffer (always, on Vulkan 1.3 devices that report it).</summary>
 	public bool DrawIndirectCount { get; init; }
 
+	/// <summary>Whether indirect draws may take a nonzero first instance from their command buffer.</summary>
+	public bool DrawIndirectFirstInstance { get; init; }
+
 	/// <summary>
 	/// Whether the driver records a counted indirect draw as its maximum count of separate draws, so it costs what the most
 	/// it could draw would, not what the count draws (KosmicKrisp, <see cref="Device"/>'s <c>UnrollsCountedDraws</c>).
@@ -353,10 +359,19 @@ public sealed class DeviceCapabilities
 	public bool PipelineLibraries { get; init; }
 
 	/// <summary>
-	/// Whether vertex shaders can use wave (subgroup) vote and ballot operations. Most GPUs can; Lavapipe and some mobile
+	/// Whether vertex shaders can use wave (subgroup) vote, arithmetic and ballot operations. Most GPUs can; Lavapipe and some mobile
 	/// GPUs only have them in fragment, compute, task and mesh shaders, and reject vertex modules that use them.
 	/// </summary>
 	public bool VertexWaveOps { get; init; }
+
+	/// <summary>Whether compute shaders support wave vote, arithmetic and ballot operations.</summary>
+	public bool ComputeWaveOps { get; init; }
+
+	/// <summary>Whether a compute group can have 256 invocations along X.</summary>
+	public bool ComputeGroup256 { get; init; }
+
+	/// <summary>Whether the compute queue meets the meshlet depth-sort shader's group size and shared-memory requirements.</summary>
+	public bool MeshletDepthSort { get; init; }
 
 	/// <summary>Whether a graphics pipeline can require 32-lane subgroups in its fragment stage.</summary>
 	public bool FragmentWave32 { get; init; }

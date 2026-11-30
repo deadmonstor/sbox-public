@@ -10,8 +10,7 @@ namespace Borealis.Gpu;
 /// </summary>
 public sealed unsafe partial class Device
 {
-	// Lists' slots, reused in turn: more than the lists of the frames in flight, so a slot isn't reused while the GPU
-	// may still write it
+	// An in-flight list owns its slot until it is known complete (or discarded).
 	const int MarkerSlots = 4096;
 
 	bool bufferMarkers;
@@ -41,6 +40,8 @@ public sealed unsafe partial class Device
 		public ulong Frame;
 		public QueueType Queue;
 		public bool Submitted;
+		public bool Held;
+		public int InUse;
 
 		// Pipelines bound in it, the last PipelinesKept in a ring of the slot's window (NotePipeline)
 		public int PipelineCount;
@@ -109,12 +110,19 @@ public sealed unsafe partial class Device
 
 	long markerListsSubmitted;
 
-	/// <summary>A list with a marker slot was submitted to <paramref name="queue"/>: the loss report tells it from one never handed to the GPU.</summary>
+	/// <summary>Whether a list is held for a future submission, rather than sent to Vulkan.</summary>
+	internal void MarkerListHeld( int slot, bool held )
+	{
+		if ( slot >= 0 ) Volatile.Write( ref markerTrails[slot].Held, held );
+	}
+
+	/// <summary>A list with a marker slot reached its native queue.</summary>
 	internal void MarkerListSubmitted( int slot, QueueType queue )
 	{
 		if ( slot < 0 ) return;
 		var trail = markerTrails[slot];
 		trail.Queue = queue;
+		trail.Held = false;
 		Volatile.Write( ref trail.Submitted, true );
 		Interlocked.Increment( ref markerListsSubmitted );
 	}
@@ -124,21 +132,29 @@ public sealed unsafe partial class Device
 	{
 		var id = Interlocked.Increment( ref nextMarkerSlot );
 		var slot = (int)(id % MarkerSlots);
+		var trail = markerTrails[slot];
+		if ( Interlocked.CompareExchange( ref trail.InUse, 1, 0 ) != 0 ) return -1;
+		Volatile.Write( ref trail.Id, 0 );
 		if ( markerWords != null )
 		{
 			Volatile.Write( ref markerWords[slot * 2], 0 );
 			Volatile.Write( ref markerWords[slot * 2 + 1], 0 );
 		}
 
-		var trail = markerTrails[slot];
 		trail.List = list;
 		trail.Frame = FrameNumber;
 		trail.Submitted = false;
+		trail.Held = false;
 		trail.PipelineCount = 0;
 		Volatile.Write( ref trail.Count, 0 );
 		Volatile.Write( ref trail.Id, id );
 
 		return slot;
+	}
+
+	internal void ReleaseMarkerSlot( int slot )
+	{
+		if ( slot >= 0 ) Volatile.Write( ref markerTrails[slot].InUse, 0 );
 	}
 
 	/// <summary>Record marker <paramref name="name"/> in <paramref name="list"/>'s slot.</summary>
@@ -156,8 +172,8 @@ public sealed unsafe partial class Device
 			Vk.vkCmdWriteBufferMarkerAMD( list, 0x2000, markerVkBuffer, (ulong)slot * 8 + 4, number );
 		}
 
-		// The checkpoint's data is the slot and the marker's number, never a pointer: nothing has to outlive the list
-		if ( checkpoints ) Vk.vkCmdSetCheckpointNV( list, (void*)(((ulong)(uint)slot << 32) | number) );
+		// Use the list id, not its reusable slot. Old checkpoints then cannot name a different list.
+		if ( checkpoints && number <= ushort.MaxValue ) Vk.vkCmdSetCheckpointNV( list, (void*)(((ulong)trail.Id << 16) | number) );
 	}
 
 	/// <summary>Set a slot's words as a GPU that stopped in its list leaves them (tests).</summary>
