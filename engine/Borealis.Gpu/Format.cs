@@ -225,7 +225,7 @@ public static class Formats
 	public static bool IsInteger( this Format format ) => format is Format.RGBA8Uint or Format.R16Uint or Format.RGBA16Uint or Format.R32Uint or Format.R32Sint or Format.RG32Uint or Format.RGBA32Uint;
 
 	/// <summary>Whether a vertex format is read as integers (a shader's int or uint input), not as floats.</summary>
-	public static bool IsInteger( this VertexFormat format ) => format is VertexFormat.UByte4 or VertexFormat.UInt or VertexFormat.UInt2 or VertexFormat.UInt3 or VertexFormat.UInt4 or VertexFormat.Int or VertexFormat.UByte or VertexFormat.Byte;
+	public static bool IsInteger( this VertexFormat format ) => format is VertexFormat.UByte4 or VertexFormat.UInt or VertexFormat.UInt2 or VertexFormat.UInt3 or VertexFormat.UInt4 or VertexFormat.Int or VertexFormat.Int4 or VertexFormat.UByte or VertexFormat.Byte;
 
 	internal static VkFormat ToVk( this VertexFormat format ) => format switch
 	{
@@ -245,6 +245,7 @@ public static class Formats
 		VertexFormat.UInt1010102Norm => VkFormat.A2B10G10R10UnormPack32,
 		VertexFormat.UShort2Norm => VkFormat.R16G16Unorm,
 		VertexFormat.Int => VkFormat.R32Sint,
+		VertexFormat.Int4 => VkFormat.R32G32B32A32Sint,
 		VertexFormat.UByte => VkFormat.R8Uint,
 		VertexFormat.Byte => VkFormat.R8Sint,
 		_ => VkFormat.Undefined,

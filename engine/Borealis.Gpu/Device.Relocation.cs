@@ -168,6 +168,12 @@ public sealed unsafe partial class Device
 	readonly HashSet<TextureViewHandle> movedViews = new();
 	readonly List<ulong> oldViews = new();
 
+	[System.Runtime.CompilerServices.InlineArray( 2 )]
+	struct RelocationWaitPoints
+	{
+		SyncPoint first;
+	}
+
 	/// <summary>
 	/// In <see cref="BeginFrame"/>: while the allocator drains a block that isn't content, move what's in it. Put off to the
 	/// next frame while anything records. Make the copies in room the other blocks have, then wait for the GPU to finish
@@ -185,84 +191,35 @@ public sealed unsafe partial class Device
 			return;
 		}
 
+		CommandList list = null;
+		var copied = false;
+		var published = false;
 		try
 		{
-			try
-			{
-				if ( !PrepareMoves() ) return;
-			}
-			catch
-			{
-				ReleaseCopies( 0, 0 );
-				throw;
-			}
+			if ( !PrepareMoves() ) return;
 
-			// Everything recorded has been sent; once the GPU has run it, nothing pending names the old memory. Not seen to
-			// finish (the device was lost while waiting): nothing moves, and the copies, which the GPU never saw, are freed
+			// The previously recorded work is sent before the copy. A graphics barrier orders same-queue access;
+			// the timeline wait brings compute writes into the copy's memory dependency without an idle CPU wait.
 			Flush();
-			if ( !WaitSubmitted( QueueWaitReason.Relocation ) )
-			{
-				ReleaseCopies( 0, 0 );
-				return;
-			}
-
+			list = BeginCommandList( QueueType.Graphics, "Relocation" );
+			list.Barrier( PipelineStage.AllCommands, MemoryAccess.MemoryWrite, PipelineStage.Transfer, MemoryAccess.TransferRead | MemoryAccess.TransferWrite );
+			foreach ( var (moving, copy) in bufferMoves ) CopyBufferFor( moving, copy, list );
+			foreach ( var (moving, copy) in textureMoves ) CopyTextureFor( moving, copy, list );
+			list.Barrier( PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead | MemoryAccess.MemoryWrite );
+			var waits = new RelocationWaitPoints();
+			waits[0] = Capabilities.AsyncCompute ? LastFlushed( QueueType.Compute ) : default;
+			waits[1] = RelocationWaitsForTests?.Invoke() ?? default;
+			var point = Submit( list, waits );
+			WaitFor( point, QueueWaitReason.Relocation );
+			copied = SeenToFinish( point );
+			TryRecycle( list, point );
+			if ( !copied ) return;
+			PublishQueueResourceWrites( point );
 			var waited = System.Diagnostics.Stopwatch.GetTimestamp();
 
-			// The copies run and are waited for here, before anything is swapped or the gate opens: nothing submitted after
-			// them, on either queue, can see the new memory before it holds the contents
-			var list = BeginCommandList( QueueType.Graphics, "Relocation" );
-			var copied = false;
-			try
-			{
-				list.Barrier( PipelineStage.AllCommands, MemoryAccess.MemoryWrite, PipelineStage.Transfer, MemoryAccess.TransferRead | MemoryAccess.TransferWrite );
-				foreach ( var (moving, copy) in bufferMoves ) CopyBufferFor( moving, copy, list );
-				foreach ( var (moving, copy) in textureMoves ) CopyTextureFor( moving, copy, list );
-				list.Barrier( PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead | MemoryAccess.MemoryWrite );
-				var held = RelocationWaitsForTests?.Invoke() ?? default;
-				var point = Submit( list, held.IsValid ? new ReadOnlySpan<SyncPoint>( in held ) : default );
-				WaitFor( point, QueueWaitReason.Relocation );
-				copied = SeenToFinish( point );
-				TryRecycle( list, point );
-			}
-			catch
-			{
-				// Sent (Vulkan took it): the copies run into memory nothing names, and go once the GPU is past them. Not sent:
-				// nothing was copied, and the copies are freed
-				if ( list.Submitted.IsValid ) AbandonCopies();
-				else
-				{
-					list.Discard();
-					ReleaseCopies( 0, 0 );
-				}
-
-				throw;
-			}
-
-			// The copy not seen to finish (the device was lost while waiting): it may still be running, reading the memory
-			// everything still names and writing the copies, so nothing is swapped or written. The copies go once the GPU is
-			// seen past them
-			if ( !copied )
-			{
-				AbandonCopies();
-				return;
-			}
-
-			// Views of the moving textures made over their copies' images first: one that can't be made leaves everything as
-			// it was, and the copies, which the GPU has finished with, are freed
-			try
-			{
-				foreach ( var (moving, copy) in textureMoves )
-				{
-					if ( Textures.IsAlive( moving.Index, moving.Generation ) ) takingImageOf[moving] = copy;
-				}
-
-				MakeViewsAhead();
-			}
-			catch
-			{
-				ReleaseCopies( 0, 0 );
-				throw;
-			}
+			foreach ( var (moving, copy) in textureMoves )
+				if ( Textures.IsAlive( moving.Index, moving.Generation ) ) takingImageOf[moving] = copy;
+			MakeViewsAhead();
 
 			// Each handle takes its copy's memory, its bindless slots with it; a failure part way swaps back what it swapped
 			Relocations++;
@@ -278,6 +235,7 @@ public sealed unsafe partial class Device
 				UndoMoves();
 				throw;
 			}
+			published = true;
 
 			// The views made ahead go in, in their slots
 			PutViewsIn();
@@ -287,9 +245,6 @@ public sealed unsafe partial class Device
 			// bindless index (a view destroyed this frame, still in some record) reads memory that's still there
 			if ( movedBuffers.Count > 0 ) RelocatedBindings += RewriteSets( new BuffersIn( movedBuffers ) );
 			if ( movedTextures.Count > 0 ) RelocatedBindings += RewriteSets( new TexturesIn( movedTextures, movedViews ) );
-			foreach ( var (_, copy) in bufferMoves ) Destroy( copy );
-			foreach ( var (_, copy) in textureMoves ) Destroy( copy );
-			foreach ( var view in oldViews ) DestroyViewLater( view );
 
 			var slot = (int)((Relocations - 1) & (RelocationHistory - 1));
 			RelocationFrames[slot] = FrameNumber;
@@ -300,14 +255,32 @@ public sealed unsafe partial class Device
 		finally
 		{
 			DestroyViewsAhead();
-			takingImageOf.Clear();
-			bufferMoves.Clear();
-			textureMoves.Clear();
-			movedBuffers.Clear();
-			movedTextures.Clear();
-			movedViews.Clear();
-			oldViews.Clear();
-			EndMove();
+			try
+			{
+				if ( published )
+				{
+					foreach ( var view in oldViews ) DestroyViewLater( view );
+					foreach ( var (_, copy) in bufferMoves ) Destroy( copy );
+					foreach ( var (_, copy) in textureMoves ) Destroy( copy );
+				}
+				else if ( !copied && list?.Submitted.IsValid == true ) AbandonCopies();
+				else
+				{
+					if ( !copied ) list?.Discard();
+					ReleaseCopies( 0, 0 );
+				}
+			}
+			finally
+			{
+				takingImageOf.Clear();
+				bufferMoves.Clear();
+				textureMoves.Clear();
+				movedBuffers.Clear();
+				movedTextures.Clear();
+				movedViews.Clear();
+				oldViews.Clear();
+				EndMove();
+			}
 		}
 	}
 
@@ -370,7 +343,7 @@ public sealed unsafe partial class Device
 			if ( index == 0 || index >= Textures.Limit ) return null;
 			ref var texture = ref Textures.At( index, out var current );
 			if ( current != generation || texture.Image == 0 ) return null;
-			return !texture.External && !texture.Pinned && !texture.Layouts.Unknown;
+			return !texture.External && !texture.Pinned;
 		}
 
 		if ( index == 0 || index >= Buffers.Limit ) return null;
@@ -415,7 +388,7 @@ public sealed unsafe partial class Device
 		try
 		{
 			var info = Get( texture ).Info;
-			textureMoves.Add( (texture, CreateTexture( info )) );
+			textureMoves.Add( (texture, CreateTextureReplacement( info )) );
 			return true;
 		}
 		catch ( GpuException e ) when ( e.Result == (int)VkResult.ErrorFragmentedPool )
@@ -493,8 +466,6 @@ public sealed unsafe partial class Device
 		{
 			if ( movedTextures.Contains( moving ) ) SwapTextures( moving, copy );
 		}
-
-		ReleaseCopies( 0, 0 );
 	}
 
 	/// <summary>Swap a buffer's Vulkan buffer and memory with its copy's, and point its bindless bindings at what it holds now.</summary>
@@ -610,13 +581,18 @@ public sealed unsafe partial class Device
 		if ( takingImageOf.Count == 0 ) return;
 		try
 		{
-			var limit = Views.Limit;
-			for ( uint index = 1; index < limit; index++ )
+			lock ( textureViews )
 			{
-				ref var view = ref Views.At( index, out var generation );
-				if ( view.View == 0 || !takingImageOf.TryGetValue( view.Texture, out var source ) ) continue;
-				MakingViewForTests?.Invoke( viewsAhead.Count );
-				viewsAhead.Add( (index, generation, MakeViewOf( Get( source ), view.Info, out _ )) );
+				foreach ( var (texture, source) in takingImageOf )
+				{
+					if ( !textureViews.TryGetValue( texture, out var children ) ) continue;
+					foreach ( var handle in children )
+					{
+						ref var view = ref Get( handle );
+						MakingViewForTests?.Invoke( viewsAhead.Count );
+						viewsAhead.Add( (handle.Index, handle.Generation, MakeViewOf( Get( source ), view.Info, out _ )) );
+					}
+				}
 			}
 		}
 		catch
@@ -683,11 +659,22 @@ public sealed unsafe partial class Device
 
 	readonly struct BuffersIn( HashSet<BufferHandle> buffers ) : IBindingFilter
 	{
+		public void Collect( Device device )
+		{
+			foreach ( var handle in buffers ) device.AddSetUsers( BoundResource.Of( handle ) );
+		}
+
 		public bool Names( in Binding binding ) => (binding.Type is BindingType.UniformBuffer or BindingType.UniformBufferDynamic or BindingType.StorageBuffer) && buffers.Contains( binding.Buffer );
 	}
 
 	readonly struct TexturesIn( HashSet<TextureHandle> textures, HashSet<TextureViewHandle> views ) : IBindingFilter
 	{
+		public void Collect( Device device )
+		{
+			foreach ( var handle in textures ) device.AddSetUsers( BoundResource.Of( handle ) );
+			foreach ( var handle in views ) device.AddSetUsers( BoundResource.Of( handle ) );
+		}
+
 		public bool Names( in Binding binding ) => (binding.Type is BindingType.SampledTexture or BindingType.StorageTexture) && (binding.View.IsValid ? views.Contains( binding.View ) : textures.Contains( binding.Texture ));
 	}
 
@@ -695,20 +682,22 @@ public sealed unsafe partial class Device
 	/// A submitted list's texture barriers, in the order recorded: the layouts its textures are left in once it has run.
 	/// Under its queue's submit lock, so a queue's lists apply in the order they run.
 	/// </summary>
-	void ApplyLayouts( CommandList list )
+	DeviceMessage? ApplySubmittedLayouts( CommandList list )
 	{
 		var changes = list.LayoutChanges;
-		if ( changes.IsEmpty ) return;
+		if ( changes.IsEmpty ) return null;
+		DeviceMessage? diagnostic = null;
 		lock ( layoutLock )
 		{
 			foreach ( ref readonly var change in changes )
 			{
 				if ( !Textures.IsAlive( change.Texture.Index, change.Texture.Generation ) ) continue;
 				ref var record = ref Get( change.Texture );
-				if ( checkBarrierLayouts ) CheckOldLayout( list, change, record );
+				if ( checkBarrierLayouts ) diagnostic ??= CheckOldLayout( list, change, record );
 				record.Layouts.Apply( change.BaseMip, change.MipCount, change.BaseLayer, change.LayerCount, change.NewLayout, record.Info.Mips, record.ArrayLayers );
 			}
 		}
+		return diagnostic;
 	}
 
 	readonly object layoutLock = new();
@@ -721,9 +710,9 @@ public sealed unsafe partial class Device
 	/// layout was taken when it was recorded; a list recorded beside another that moved the texture, and submitted after it,
 	/// would move it from the wrong one.
 	/// </summary>
-	void CheckOldLayout( CommandList list, in TextureBarrier change, in TextureRecord record )
+	DeviceMessage? CheckOldLayout( CommandList list, in TextureBarrier change, in TextureRecord record )
 	{
-		if ( change.OldLayout == ImageLayout.Undefined || record.Layouts.Unknown ) return;
+		if ( change.OldLayout == ImageLayout.Undefined ) return null;
 		var mips = Math.Max( record.Info.Mips, 1 );
 		var layers = Math.Max( record.ArrayLayers, 1 );
 		var mipEnd = change.MipCount > 0 ? Math.Min( change.BaseMip + change.MipCount, mips ) : mips;
@@ -734,17 +723,20 @@ public sealed unsafe partial class Device
 			{
 				var tracked = record.Layouts.Of( mip, layer, layers );
 				if ( tracked == change.OldLayout ) continue;
-				message?.Invoke( new DeviceMessage( MessageSeverity.Error, "Borealis.Gpu.BarrierOldLayout", $"'{list.Name}' moves '{record.Info.Name}' mip {mip} layer {layer} from {change.OldLayout}, but the lists submitted before left it in {tracked}" ) );
-				return;
+				return new DeviceMessage( MessageSeverity.Error, "Borealis.Gpu.BarrierOldLayout", $"'{list.Name}' moves '{record.Info.Name}' mip {mip} layer {layer} from {change.OldLayout}, but the lists submitted before left it in {tracked}" );
 			}
 		}
+		return null;
 	}
 
 	/// <summary>The layout the device last saw a texture's mip and layer left in by submitted work, for the tests.</summary>
 	internal ImageLayout LayoutOf( TextureHandle texture, int mip = 0, int layer = 0 )
 	{
-		ref var record = ref Get( texture );
-		return record.Layouts.Unknown ? (ImageLayout)(-1) : record.Layouts.Of( mip, layer, record.ArrayLayers );
+		lock ( layoutLock )
+		{
+			ref var record = ref Get( texture );
+			return record.Layouts.Of( mip, layer, record.ArrayLayers );
+		}
 	}
 
 	/// <summary>What an allocation holds, for <see cref="MemoryAllocator.SetOwner"/>: a handle's index and generation.</summary>
@@ -753,7 +745,7 @@ public sealed unsafe partial class Device
 	/// <inheritdoc cref="OwnerOf(BufferHandle)"/>
 	static ulong OwnerOf( TextureHandle texture ) => texture.Index | ((ulong)texture.Generation << 32);
 
-	void DestroyViewLater( ulong view ) => Defer( new Garbage( new ViewRecord { View = view }, imageViewOnly: true ) );
+	void DestroyViewLater( ulong view ) => Defer( new Garbage( GarbageKind.ImageView, Native: view ) );
 
 	/// <summary>Free a buffer at once: only when no pending work can use it.</summary>
 	void FreeBufferNow( in BufferRecord record ) => FreeBufferNow( record.Buffer, record.Memory, record.BindlessSlot );

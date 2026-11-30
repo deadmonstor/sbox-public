@@ -2,6 +2,12 @@ using Borealis.Gpu.Vulkan;
 
 namespace Borealis.Gpu;
 
+internal sealed class PersistentDescriptorPool( ulong handle )
+{
+	public readonly ulong Handle = handle;
+	public int Sets;
+}
+
 /// <summary>
 /// A descriptor set that lives until it's destroyed (<see cref="Device.CreateBindingSet"/>), written once and bound by
 /// <see cref="CommandList.SetBindingSet"/> as often as needed. Default is none.
@@ -17,6 +23,9 @@ internal struct BindingSetRecord
 	public ulong Set;
 	public ulong SetLayout;
 	public BindingLayoutHandle Layout;
+	public BindingSlot[] Slots;
+	public PersistentDescriptorPool Pool;
+	public bool MissingResource;
 
 	/// <summary>What it holds, as last written, so a resource remade or moved in place can be written again.</summary>
 	public List<Binding> Bindings;
@@ -27,11 +36,27 @@ public sealed unsafe partial class Device
 	internal readonly HandlePool<BindingSetRecord> BindingSets = new( "binding set" );
 	internal ref BindingSetRecord Get( BindingSetHandle handle ) => ref BindingSets.Get( handle.Index, handle.Generation );
 
-	// Persistent sets come from pools that are never reset; a destroyed set goes back to a free list for its layout once
-	// the GPU is done with it, so pools need no free flag. The lists go with their layout: the driver may give a later
-	// layout the same Vulkan handle
-	readonly List<ulong> bindingSetPools = new();
-	readonly Dictionary<BindingLayoutHandle, Stack<ulong>> freeBindingSets = new();
+	readonly List<PersistentDescriptorPool> bindingSetPools = new();
+	readonly Dictionary<BindingLayoutHandle, PersistentLayout> persistentLayouts = new();
+
+	sealed class PersistentLayout( LayoutRecord layout )
+	{
+		public readonly ulong Handle = layout.SetLayout;
+		public readonly BindingSlot[] Slots = layout.Slots;
+		public readonly Stack<(PersistentDescriptorPool Pool, ulong Set)> Free = new();
+		public int Versions;
+		public bool Retired;
+	}
+
+	internal BindingSetRecord GetBindingSetForRecording( BindingSetHandle handle )
+	{
+		lock ( bindingSetPools )
+		{
+			var record = Get( handle );
+			if ( record.MissingResource ) throw new InvalidOperationException( "A persistent binding set refers to a destroyed resource" );
+			return record;
+		}
+	}
 
 	/// <summary>
 	/// Make a persistent descriptor set of <paramref name="layout"/> holding <paramref name="bindings"/>. Its contents stay
@@ -39,28 +64,29 @@ public sealed unsafe partial class Device
 	/// </summary>
 	public BindingSetHandle CreateBindingSet( BindingLayoutHandle layout, ReadOnlySpan<Binding> bindings )
 	{
-		var setLayout = Get( layout ).SetLayout;
-		ulong set;
-		List<Binding> held;
-		lock ( bindingSetPools )
-		{
-			set = freeBindingSets.TryGetValue( layout, out var free ) && free.Count > 0 ? free.Pop() : AllocatePersistentSet( setLayout );
-			held = freeBindingLists.TryPop( out var list ) ? list : new List<Binding>( bindings.Length );
-		}
-
-		var record = new BindingSetRecord { Set = set, SetLayout = setLayout, Layout = layout, Bindings = held };
 		var gated = EnterGate();
 		try
 		{
-			WriteDescriptors( set, bindings );
-			Track( held, bindings );
-			var (index, generation) = BindingSets.Add( record );
-			return new BindingSetHandle( index, generation );
-		}
-		catch
-		{
-			FreeSet( record );
-			throw;
+			lock ( bindingSetPools )
+			{
+				var native = LiveLayout( layout );
+				if ( !persistentLayouts.TryGetValue( layout, out var owner ) ) persistentLayouts.Add( layout, owner = new( native ) );
+				var record = RentSet( layout, owner, bindings.Length );
+				try
+				{
+					Track( record.Bindings, bindings );
+					WriteDescriptors( record.Set, System.Runtime.InteropServices.CollectionsMarshal.AsSpan( record.Bindings ) );
+					var (index, generation) = BindingSets.Add( record );
+					var handle = new BindingSetHandle( index, generation );
+					TrackResources( handle, record.Bindings, add: true );
+					return handle;
+				}
+				catch
+				{
+					FreeSet( record );
+					throw;
+				}
+			}
 		}
 		finally
 		{
@@ -69,16 +95,34 @@ public sealed unsafe partial class Device
 	}
 
 	/// <summary>
-	/// Rewrite some of a persistent set's bindings. The caller makes sure no submitted work that hasn't finished uses it.
+	/// Rewrite some bindings for future recordings. Command lists that already bound it retain the previous version.
 	/// </summary>
 	public void WriteBindingSet( BindingSetHandle bindingSet, ReadOnlySpan<Binding> bindings )
 	{
 		var gated = EnterGate();
 		try
 		{
-			ref var record = ref Get( bindingSet );
-			WriteDescriptors( record.Set, bindings );
-			Track( record.Bindings, bindings );
+			lock ( bindingSetPools )
+			{
+				ref var record = ref Get( bindingSet );
+				var next = RentSet( record.Layout, persistentLayouts[record.Layout], record.Bindings.Count + bindings.Length );
+				try
+				{
+					next.Bindings.AddRange( record.Bindings );
+					Track( next.Bindings, bindings );
+					WriteDescriptors( next.Set, System.Runtime.InteropServices.CollectionsMarshal.AsSpan( next.Bindings ) );
+				}
+				catch
+				{
+					FreeSet( next );
+					throw;
+				}
+
+				TrackResources( bindingSet, record.Bindings, add: false );
+				TrackResources( bindingSet, next.Bindings, add: true );
+				DeferSet( record );
+				record = next;
+			}
 		}
 		finally
 		{
@@ -86,12 +130,28 @@ public sealed unsafe partial class Device
 		}
 	}
 
+	readonly Dictionary<ulong, int> bindingIndices = new();
+	static ulong BindingIndexKey( in Binding binding ) => (ulong)(uint)binding.Slot << 32 | (uint)binding.ArrayElement;
+
 	// Lists of what persistent sets hold, kept for the next set: view sets are made and destroyed every frame
 	readonly Stack<List<Binding>> freeBindingLists = new();
 
 	/// <summary>What a persistent set holds after <paramref name="bindings"/> are written to it; allocates nothing once the list has room.</summary>
-	static void Track( List<Binding> held, ReadOnlySpan<Binding> bindings )
+	void Track( List<Binding> held, ReadOnlySpan<Binding> bindings )
 	{
+		if ( held.Count + bindings.Length > 16 )
+		{
+			bindingIndices.Clear();
+			for ( int i = 0; i < held.Count; i++ ) bindingIndices[BindingIndexKey( held[i] )] = i;
+			foreach ( ref readonly var binding in bindings )
+			{
+				var key = BindingIndexKey( binding );
+				if ( bindingIndices.TryAdd( key, held.Count ) ) held.Add( binding );
+				else held[bindingIndices[key]] = binding;
+			}
+			return;
+		}
+
 		foreach ( ref readonly var binding in bindings )
 		{
 			var i = held.Count - 1;
@@ -102,6 +162,57 @@ public sealed unsafe partial class Device
 	}
 
 	readonly List<Binding> rewrites = new();
+	readonly HashSet<BindingSetHandle> setsToRewrite = new();
+
+	internal readonly record struct BoundResource( int Kind, uint Index, uint Generation )
+	{
+		public static BoundResource Of( BufferHandle handle ) => new( 1, handle.Index, handle.Generation );
+		public static BoundResource Of( TextureHandle handle ) => new( 2, handle.Index, handle.Generation );
+		public static BoundResource Of( TextureViewHandle handle ) => new( 3, handle.Index, handle.Generation );
+		public static BoundResource Of( SamplerHandle handle ) => new( 4, handle.Index, handle.Generation );
+		public static BoundResource Of( in Binding binding ) => binding.Type switch
+		{
+			BindingType.SampledTexture or BindingType.StorageTexture => binding.View.IsValid ? Of( binding.View ) : Of( binding.Texture ),
+			BindingType.UniformBuffer or BindingType.UniformBufferDynamic or BindingType.StorageBuffer => Of( binding.Buffer ),
+			_ => Of( binding.Sampler ),
+		};
+	}
+
+	readonly Dictionary<BoundResource, HashSet<BindingSetHandle>> setsByResource = new();
+	readonly Stack<HashSet<BindingSetHandle>> freeSetOwners = new();
+
+	void TrackResources( BindingSetHandle handle, List<Binding> bindings, bool add )
+	{
+		foreach ( var binding in bindings )
+		{
+			var resource = BoundResource.Of( binding );
+			if ( add )
+			{
+				if ( !setsByResource.TryGetValue( resource, out var uses ) )
+					setsByResource.Add( resource, uses = freeSetOwners.TryPop( out var free ) ? free : new() );
+				uses.Add( handle );
+			}
+			else if ( setsByResource.TryGetValue( resource, out var uses ) && uses.Remove( handle ) && uses.Count == 0 )
+			{
+				setsByResource.Remove( resource );
+				freeSetOwners.Push( uses );
+			}
+		}
+	}
+
+	// Under bindingSetPools, together with removal of the resource's live handle.
+	void InvalidateSets( BoundResource resource )
+	{
+		if ( !setsByResource.Remove( resource, out var uses ) ) return;
+		foreach ( var handle in uses ) Get( handle ).MissingResource = true;
+		uses.Clear();
+		freeSetOwners.Push( uses );
+	}
+
+	void AddSetUsers( BoundResource resource )
+	{
+		if ( setsByResource.TryGetValue( resource, out var uses ) ) setsToRewrite.UnionWith( uses );
+	}
 
 	/// <summary>
 	/// Write again every binding of every persistent set that names a resource <paramref name="names"/> picks: one remade
@@ -110,31 +221,111 @@ public sealed unsafe partial class Device
 	/// </summary>
 	int RewriteSets<T>( T names ) where T : IBindingFilter
 	{
-		var written = 0;
-		var limit = BindingSets.Limit;
-		for ( uint index = 1; index < limit; index++ )
+		lock ( bindingSetPools )
 		{
-			ref var record = ref BindingSets.At( index, out _ );
-			if ( record.Set == 0 || record.Bindings is not { } held ) continue;
-
-			rewrites.Clear();
-			foreach ( var binding in held )
+			var written = 0;
+			names.Collect( this );
+			try
 			{
-				if ( names.Names( binding ) ) rewrites.Add( binding );
+				foreach ( var handle in setsToRewrite )
+				{
+					ref var record = ref Get( handle );
+					if ( record.MissingResource ) continue;
+					rewrites.Clear();
+					foreach ( var binding in record.Bindings ) if ( names.Names( binding ) ) rewrites.Add( binding );
+					WriteDescriptors( record.Set, System.Runtime.InteropServices.CollectionsMarshal.AsSpan( rewrites ) );
+					written += rewrites.Count;
+				}
+				return written;
 			}
-
-			if ( rewrites.Count == 0 ) continue;
-			WriteDescriptors( record.Set, System.Runtime.InteropServices.CollectionsMarshal.AsSpan( rewrites ) );
-			written += rewrites.Count;
+			finally
+			{
+				rewrites.Clear();
+				setsToRewrite.Clear();
+			}
 		}
+	}
 
-		rewrites.Clear();
-		return written;
+	readonly List<(BindingSetHandle Handle, BindingSetRecord Next)> descriptorVersions = new();
+	readonly Dictionary<TextureViewHandle, ulong> replacementViews = new();
+	readonly Dictionary<SamplerHandle, SamplerRecord> samplerVersions = new();
+
+	int PrepareDescriptorVersions<T>( T names ) where T : IBindingFilter
+	{
+		lock ( bindingSetPools )
+		{
+			var changed = 0;
+			names.Collect( this );
+			try
+			{
+				foreach ( var handle in setsToRewrite )
+				{
+					ref var old = ref Get( handle );
+					if ( old.MissingResource ) continue;
+					var next = RentSet( old.Layout, persistentLayouts[old.Layout], old.Bindings.Count );
+					try
+					{
+						next.Bindings.AddRange( old.Bindings );
+						WriteDescriptors( next.Set, System.Runtime.InteropServices.CollectionsMarshal.AsSpan( next.Bindings ), stagedResources: true );
+						descriptorVersions.Add( (handle, next) );
+						foreach ( var binding in next.Bindings ) if ( names.Names( binding ) ) changed++;
+					}
+					catch
+					{
+						FreeSet( next );
+						throw;
+					}
+				}
+				return changed;
+			}
+			finally
+			{
+				setsToRewrite.Clear();
+			}
+		}
+	}
+
+	void PublishDescriptorVersions()
+	{
+		lock ( bindingSetPools )
+		{
+			foreach ( var (handle, next) in descriptorVersions )
+			{
+				ref var old = ref Get( handle );
+				DeferSet( old );
+				old = next;
+			}
+			descriptorVersions.Clear();
+		}
+		Bindless.PublishVersion();
+	}
+
+	void CancelDescriptorVersions()
+	{
+		foreach ( var (_, next) in descriptorVersions ) FreeSet( next );
+		descriptorVersions.Clear();
+		Bindless.CancelVersion();
+	}
+
+	bool TryPrepareBindlessPublication( QueueWaitReason reason, out bool waited, out SyncPoint graphics, out SyncPoint compute )
+	{
+		Flush();
+		graphics = LastFlushed( QueueType.Graphics );
+		compute = Capabilities.AsyncCompute ? LastFlushed( QueueType.Compute ) : default;
+		waited = false;
+		var idle = (!graphics.IsValid || SeenToFinish( graphics )) && (!compute.IsValid || SeenToFinish( compute ));
+		if ( IsLost ) return false;
+		if ( idle || Bindless.TryStageVersion() ) return true;
+
+		// Only devices without spare update-after-bind descriptor capacity (or an exhausted pool) need an idle fallback.
+		waited = WaitSubmitted( reason );
+		return waited;
 	}
 
 	/// <summary>Which bindings <see cref="RewriteSets"/> writes again.</summary>
 	internal interface IBindingFilter
 	{
+		void Collect( Device device );
 		bool Names( in Binding binding );
 	}
 
@@ -144,12 +335,37 @@ public sealed unsafe partial class Device
 		var gated = EnterGate();
 		try
 		{
-			DeferSet( BindingSets.Remove( bindingSet.Index, bindingSet.Generation ) );
+			lock ( bindingSetPools )
+			{
+				var record = BindingSets.Remove( bindingSet.Index, bindingSet.Generation );
+				TrackResources( bindingSet, record.Bindings, add: false );
+				DeferSet( record );
+			}
 		}
 		finally
 		{
 			if ( gated ) ExitGate();
 		}
+	}
+
+	BindingSetRecord RentSet( BindingLayoutHandle layout, PersistentLayout owner, int capacity )
+	{
+		var (pool, set) = owner.Free.TryPop( out var spare ) ? spare : AllocatePersistentSet( owner.Handle );
+		var held = freeBindingLists.TryPop( out var list ) ? list : new List<Binding>( capacity );
+		owner.Versions++;
+		return new BindingSetRecord { Set = set, SetLayout = owner.Handle, Pool = pool, Layout = layout, Slots = owner.Slots, Bindings = held };
+	}
+
+	void RetireBindingLayout( BindingLayoutHandle layout, ulong native )
+	{
+		if ( persistentLayouts.TryGetValue( layout, out var owner ) )
+		{
+			owner.Retired = true;
+			while ( owner.Free.TryPop( out var spare ) ) ReleaseNativeSet( spare.Pool, spare.Set );
+			if ( owner.Versions != 0 ) return;
+			persistentLayouts.Remove( layout );
+		}
+		Defer( () => Vk.vkDestroyDescriptorSetLayout( Vk.Device, native, null ) );
 	}
 
 	void FreeSet( in BindingSetRecord record )
@@ -162,9 +378,18 @@ public sealed unsafe partial class Device
 				freeBindingLists.Push( held );
 			}
 
-			if ( !Layouts.IsAlive( record.Layout.Index, record.Layout.Generation ) ) return;
-			if ( !freeBindingSets.TryGetValue( record.Layout, out var free ) ) freeBindingSets[record.Layout] = free = new();
-			free.Push( record.Set );
+			var owner = persistentLayouts[record.Layout];
+			owner.Versions--;
+			if ( !owner.Retired ) owner.Free.Push( (record.Pool, record.Set) );
+			else
+			{
+				ReleaseNativeSet( record.Pool, record.Set );
+				if ( owner.Versions == 0 )
+				{
+					persistentLayouts.Remove( record.Layout );
+					Vk.vkDestroyDescriptorSetLayout( Vk.Device, owner.Handle, null );
+				}
+			}
 		}
 	}
 
@@ -224,22 +449,34 @@ public sealed unsafe partial class Device
 		Bindless.SetDefaults( Get( texture ).View, Get( storage ).StorageView, Get( sampler ).Sampler, Get( buffer ).Buffer, bufferSize );
 	}
 
-	ulong AllocatePersistentSet( ulong setLayout )
+	(PersistentDescriptorPool Pool, ulong Set) AllocatePersistentSet( ulong setLayout )
 	{
 		for ( int attempt = 0; ; attempt++ )
 		{
 			if ( bindingSetPools.Count > 0 )
 			{
 				var pool = bindingSetPools[^1];
-				var allocate = new VkDescriptorSetAllocateInfo { sType = VkStructureType.DescriptorSetAllocateInfo, descriptorPool = pool, descriptorSetCount = 1, pSetLayouts = &setLayout };
+				var allocate = new VkDescriptorSetAllocateInfo { sType = VkStructureType.DescriptorSetAllocateInfo, descriptorPool = pool.Handle, descriptorSetCount = 1, pSetLayouts = &setLayout };
 				ulong set;
 				var result = Vk.vkAllocateDescriptorSets( Vk.Device, &allocate, &set );
-				if ( result == VkResult.Success ) return set;
+				if ( result == VkResult.Success )
+				{
+					pool.Sets++;
+					return (pool, set);
+				}
 				if ( result is not (VkResult.ErrorOutOfPoolMemory or VkResult.ErrorFragmentedPool) || attempt > 0 ) result.Check( "vkAllocateDescriptorSets" );
 			}
 
-			bindingSetPools.Add( CreatePersistentPool() );
+			bindingSetPools.Add( new PersistentDescriptorPool( CreatePersistentPool() ) );
 		}
+	}
+
+	void ReleaseNativeSet( PersistentDescriptorPool pool, ulong set )
+	{
+		Vk.vkFreeDescriptorSets( Vk.Device, pool.Handle, 1, &set ).Check( "vkFreeDescriptorSets" );
+		if ( --pool.Sets != 0 ) return;
+		bindingSetPools.Remove( pool );
+		Vk.vkDestroyDescriptorPool( Vk.Device, pool.Handle, null );
 	}
 
 	ulong CreatePersistentPool()
@@ -251,7 +488,7 @@ public sealed unsafe partial class Device
 		sizes[3] = new VkDescriptorPoolSize { type = VkDescriptorType.SampledImage, descriptorCount = 16384 };
 		sizes[4] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageImage, descriptorCount = 256 };
 		sizes[5] = new VkDescriptorPoolSize { type = VkDescriptorType.Sampler, descriptorCount = 8192 };
-		var info = new VkDescriptorPoolCreateInfo { sType = VkStructureType.DescriptorPoolCreateInfo, maxSets = 1024, poolSizeCount = 6, pPoolSizes = sizes };
+		var info = new VkDescriptorPoolCreateInfo { sType = VkStructureType.DescriptorPoolCreateInfo, flags = Vulkan.Vk.PoolFreeDescriptorSet, maxSets = 1024, poolSizeCount = 6, pPoolSizes = sizes };
 		ulong created;
 		Vk.vkCreateDescriptorPool( Vk.Device, &info, null, &created ).Check( "vkCreateDescriptorPool" );
 		return created;
@@ -261,14 +498,27 @@ public sealed unsafe partial class Device
 	{
 		lock ( bindingSetPools )
 		{
-			foreach ( var pool in bindingSetPools ) Vk.vkDestroyDescriptorPool( Vk.Device, pool, null );
+			foreach ( var pool in bindingSetPools ) Vk.vkDestroyDescriptorPool( Vk.Device, pool.Handle, null );
+			foreach ( var owner in persistentLayouts.Values )
+				if ( owner.Retired ) Vk.vkDestroyDescriptorSetLayout( Vk.Device, owner.Handle, null );
 			bindingSetPools.Clear();
-			freeBindingSets.Clear();
+			persistentLayouts.Clear();
 		}
 	}
 
 	/// <summary>Write <paramref name="bindings"/> into a descriptor set.</summary>
-	internal void WriteDescriptors( ulong descriptorSet, ReadOnlySpan<Binding> bindings )
+	internal void WriteDescriptors( ulong descriptorSet, ReadOnlySpan<Binding> bindings, bool stagedResources = false )
+	{
+		const int batchSize = 32;
+		while ( !bindings.IsEmpty )
+		{
+			var count = Math.Min( batchSize, bindings.Length );
+			WriteDescriptorBatch( descriptorSet, bindings[..count], stagedResources );
+			bindings = bindings[count..];
+		}
+	}
+
+	void WriteDescriptorBatch( ulong descriptorSet, ReadOnlySpan<Binding> bindings, bool stagedResources )
 	{
 		var writes = stackalloc VkWriteDescriptorSet[Math.Max( bindings.Length, 1 )];
 		var buffers = stackalloc VkDescriptorBufferInfo[Math.Max( bindings.Length, 1 )];
@@ -306,7 +556,7 @@ public sealed unsafe partial class Device
 
 				case BindingType.SampledTexture:
 					{
-						var view = binding.View.IsValid ? Get( binding.View ).View : binding.Srgb ? Get( binding.Texture ).SrgbView : Get( binding.Texture ).View;
+						var view = ImageViewFor( binding, TextureUsage.Sampled, stagedResources );
 						if ( view == 0 ) throw NoView( binding, "sampled" );
 						var imageLayout = binding.Layout == ImageLayout.Undefined ? VkImageLayout.ReadOnlyOptimal : binding.Layout.ToVk();
 						images[i] = new VkDescriptorImageInfo { imageView = view, imageLayout = imageLayout };
@@ -317,7 +567,7 @@ public sealed unsafe partial class Device
 
 				case BindingType.StorageTexture:
 					{
-						var view = binding.View.IsValid ? Get( binding.View ).View : Get( binding.Texture ).StorageView;
+						var view = ImageViewFor( binding, TextureUsage.Storage, stagedResources );
 						if ( view == 0 ) throw NoView( binding, "storage" );
 						images[i] = new VkDescriptorImageInfo { imageView = view, imageLayout = VkImageLayout.General };
 						writes[i].descriptorType = VkDescriptorType.StorageImage;
@@ -326,7 +576,8 @@ public sealed unsafe partial class Device
 					}
 
 				default:
-					images[i] = new VkDescriptorImageInfo { sampler = Get( binding.Sampler ).Sampler };
+					var sampler = stagedResources && samplerVersions.TryGetValue( binding.Sampler, out var next ) ? next.Sampler : Get( binding.Sampler ).Sampler;
+					images[i] = new VkDescriptorImageInfo { sampler = sampler };
 					writes[i].descriptorType = VkDescriptorType.Sampler;
 					writes[i].pImageInfo = &images[i];
 					break;
@@ -334,6 +585,21 @@ public sealed unsafe partial class Device
 		}
 
 		Vk.vkUpdateDescriptorSets( Vk.Device, (uint)bindings.Length, writes, 0, null );
+	}
+
+	ulong ImageViewFor( in Binding binding, TextureUsage role, bool stagedResources )
+	{
+		if ( binding.View.IsValid )
+		{
+			ref var view = ref Get( binding.View );
+			if ( (view.Roles & role) == 0 ) throw new ArgumentException( $"Binding {binding.Slot}: the view does not support {role}" );
+			return stagedResources && replacementViews.TryGetValue( binding.View, out var made ) ? made : view.View;
+		}
+
+		var texture = binding.Texture;
+		if ( stagedResources && takingImageOf.TryGetValue( texture, out var replacement ) ) texture = replacement;
+		ref var record = ref Get( texture );
+		return role == TextureUsage.Storage ? record.StorageView : binding.Srgb ? record.SrgbView : record.View;
 	}
 
 	// Without the null descriptor feature an empty view is undefined behaviour on the GPU (a write through one can fault): the

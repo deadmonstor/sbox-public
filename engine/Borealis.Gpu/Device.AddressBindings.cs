@@ -25,19 +25,19 @@ public sealed unsafe partial class Device
 	/// </summary>
 	const int UnboundKept = 8192, UnboundKeptWithBuffers = 131072;
 
-	// Ranges bound now, by base address, and the last taken back (a ring)
-	readonly Dictionary<ulong, AddressRange> boundRanges = new();
+	// Different objects and virtual ranges can overlap, including driver-internal ranges with the same base.
+	readonly record struct RangeKey( VkObjectType Type, ulong Object, ulong Base, ulong Size, bool Internal );
+	readonly Dictionary<RangeKey, AddressRange> boundRanges = new();
 	AddressRange[] unboundRanges = new AddressRange[UnboundKept];
 	int unboundNext, unboundCount;
 	readonly object addressLock = new();
 
-	// Where each resource the driver reported is on the GPU, by its block and offset, so freeing it takes its range back
-	readonly Dictionary<(ulong Memory, ulong Offset), ulong> placedAt = new();
+	// Most placements report just one range: only allocate a collection for additional ones.
+	readonly record struct PlacementRanges( RangeKey First, HashSet<RangeKey> Extra );
+	readonly Dictionary<(ulong Memory, ulong Offset), PlacementRanges> placedAt = new();
 
-	// What this thread is binding to memory now, which a binding report during the call is about
-	[ThreadStatic] static VkObjectType bindingType;
-	[ThreadStatic] static string bindingName;
-	[ThreadStatic] static ulong bindingMemory, bindingOffset;
+	internal readonly record struct BindingContext( Device Device, VkObjectType Type, ulong Object, string Name, ulong Memory, ulong Offset );
+	[ThreadStatic] static BindingContext bindingContext;
 
 	// The messenger the driver's binding reports come to: one of their own, made once the device has the extension
 	ulong bindingMessenger;
@@ -85,13 +85,11 @@ public sealed unsafe partial class Device
 	}
 
 	/// <summary>While a resource is bound to memory: what a binding report during the call names.</summary>
-	internal readonly ref struct BindingScope( bool set )
+	internal readonly ref struct BindingScope( BindingContext previous, bool active )
 	{
 		public void Dispose()
 		{
-			if ( !set ) return;
-			bindingType = VkObjectType.Unknown;
-			bindingName = null;
+			if ( active ) bindingContext = previous;
 		}
 	}
 
@@ -99,13 +97,12 @@ public sealed unsafe partial class Device
 	/// Name the binding reports this thread gets, until the scope ends, after a <paramref name="type"/> called <paramref name="name"/>
 	/// bound to <paramref name="memory"/>.
 	/// </summary>
-	BindingScope BindingMemory( VkObjectType type, string name, in Allocation memory )
+	BindingScope BindingMemory( VkObjectType type, ulong handle, string name, in Allocation memory )
 	{
 		if ( !AddressReports ) return default;
-		bindingType = type;
-		bindingName = name;
-		(bindingMemory, bindingOffset) = (memory.Memory, memory.Offset);
-		return new BindingScope( true );
+		var previous = bindingContext;
+		bindingContext = new( this, type, handle, name, memory.Memory, memory.Offset );
+		return new BindingScope( previous, true );
 	}
 
 	/// <summary>Note a buffer's address range (<see cref="BufferAddresses"/>), once it's bound to <paramref name="memory"/>.</summary>
@@ -118,10 +115,25 @@ public sealed unsafe partial class Device
 		var range = new AddressRange( address, (ulong)size, VkObjectType.Buffer, name, false, FrameNumber, Stopwatch.GetTimestamp() );
 		lock ( addressLock )
 		{
-			if ( boundRanges.Remove( address, out var replaced ) ) TakeBack( replaced );
-			boundRanges[address] = range;
-			placedAt[(memory.Memory, memory.Offset)] = address;
+			var key = new RangeKey( range.Type, buffer, range.Base, range.Size, false );
+			boundRanges[key] = range;
+			Place( (memory.Memory, memory.Offset), key );
 		}
+	}
+
+	void Place( (ulong Memory, ulong Offset) at, RangeKey key )
+	{
+		if ( !placedAt.TryGetValue( at, out var keys ) ) placedAt.Add( at, new( key, null ) );
+		else if ( keys.First != key )
+		{
+			if ( keys.Extra is null ) placedAt[at] = keys = keys with { Extra = new() };
+			keys.Extra.Add( key );
+		}
+	}
+
+	void RetireRange( RangeKey key )
+	{
+		if ( boundRanges.Remove( key, out var range ) ) TakeBack( range with { Frame = FrameNumber, Ticks = Stopwatch.GetTimestamp() } );
 	}
 
 	/// <summary>Free a resource's memory, taking back the range the driver reported (or <see cref="NoteBufferAddress"/> noted) for it.</summary>
@@ -131,7 +143,11 @@ public sealed unsafe partial class Device
 		{
 			lock ( addressLock )
 			{
-				if ( placedAt.Remove( (memory.Memory, memory.Offset), out var at ) && boundRanges.Remove( at, out var bound ) ) TakeBack( bound with { Frame = FrameNumber, Ticks = Stopwatch.GetTimestamp() } );
+				if ( placedAt.Remove( (memory.Memory, memory.Offset), out var keys ) )
+				{
+					RetireRange( keys.First );
+					if ( keys.Extra is { } extra ) foreach ( var key in extra ) RetireRange( key );
+				}
 			}
 		}
 
@@ -160,22 +176,27 @@ public sealed unsafe partial class Device
 		if ( binding == null ) return;
 
 		var objects = (VkDebugUtilsObjectNameInfoEXT*)data->pObjects;
-		var reported = data->objectCount > 0 && objects != null ? objects[0].objectType : VkObjectType.Unknown;
-		var range = new AddressRange( binding->baseAddress, binding->size, bindingName is null ? reported : bindingType, bindingName, (binding->flags & 1) != 0, FrameNumber, Stopwatch.GetTimestamp() );
+		var isInternal = (binding->flags & 1) != 0;
+		var reported = data->objectCount > 0 && objects != null ? objects[0] : default;
+		var context = bindingContext;
+		var scoped = context.Device == this && !isInternal && (reported.objectHandle == 0 || reported.objectType == context.Type && reported.objectHandle == context.Object);
+		for ( uint i = 1; !scoped && context.Device == this && !isInternal && objects != null && i < data->objectCount; i++ )
+			scoped = objects[i].objectType == context.Type && objects[i].objectHandle == context.Object;
+		var type = scoped ? context.Type : reported.objectType;
+		var key = new RangeKey( type, scoped ? context.Object : reported.objectHandle, binding->baseAddress, binding->size, isInternal );
+		var range = new AddressRange( key.Base, key.Size, key.Type, scoped ? context.Name : null, isInternal, FrameNumber, Stopwatch.GetTimestamp() );
 
 		lock ( addressLock )
 		{
 			if ( binding->bindingType == 0 )
 			{
-				// A range bound where another still was (its resource freed without the device seeing it) takes it back
-				if ( boundRanges.Remove( range.Base, out var replaced ) ) TakeBack( replaced );
-				boundRanges[range.Base] = range;
-				if ( bindingName is not null ) placedAt[(bindingMemory, bindingOffset)] = range.Base;
+				boundRanges[key] = range;
+				if ( scoped ) Place( (context.Memory, context.Offset), key );
 				return;
 			}
 
 			// Taken back by the driver (its block freed): kept with what was bound there
-			if ( boundRanges.Remove( range.Base, out var bound ) ) range = range with { Type = bound.Type, Name = bound.Name };
+			if ( boundRanges.Remove( key, out var bound ) ) range = range with { Name = bound.Name };
 			TakeBack( range );
 		}
 	}

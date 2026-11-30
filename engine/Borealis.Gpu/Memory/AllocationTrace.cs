@@ -23,6 +23,7 @@ internal static class AllocationTrace
 	}
 
 	static readonly Entry[] entries = Enabled ? new Entry[Capacity] : null;
+	static readonly object traceLock = Enabled ? new() : null;
 	static long next;
 
 	/// <summary>Flags for an entry: an image, content, large block, own allocation, made ahead on a worker; or a present.</summary>
@@ -30,18 +31,21 @@ internal static class AllocationTrace
 
 	public static void Note( bool free, ulong size, int type, byte flags, ulong frame, long start, long duration )
 	{
-		var i = System.Threading.Interlocked.Increment( ref next ) - 1;
-		entries[i & (Capacity - 1)] = new Entry
+		lock ( traceLock )
 		{
-			Ticks = start,
-			Duration = duration,
-			Size = size,
-			Frame = frame,
-			Type = type,
-			Thread = Environment.CurrentManagedThreadId,
-			Flags = flags,
-			Free = free,
-		};
+			entries[next & (Capacity - 1)] = new Entry
+			{
+				Ticks = start,
+				Duration = duration,
+				Size = size,
+				Frame = frame,
+				Type = type,
+				Thread = Environment.CurrentManagedThreadId,
+				Flags = flags,
+				Free = free,
+			};
+			next++;
+		}
 	}
 
 	/// <summary>
@@ -51,13 +55,20 @@ internal static class AllocationTrace
 	public static string Dump( long sinceTicks = 0 )
 	{
 		if ( !Enabled ) return "allocation trace off (BOREALIS_ALLOC_TRACE=1)";
-		var count = Math.Min( System.Threading.Interlocked.Read( ref next ), Capacity );
-		var first = System.Threading.Interlocked.Read( ref next ) - count;
+		Entry[] snapshot;
+		lock ( traceLock )
+		{
+			var count = (int)Math.Min( next, Capacity );
+			var first = (int)((next - count) & (Capacity - 1));
+			snapshot = GC.AllocateUninitializedArray<Entry>( count );
+			var tail = Math.Min( Capacity - first, count );
+			Array.Copy( entries, first, snapshot, 0, tail );
+			Array.Copy( entries, 0, snapshot, tail, count - tail );
+		}
 		var sb = new StringBuilder();
 		var origin = sinceTicks;
-		for ( var n = first; n < first + count; n++ )
+		foreach ( ref readonly var e in snapshot.AsSpan() )
 		{
-			var e = entries[n & (Capacity - 1)];
 			if ( e.Ticks < sinceTicks ) continue;
 			if ( origin == 0 ) origin = e.Ticks;
 			var ms = (e.Ticks - origin) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;

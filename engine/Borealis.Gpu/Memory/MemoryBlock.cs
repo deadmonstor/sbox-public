@@ -6,14 +6,14 @@ namespace Borealis.Gpu.Memory;
 /// One <c>vkAllocateMemory</c> allocation, suballocated with a two-level segregated fit (TLSF): free ranges sit in lists
 /// by size class, and two bitmaps find the smallest class with room in constant time, whatever the number of ranges.
 /// Every range, free or used, is a node linked to its neighbours in address order, so a free merges with them at once.
-/// Host-visible blocks stay mapped.
+/// Coherent host-visible blocks stay mapped.
 /// </summary>
 internal sealed class MemoryBlock
 {
 	public ulong Memory;
 	public nint Mapped;
 	public int TypeIndex;
-	public bool Dedicated;
+	public bool Dedicated { get; }
 	public bool Images;
 
 	/// <summary>Whether it's a large block (<see cref="MemoryAllocator.LargeBlockSize"/>), for allocations too big for the small ones.</summary>
@@ -42,6 +42,10 @@ internal sealed class MemoryBlock
 
 	/// <summary>Whether it's empty and kept as a spare in the allocator's list of them.</summary>
 	public bool Spare;
+	internal MemoryBlock FitPrevious, FitNext;
+	internal int FitClass = -1;
+	internal ulong Serial;
+	internal int AllIndex, KindIndex, SpareIndex, HeapSpareIndex, SizeSpareIndex;
 
 	/// <summary>
 	/// Whether it's being emptied (<see cref="MemoryAllocator.Draining"/>): nothing new goes in, and what's in it that can be
@@ -79,17 +83,20 @@ internal sealed class MemoryBlock
 		public ulong Owner;
 	}
 
-	Node[] nodes = new Node[8];
+	Node[] nodes;
 	int nodeCount;
 	int spareNodes = -1;
 	ulong firstLevels;
 	readonly uint[] secondLevels;
 	readonly int[] heads;
 
-	public MemoryBlock( ulong size )
+	public MemoryBlock( ulong size, bool dedicated = false )
 	{
 		ArgumentOutOfRangeException.ThrowIfZero( size );
 		Size = size;
+		Dedicated = dedicated;
+		if ( dedicated ) return;
+		nodes = new Node[8];
 		var levels = Class( size ).First + 1;
 		secondLevels = new uint[levels];
 		heads = new int[levels * SecondLevels];
@@ -103,7 +110,11 @@ internal sealed class MemoryBlock
 	public ulong Size { get; }
 
 	/// <summary>Free ranges: never adjacent, since a free merges with its free neighbours.</summary>
-	public int FreeRanges { get; private set; }
+	public int FreeRanges => Dedicated ? (Used < Size ? 1 : 0) : freeRanges;
+	int freeRanges;
+	ulong oneOwner;
+	ulong largestFree;
+	bool largestDirty;
 
 	/// <summary>The class a range of <paramref name="size"/> is listed in: rounded down, so its ranges are at least the class's smallest.</summary>
 	static (int First, int Second) Class( ulong size )
@@ -140,13 +151,18 @@ internal sealed class MemoryBlock
 	// Vulkan's alignments are powers of two
 	static ulong AlignUp( ulong offset, ulong alignment ) => (offset + alignment - 1) & ~(alignment - 1);
 
-	bool Holds( int node, ulong size, ulong alignment ) => AlignUp( nodes[node].Offset, alignment ) + size <= nodes[node].Offset + nodes[node].Size;
+	bool Holds( int node, ulong size, ulong alignment )
+	{
+		ref var range = ref nodes[node];
+		var pad = (0ul - range.Offset) & (alignment - 1);
+		return pad <= range.Size && size <= range.Size - pad;
+	}
 
 	// Ranges of a class checked for one that fits an alignment, before moving on: a class's list can be long
 	const int SearchLength = 8;
 
 	/// <summary>A free range that holds <paramref name="size"/> at <paramref name="alignment"/>, or -1.</summary>
-	int Find( ulong size, ulong alignment )
+	internal int Find( ulong size, ulong alignment )
 	{
 		// Nothing free as large: its class is above every free range's
 		if ( firstLevels == 0 || size > Size || Class( size ).First > 63 - BitOperations.LeadingZeroCount( firstLevels ) ) return -1;
@@ -160,27 +176,29 @@ internal sealed class MemoryBlock
 		}
 
 		// A range that holds the size at any offset
-		if ( alignment > 1 )
+		if ( alignment > 1 && alignment - 1 <= ulong.MaxValue - size )
 		{
 			(first, second) = ClassHolding( size + alignment - 1 );
 			var any = FirstFrom( first, second );
 			if ( any >= 0 ) return any;
 		}
 
-		// The class below, whose larger ranges may still hold it
+		// Alignment can make the first few ranges miss even though another range in their class or a later class fits.
+		// Walk the populated classes from the exact floor only on the fast-path miss.
 		var (lowFirst, lowSecond) = Class( size );
-		if ( (lowFirst, lowSecond) == ClassHolding( size ) ) return -1;
-		tries = SearchLength;
-		for ( var node = heads[lowFirst * SecondLevels + lowSecond]; node >= 0 && tries-- > 0; node = nodes[node].NextFree )
+		for ( var head = FirstFrom( lowFirst, lowSecond ); head >= 0; )
 		{
-			if ( Holds( node, size, alignment ) ) return node;
+			for ( var node = head; node >= 0; node = nodes[node].NextFree )
+				if ( Holds( node, size, alignment ) ) return node;
+			var (f, s) = Class( nodes[head].Size );
+			head = s == SecondLevels - 1 ? FirstFrom( f + 1, 0 ) : FirstFrom( f, s + 1 );
 		}
 
 		return -1;
 	}
 
 	/// <summary>Whether <see cref="TryAllocate"/> would find room, without taking it.</summary>
-	public bool Fits( ulong size, ulong alignment ) => Find( size, Math.Max( alignment, 1 ) ) >= 0;
+	public bool Fits( ulong size, ulong alignment ) => Dedicated ? Used == 0 && size <= Size : Find( size, Math.Max( alignment, 1 ) ) >= 0;
 
 	/// <summary>
 	/// Take <paramref name="size"/> bytes at <paramref name="alignment"/>: <paramref name="node"/> names them for
@@ -190,13 +208,27 @@ internal sealed class MemoryBlock
 	{
 		alignment = Math.Max( alignment, 1 );
 		if ( !BitOperations.IsPow2( alignment ) ) throw new ArgumentException( $"Alignment {alignment} isn't a power of two", nameof( alignment ) );
+		if ( Dedicated )
+		{
+			offset = 0;
+			node = -1;
+			if ( Used != 0 || size > Size ) return false;
+			Used = size;
+			node = 0;
+			return true;
+		}
 		node = Find( size, alignment );
 		if ( node < 0 )
 		{
 			offset = 0;
 			return false;
 		}
+		offset = Take( node, size, alignment );
+		return true;
+	}
 
+	internal ulong Take( int node, ulong size, ulong alignment )
+	{
 		RemoveFree( node );
 		var start = nodes[node].Offset;
 		var aligned = AlignUp( start, alignment );
@@ -223,14 +255,19 @@ internal sealed class MemoryBlock
 			AddFree( after );
 		}
 
-		offset = aligned;
 		Used += size;
-		return true;
+		return aligned;
 	}
 
 	/// <summary>Give back what <see cref="TryAllocate"/> handed out as <paramref name="node"/>, merging it with free neighbours.</summary>
 	public void Release( int node )
 	{
+		if ( Dedicated )
+		{
+			if ( node != 0 || Used == 0 ) throw new ArgumentException( $"Node {node} isn't allocated", nameof( node ) );
+			Used = oneOwner = 0;
+			return;
+		}
 		if ( (uint)node >= (uint)nodeCount || nodes[node].Free ) throw new ArgumentException( $"Node {node} isn't allocated", nameof( node ) );
 		Used -= nodes[node].Size;
 		nodes[node].Owner = 0;
@@ -256,11 +293,20 @@ internal sealed class MemoryBlock
 	}
 
 	/// <summary>Note what the range <paramref name="node"/> names holds: a handle, so a block being emptied can find what's in it.</summary>
-	public void SetOwner( int node, ulong owner ) => nodes[node].Owner = owner;
+	public void SetOwner( int node, ulong owner )
+	{
+		if ( Dedicated ) oneOwner = owner;
+		else nodes[node].Owner = owner;
+	}
 
 	/// <summary>Add the owners of every allocated range that has one to <paramref name="owners"/>; allocates nothing past the list's room.</summary>
 	public void CollectOwners( List<ulong> owners )
 	{
+		if ( Dedicated )
+		{
+			if ( Used != 0 && oneOwner != 0 ) owners.Add( oneOwner );
+			return;
+		}
 		for ( int node = 0; node < nodeCount; node++ )
 		{
 			if ( !nodes[node].Free && nodes[node].Size > 0 && nodes[node].Owner != 0 ) owners.Add( nodes[node].Owner );
@@ -270,6 +316,11 @@ internal sealed class MemoryBlock
 	/// <summary>Add the size of every allocated range to <paramref name="sizes"/>; allocates nothing past the list's room.</summary>
 	public void CollectSizes( List<ulong> sizes )
 	{
+		if ( Dedicated )
+		{
+			if ( Used != 0 ) sizes.Add( Used );
+			return;
+		}
 		for ( int node = 0; node < nodeCount; node++ )
 		{
 			if ( !nodes[node].Free && nodes[node].Size > 0 ) sizes.Add( nodes[node].Size );
@@ -279,6 +330,11 @@ internal sealed class MemoryBlock
 	/// <summary>Add every allocated range (offset, size) to <paramref name="ranges"/>; allocates nothing past the list's room.</summary>
 	public void CollectAllocated( List<(ulong Offset, ulong Size)> ranges )
 	{
+		if ( Dedicated )
+		{
+			if ( Used != 0 ) ranges.Add( (0, Used) );
+			return;
+		}
 		for ( int node = 0; node < nodeCount; node++ )
 		{
 			if ( !nodes[node].Free && nodes[node].Size > 0 ) ranges.Add( (nodes[node].Offset, nodes[node].Size) );
@@ -288,6 +344,11 @@ internal sealed class MemoryBlock
 	/// <summary>Add every free range (offset, size) to <paramref name="ranges"/>; allocates nothing past the list's room.</summary>
 	public void CollectFree( List<(ulong Offset, ulong Size)> ranges )
 	{
+		if ( Dedicated )
+		{
+			if ( Used < Size ) ranges.Add( (Used, Size - Used) );
+			return;
+		}
 		for ( int node = 0; node < nodeCount; node++ )
 		{
 			if ( nodes[node].Free ) ranges.Add( (nodes[node].Offset, nodes[node].Size) );
@@ -298,11 +359,7 @@ internal sealed class MemoryBlock
 	public List<(ulong Offset, ulong Size)> FreeList()
 	{
 		var list = new List<(ulong, ulong)>();
-		for ( int node = 0; node < nodeCount; node++ )
-		{
-			if ( nodes[node].Free ) list.Add( (nodes[node].Offset, nodes[node].Size) );
-		}
-
+		CollectFree( list );
 		list.Sort();
 		return list;
 	}
@@ -312,12 +369,15 @@ internal sealed class MemoryBlock
 	{
 		get
 		{
-			if ( firstLevels == 0 ) return 0;
+			if ( Dedicated ) return Size - Used;
+			if ( !largestDirty ) return largestFree;
+			largestDirty = false;
+			if ( firstLevels == 0 ) return largestFree = 0;
 			var first = 63 - BitOperations.LeadingZeroCount( firstLevels );
 			var second = 31 - BitOperations.LeadingZeroCount( secondLevels[first] );
 			ulong largest = 0;
 			for ( var node = heads[first * SecondLevels + second]; node >= 0; node = nodes[node].NextFree ) largest = Math.Max( largest, nodes[node].Size );
-			return largest;
+			return largestFree = largest;
 		}
 	}
 
@@ -356,8 +416,9 @@ internal sealed class MemoryBlock
 		if ( heads[list] >= 0 ) nodes[heads[list]].PreviousFree = node;
 		heads[list] = node;
 		secondLevels[first] |= 1u << second;
+		if ( !largestDirty && nodes[node].Size > largestFree ) largestFree = nodes[node].Size;
 		firstLevels |= 1ul << first;
-		FreeRanges++;
+		freeRanges++;
 	}
 
 	void RemoveFree( int node )
@@ -378,7 +439,8 @@ internal sealed class MemoryBlock
 
 		if ( n.NextFree >= 0 ) nodes[n.NextFree].PreviousFree = n.PreviousFree;
 		n.Free = false;
+		if ( n.Size == largestFree ) largestDirty = true;
 		n.PreviousFree = n.NextFree = -1;
-		FreeRanges--;
+		freeRanges--;
 	}
 }

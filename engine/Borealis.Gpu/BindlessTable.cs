@@ -1,3 +1,4 @@
+using System.Threading;
 using Borealis.Gpu.Vulkan;
 
 namespace Borealis.Gpu;
@@ -9,16 +10,18 @@ namespace Borealis.Gpu;
 /// Every binding is partially bound and update-after-bind; a freed slot is reused only once the device has finished
 /// the frames that could read it (the device defers removals). Texture slots 0 and 1 are never handed out: s&amp;box's
 /// shaders read a texture index of 0 as none (an image-less UI box, a disabled pipeline texture), as native's table does.
-/// Once <see cref="SetDefaults"/> has run, a slot that holds nothing (slots 0 and 1, every slot not yet handed out, and
-/// every slot once it's freed) points at the device's default of its kind, as native points freed slots at its error
-/// texture: a draw that reads an index it was never given reads zeros, never a descriptor that was never written or whose
-/// resource is gone. No slot of any array is left unwritten, so nothing relies on robustness or null descriptors.
+/// Empty slots are initialized, but are not type-generic null descriptors: the image fallback is 2D RGBA8, and the raw
+/// buffer fallback is a small bounded range. Only use indices published for the shader's image type, format and dimension;
+/// represent absence explicitly when the fallback is incompatible. Storage writes to an absent slot are never valid.
 /// </summary>
 internal sealed unsafe class BindlessTable : IDisposable
 {
 	readonly Device device;
 	readonly VkDeviceApi vk;
-	readonly ulong pool;
+	ulong pool, set;
+	readonly uint descriptorLimit, descriptorsPerVersion;
+	uint versionCount;
+	(ulong Pool, ulong Set) staged;
 	readonly object writeLock = new();
 
 	readonly SlotAllocator textures;
@@ -30,7 +33,7 @@ internal sealed unsafe class BindlessTable : IDisposable
 	public const int BufferCount = 1024;
 
 	public ulong SetLayout { get; }
-	public ulong Set { get; }
+	public ulong Set => Volatile.Read( ref set );
 
 	readonly bool buffersUpdateAfterBind;
 
@@ -79,7 +82,7 @@ internal sealed unsafe class BindlessTable : IDisposable
 		}
 	}
 
-	public BindlessTable( Device device, int textureCount, int samplerCount, int storageCount, bool storageBufferUpdateAfterBind )
+	public BindlessTable( Device device, int textureCount, int samplerCount, int storageCount, bool storageBufferUpdateAfterBind, uint descriptorLimit )
 	{
 		this.device = device;
 		vk = device.Vk;
@@ -88,6 +91,8 @@ internal sealed unsafe class BindlessTable : IDisposable
 		samplers = new SlotAllocator( samplerCount, 1, "sampler" );
 		storage = new SlotAllocator( storageCount, 1, "storage texture" );
 		buffers = new SlotAllocator( BufferCount, 1, "raw buffer" );
+		this.descriptorLimit = descriptorLimit;
+		descriptorsPerVersion = (uint)(textureCount + samplerCount + storageCount + BufferCount + 2);
 
 		var all = device.StageAll;
 		var bindings = stackalloc VkDescriptorSetLayoutBinding[6];
@@ -121,11 +126,24 @@ internal sealed unsafe class BindlessTable : IDisposable
 		vk.vkCreateDescriptorSetLayout( vk.Device, &layoutInfo, null, &layout ).Check( "vkCreateDescriptorSetLayout (bindless)" );
 		SetLayout = layout;
 
+		try
+		{
+			(pool, set) = CreateVersion();
+		}
+		catch
+		{
+			vk.vkDestroyDescriptorSetLayout( vk.Device, layout, null );
+			throw;
+		}
+	}
+
+	(ulong Pool, ulong Set) CreateVersion()
+	{
 		var sizes = stackalloc VkDescriptorPoolSize[4];
-		sizes[0] = new VkDescriptorPoolSize { type = VkDescriptorType.Sampler, descriptorCount = (uint)samplerCount };
+		sizes[0] = new VkDescriptorPoolSize { type = VkDescriptorType.Sampler, descriptorCount = (uint)samplers.Capacity };
 		sizes[1] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageBuffer, descriptorCount = 2 + BufferCount };
-		sizes[2] = new VkDescriptorPoolSize { type = VkDescriptorType.SampledImage, descriptorCount = (uint)textureCount };
-		sizes[3] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageImage, descriptorCount = (uint)storageCount };
+		sizes[2] = new VkDescriptorPoolSize { type = VkDescriptorType.SampledImage, descriptorCount = (uint)textures.Capacity };
+		sizes[3] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageImage, descriptorCount = (uint)storage.Capacity };
 
 		var poolInfo = new VkDescriptorPoolCreateInfo
 		{
@@ -136,32 +154,112 @@ internal sealed unsafe class BindlessTable : IDisposable
 			pPoolSizes = sizes,
 		};
 
-		ulong descriptorPool;
-		vk.vkCreateDescriptorPool( vk.Device, &poolInfo, null, &descriptorPool ).Check( "vkCreateDescriptorPool (bindless)" );
-		pool = descriptorPool;
-
-		var allocate = new VkDescriptorSetAllocateInfo { sType = VkStructureType.DescriptorSetAllocateInfo, descriptorPool = pool, descriptorSetCount = 1, pSetLayouts = &layout };
-		ulong set;
-		vk.vkAllocateDescriptorSets( vk.Device, &allocate, &set ).Check( "vkAllocateDescriptorSets (bindless)" );
-		Set = set;
-		device.SetName( VkObjectType.DescriptorSet, set, "Bindless" );
+		ulong createdPool;
+		vk.vkCreateDescriptorPool( vk.Device, &poolInfo, null, &createdPool ).Check( "vkCreateDescriptorPool (bindless)" );
+		try
+		{
+			var layout = SetLayout;
+			var allocate = new VkDescriptorSetAllocateInfo { sType = VkStructureType.DescriptorSetAllocateInfo, descriptorPool = createdPool, descriptorSetCount = 1, pSetLayouts = &layout };
+			ulong createdSet;
+			vk.vkAllocateDescriptorSets( vk.Device, &allocate, &createdSet ).Check( "vkAllocateDescriptorSets (bindless)" );
+			device.SetName( VkObjectType.DescriptorSet, createdSet, "Bindless" );
+			versionCount++;
+			return (createdPool, createdSet);
+		}
+		catch
+		{
+			vk.vkDestroyDescriptorPool( vk.Device, createdPool, null );
+			throw;
+		}
 	}
 
-	void Write( uint binding, uint element, VkDescriptorType type, VkDescriptorImageInfo* image, VkDescriptorBufferInfo* buffer )
+	// Only the maintenance owner stages a table, with the recording gate closed. The old table is read-only
+	// to those recordings; Vulkan permits copying its descriptors into a different, unpublished set.
+	public bool TryStageVersion()
+	{
+		lock ( writeLock )
+		{
+			if ( (ulong)(versionCount + 1) * descriptorsPerVersion > descriptorLimit ) return false;
+			try { staged = CreateVersion(); }
+			catch ( GpuException e ) when ( e.Result is (int)VkResult.ErrorOutOfDeviceMemory or (int)VkResult.ErrorOutOfHostMemory or (int)VkResult.ErrorFragmentedPool or (int)VkResult.ErrorOutOfPoolMemory )
+			{
+				return false;
+			}
+
+			var copies = stackalloc VkCopyDescriptorSet[6]
+			{
+				CopyBinding( ShaderAbi.BindlessSamplers, (uint)samplers.Capacity ),
+				CopyBinding( ShaderAbi.BindlessVertexCache, 1 ),
+				CopyBinding( ShaderAbi.BindlessPipelineTextures, 1 ),
+				CopyBinding( ShaderAbi.BindlessTextures, (uint)textures.Capacity ),
+				CopyBinding( ShaderAbi.BindlessStorageTextures, (uint)storage.Capacity ),
+				CopyBinding( ShaderAbi.BindlessBuffers, BufferCount ),
+			};
+			vk.vkUpdateDescriptorSets( vk.Device, 0, null, 6, copies );
+			return true;
+		}
+	}
+
+	VkCopyDescriptorSet CopyBinding( uint binding, uint count ) => new()
+	{
+		sType = VkStructureType.CopyDescriptorSet,
+		srcSet = set,
+		srcBinding = binding,
+		dstSet = staged.Set,
+		dstBinding = binding,
+		descriptorCount = count,
+	};
+
+	public void PublishVersion()
+	{
+		lock ( writeLock )
+		{
+			if ( staged.Pool == 0 ) return;
+			var oldPool = pool;
+			pool = staged.Pool;
+			Volatile.Write( ref set, staged.Set );
+			staged = default;
+			device.DeferBindlessPool( oldPool );
+		}
+	}
+
+	public void CancelVersion()
+	{
+		lock ( writeLock )
+		{
+			if ( staged.Pool == 0 ) return;
+			ReleaseVersion( staged.Pool );
+			staged = default;
+		}
+	}
+
+	internal void ReleaseVersion( ulong retiringPool )
+	{
+		lock ( writeLock )
+		{
+			vk.vkDestroyDescriptorPool( vk.Device, retiringPool, null );
+			versionCount--;
+		}
+	}
+
+	void Write( uint binding, uint element, VkDescriptorType type, VkDescriptorImageInfo* image, VkDescriptorBufferInfo* buffer, uint count = 1 )
 	{
 		var write = new VkWriteDescriptorSet
 		{
 			sType = VkStructureType.WriteDescriptorSet,
-			dstSet = Set,
 			dstBinding = binding,
 			dstArrayElement = element,
-			descriptorCount = 1,
+			descriptorCount = count,
 			descriptorType = type,
 			pImageInfo = image,
 			pBufferInfo = buffer,
 		};
 
-		lock ( writeLock ) vk.vkUpdateDescriptorSets( vk.Device, 1, &write, 0, null );
+		lock ( writeLock )
+		{
+			write.dstSet = staged.Set != 0 ? staged.Set : set;
+			vk.vkUpdateDescriptorSets( vk.Device, 1, &write, 0, null );
+		}
 	}
 
 	/// <summary>
@@ -177,20 +275,15 @@ internal sealed unsafe class BindlessTable : IDisposable
 			throw;
 		}
 
-		var info = new VkDescriptorImageInfo { imageView = linear, imageLayout = VkImageLayout.ReadOnlyOptimal };
-		Write( ShaderAbi.BindlessTextures, (uint)slot, VkDescriptorType.SampledImage, &info, null );
-		info.imageView = srgb;
-		Write( ShaderAbi.BindlessTextures, (uint)slot + 1, VkDescriptorType.SampledImage, &info, null );
+		SetTexture( slot, linear, srgb );
 		return slot;
 	}
 
-	/// <summary>Point a texture slot pair at other views: the same texture moved in place. Only while no work that uses the table is pending.</summary>
+	/// <summary>Point a slot pair at other views. The recorded version must be idle, or a new version must be staged.</summary>
 	public void SetTexture( int slot, ulong linear, ulong srgb )
 	{
-		var info = new VkDescriptorImageInfo { imageView = linear, imageLayout = VkImageLayout.ReadOnlyOptimal };
-		Write( ShaderAbi.BindlessTextures, (uint)slot, VkDescriptorType.SampledImage, &info, null );
-		info.imageView = srgb;
-		Write( ShaderAbi.BindlessTextures, (uint)slot + 1, VkDescriptorType.SampledImage, &info, null );
+		var info = stackalloc VkDescriptorImageInfo[2] { new() { imageView = linear, imageLayout = VkImageLayout.ReadOnlyOptimal }, new() { imageView = srgb, imageLayout = VkImageLayout.ReadOnlyOptimal } };
+		Write( ShaderAbi.BindlessTextures, (uint)slot, VkDescriptorType.SampledImage, info, null, count: 2 );
 	}
 
 	public void RemoveTexture( int slot )
@@ -203,9 +296,7 @@ internal sealed unsafe class BindlessTable : IDisposable
 	void WriteDefaultTexture( int slot )
 	{
 		if ( defaultTexture == 0 ) return;
-		var info = new VkDescriptorImageInfo { imageView = defaultTexture, imageLayout = VkImageLayout.ReadOnlyOptimal };
-		Write( ShaderAbi.BindlessTextures, (uint)slot, VkDescriptorType.SampledImage, &info, null );
-		Write( ShaderAbi.BindlessTextures, (uint)slot + 1, VkDescriptorType.SampledImage, &info, null );
+		SetTexture( slot, defaultTexture, defaultTexture );
 	}
 
 	public int AddStorage( ulong view )
@@ -366,12 +457,15 @@ internal sealed unsafe class BindlessTable : IDisposable
 		Write( (uint)binding, 0, VkDescriptorType.StorageBuffer, null, &info );
 	}
 
+	internal void ResetBuffer( int binding ) => SetBuffer( binding, defaultBuffer, defaultBufferSize );
+
 	/// <summary>Stop pointing freed slots at the defaults: the device is going, and they go with it.</summary>
 	public void ForgetDefaults() => defaultTexture = defaultStorage = defaultSampler = defaultBuffer = 0;
 
 	public void Dispose()
 	{
-		vk.vkDestroyDescriptorPool( vk.Device, pool, null );
+		CancelVersion();
+		ReleaseVersion( pool );
 		vk.vkDestroyDescriptorSetLayout( vk.Device, SetLayout, null );
 	}
 }

@@ -27,6 +27,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	readonly VkPhysicalDeviceMemoryProperties properties;
 	readonly bool integrated;
 	readonly ulong blockSize;
+	readonly uint ordinaryTypes, systemTypes;
 	readonly List<MemoryBlock> blocks = new();
 
 	// Shared blocks by kind, so a lookup goes over its own kind's only: going over every block, each a cache miss, took
@@ -35,6 +36,12 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 	sealed class Kind
 	{
+		public readonly MemoryBlock[] Fits = new MemoryBlock[64];
+		public ulong FitMask;
+		public int PackStart;
+		public MemoryBlock MovesInto;
+		public ulong DrainGeneration;
+
 		public readonly List<MemoryBlock> Blocks = new();
 
 		/// <summary>Its empty blocks, each a spare.</summary>
@@ -67,11 +74,16 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 	// Empty blocks kept as spares (shared ones, and big buffers' own allocations), which Trim frees after a while
 	readonly List<MemoryBlock> spares = new();
+	readonly List<MemoryBlock>[] heapSpares;
+	readonly SortedList<ulong, List<MemoryBlock>>[] imageSpares;
+	readonly Dictionary<(int Type, ulong Size, bool Fallback), List<MemoryBlock>> pageSpares = new();
+	readonly Stack<List<MemoryBlock>> spareLists = new();
 	readonly object allocationLock = new();
 	ulong frame;
 
 	/// <summary>The device, for profiler zones around driver allocations; null for none.</summary>
 	internal Device Owner { get; init; }
+	internal uint MaxMemoryAllocations { get; init; } = uint.MaxValue;
 
 	/// <summary>Frames an empty block is kept for in case its kind is needed again, before it's freed.</summary>
 	public const ulong SpareFrames = 300;
@@ -107,6 +119,15 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	public MemoryAllocator( VkDeviceApi vk, in VkPhysicalDeviceMemoryProperties properties, bool integrated )
 	{
 		this.vk = vk;
+		for ( int i = 0; i < properties.memoryTypeCount; i++ )
+		{
+			var flags = properties.Type( i ).propertyFlags;
+			// This allocator never binds transient-only or protected memory.
+			const uint protectedMemory = 0x20;
+			if ( (flags & (Vk.MemoryLazilyAllocated | protectedMemory)) != 0 ) continue;
+			ordinaryTypes |= 1u << i;
+			if ( (flags & Vk.MemoryDeviceLocal) == 0 ) systemTypes |= 1u << i;
+		}
 		this.properties = properties;
 		this.integrated = integrated;
 
@@ -118,6 +139,10 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		reservedAtFetch = new long[heapCount];
 		heapPeak = new long[heapCount];
 		heapFreeing = new long[heapCount];
+		heapNative = new long[heapCount];
+		heapAllocating = new long[heapCount];
+		heapSpares = new List<MemoryBlock>[heapCount];
+		imageSpares = new SortedList<ulong, List<MemoryBlock>>[properties.memoryTypeCount];
 		for ( int i = 0; i < heapCount; i++ ) driverBudget[i] = (long)(properties.Heap( i ).size / 10 * 8);
 
 		// Small blocks: a part-used block holds back at most this much, and one emptied by a level or play mode goes back
@@ -136,6 +161,14 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// </summary>
 	public int FindType( uint typeBits, MemoryLocation location )
 	{
+		var type = FindTypeOrNone( typeBits, location );
+		if ( type < 0 ) throw new GpuException( $"No memory type suits {location} memory (type bits {typeBits:X})" );
+		return type;
+	}
+
+	int FindTypeOrNone( uint typeBits, MemoryLocation location )
+	{
+		typeBits &= ordinaryTypes;
 		var best = -1;
 		var bestScore = int.MinValue;
 
@@ -172,7 +205,6 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 					break;
 			}
 
-			if ( (flags & Vk.MemoryLazilyAllocated) != 0 ) score -= 1000;
 			if ( score > bestScore )
 			{
 				bestScore = score;
@@ -180,7 +212,6 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 			}
 		}
 
-		if ( best < 0 ) throw new GpuException( $"No memory type suits {location} memory (type bits {typeBits:X})" );
 		return best;
 	}
 
@@ -193,6 +224,16 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 	// Per heap: bytes of blocks and bytes handed out; the driver's usage and budget when last read, and our reserved then
 	readonly long[] heapReserved, heapUsed, driverUsage, driverBudget, reservedAtFetch, heapPeak, heapFreeing;
+	readonly long[] heapNative, heapAllocating;
+	uint allocationCount;
+	long memoryChanges;
+	int changingMemory;
+
+	// Only correlate a native measurement to a local baseline if no vkAllocateMemory or vkFreeMemory spans it.
+	public long BeginBudgetSample()
+	{
+		lock ( allocationLock ) return changingMemory == 0 ? memoryChanges : -1;
+	}
 
 	/// <summary>
 	/// An artificial budget in bytes for each device-local heap, or 0 for the driver's alone: device-local allocations that
@@ -214,15 +255,19 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// Take the driver's usage and budget per heap (VK_EXT_memory_budget), indexed by heap; between calls, usage is estimated
 	/// from what this allocator reserves and frees.
 	/// </summary>
-	public void UpdateBudget( ReadOnlySpan<ulong> usage, ReadOnlySpan<ulong> budget )
+	public void UpdateBudget( ReadOnlySpan<ulong> usage, ReadOnlySpan<ulong> budget, long sample = long.MaxValue )
 	{
 		lock ( allocationLock )
 		{
+			var stable = sample == long.MaxValue || changingMemory == 0 && sample == memoryChanges;
 			for ( int i = 0; i < heapReserved.Length && i < usage.Length && i < budget.Length; i++ )
 			{
-				driverUsage[i] = (long)usage[i];
+				if ( stable )
+				{
+					driverUsage[i] = (long)usage[i];
+					reservedAtFetch[i] = heapNative[i];
+				}
 				driverBudget[i] = (long)Math.Min( budget[i], properties.Heap( i ).size );
-				reservedAtFetch[i] = heapReserved[i];
 
 				// A sample above the peak is the peak, even if the next is lower and no block is made between
 				LatchPeak( i );
@@ -239,8 +284,8 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		{
 			for ( int i = 0; i < heapReserved.Length; i++ )
 			{
-				driverUsage[i] = heapReserved[i];
-				reservedAtFetch[i] = heapReserved[i];
+				driverUsage[i] = heapNative[i];
+				reservedAtFetch[i] = heapNative[i];
 			}
 
 			if ( overBudget && !AnyOverBudget() ) overBudget = false;
@@ -287,14 +332,14 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	}
 
 	// Under the lock: the heap's usage now, with blocks queued for the driver's free that it hasn't freed yet, into its peak
-	void LatchPeak( int heap ) => heapPeak[heap] = Math.Max( heapPeak[heap], HeapUsage( heap ) + System.Threading.Interlocked.Read( ref heapFreeing[heap] ) );
+	void LatchPeak( int heap ) => heapPeak[heap] = Math.Max( heapPeak[heap], NativeHeapUsage( heap ) );
 
 	/// <summary>Start every heap's <see cref="PeakUsage"/> again from its usage now.</summary>
 	public void ResetPeaks()
 	{
 		lock ( allocationLock )
 		{
-			for ( int i = 0; i < heapPeak.Length; i++ ) heapPeak[i] = HeapUsage( i ) + System.Threading.Interlocked.Read( ref heapFreeing[i] );
+			for ( int i = 0; i < heapPeak.Length; i++ ) heapPeak[i] = NativeHeapUsage( i );
 		}
 	}
 
@@ -309,7 +354,8 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	bool DeviceLocalHeap( int heap ) => (properties.Heap( heap ).flags & Vk.HeapDeviceLocal) != 0;
 
 	// Under the lock
-	long HeapUsage( int heap ) => Math.Max( driverUsage[heap] + heapReserved[heap] - reservedAtFetch[heap], 0 );
+	long NativeHeapUsage( int heap ) => Math.Max( driverUsage[heap] + heapNative[heap] - reservedAtFetch[heap], heapNative[heap] );
+	long HeapUsage( int heap ) => Math.Max( NativeHeapUsage( heap ) - heapFreeing[heap], 0 );
 
 	long HeapBudget( int heap ) => BudgetLimit > 0 && DeviceLocalHeap( heap ) ? Math.Min( BudgetLimit, driverBudget[heap] ) : driverBudget[heap];
 
@@ -317,43 +363,76 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	{
 		for ( int i = 0; i < heapReserved.Length; i++ )
 		{
-			if ( DeviceLocalHeap( i ) && HeapUsage( i ) > HeapBudget( i ) ) return true;
+			if ( DeviceLocalHeap( i ) && NativeHeapUsage( i ) + heapAllocating[i] > HeapBudget( i ) ) return true;
 		}
 
 		return false;
 	}
 
 	/// <summary>
-	/// Before asking the driver for <paramref name="size"/> bytes of <paramref name="type"/>: fail as the driver would when
+	/// Before asking the driver for <paramref name="size"/> bytes on <paramref name="heap"/>: fail as the driver would when
 	/// video memory is full if it would take the heap past the artificial budget (<see cref="BudgetLimit"/>), or past the
 	/// driver's for <paramref name="content"/>, which can live in system memory while streaming drops detail. Only when
 	/// the allocation can go to system memory instead (<paramref name="refusable"/>); others (and other allocations past
 	/// the driver's budget: targets, tables) are left for the driver to place.
 	/// </summary>
-	void CheckBudget( int type, ulong size, bool content, bool refusable )
+	void ReserveNative( int heap, ulong size, bool content, bool refusable, bool ahead )
 	{
-		var heap = (int)properties.Type( type ).heapIndex;
-		if ( !DeviceLocalHeap( heap ) ) return;
+		if ( size > properties.Heap( heap ).size ) throw new GpuException( "vkAllocateMemory (allocation is larger than its heap)", VkResult.ErrorOutOfDeviceMemory );
+		for ( var retry = false; ; retry = true )
+		{
+			string warning = null;
+			bool countLimit, reclaimed;
+			lock ( allocationLock )
+			{
+				if ( disposed ) throw new GpuException( "vkAllocateMemory (allocator shutting down)", VkResult.ErrorOutOfDeviceMemory );
+				countLimit = allocationCount >= MaxMemoryAllocations;
+				var needed = (long)size - (HeapBudget( heap ) - NativeHeapUsage( heap ) - heapAllocating[heap]);
+				var over = DeviceLocalHeap( heap ) && refusable && (content || BudgetLimit > 0) && needed > 0;
+				if ( !countLimit && !over )
+				{
+					allocationCount++;
+					changingMemory++;
+					heapAllocating[heap] += (long)size;
+					return;
+				}
 
-		string warning = null;
+				var freeing = over ? heapFreeing[heap] : !releasing.IsEmpty || releasesRunning > 0 ? 1 : 0;
+				reclaimed = !retry && !ahead && (over
+					? needed <= freeing || FreeSparesLocked( heap, needed - freeing ) || freeing > 0
+					: freeing > 0 || FreeSparesLocked( -1, 1 ));
+				if ( !reclaimed && over && !ahead )
+				{
+					OverBudgetAllocations++;
+					if ( !overBudget )
+					{
+						overBudget = true;
+						warning = $"video memory is over its budget ({NativeHeapUsage( heap ) >> 20} MiB used, {HeapBudget( heap ) >> 20} MiB budget{(BudgetLimit > 0 ? ", capped" : "")}): textures and geometry go to system memory and streamed textures drop detail";
+					}
+				}
+			}
+
+			if ( reclaimed )
+			{
+				FinishReleases();
+				continue;
+			}
+			if ( warning is not null ) Warn?.Invoke( warning );
+			throw new GpuException( countLimit ? "vkAllocateMemory (device allocation count limit)" : "vkAllocateMemory (over the memory budget)", VkResult.ErrorOutOfDeviceMemory );
+		}
+	}
+
+	void FinishAllocation( int heap, ulong size, bool success )
+	{
 		lock ( allocationLock )
 		{
-			var over = HeapUsage( heap ) + (long)size > HeapBudget( heap );
-			if ( !over || !refusable || !(content || BudgetLimit > 0) ) return;
-
-			// Spares kept for reuse go first
-			if ( FreeSparesLocked() && HeapUsage( heap ) + (long)size <= HeapBudget( heap ) ) return;
-
-			OverBudgetAllocations++;
-			if ( !overBudget )
-			{
-				overBudget = true;
-				warning = $"video memory is over its budget ({HeapUsage( heap ) >> 20} MiB used, {HeapBudget( heap ) >> 20} MiB budget{(BudgetLimit > 0 ? ", capped" : "")}): textures and geometry go to system memory and streamed textures drop detail";
-			}
+			heapAllocating[heap] -= (long)size;
+			if ( success ) heapNative[heap] += (long)size;
+			else allocationCount--;
+			memoryChanges++;
+			changingMemory--;
+			if ( success ) LatchPeak( heap );
 		}
-
-		if ( warning is not null ) Warn?.Invoke( warning );
-		throw new GpuException( "vkAllocateMemory (over the memory budget)", VkResult.ErrorOutOfDeviceMemory );
 	}
 
 	/// <summary>Bytes handed out from a block of <paramref name="type"/> change by <paramref name="bytes"/>; under the lock.</summary>
@@ -373,36 +452,51 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// </summary>
 	public Allocation Allocate( in VkMemoryRequirements requirements, MemoryLocation location, bool image, bool target = false, bool content = false )
 	{
+		LastFailure = null;
+		var types = requirements.memoryTypeBits & ordinaryTypes;
+		var canFallback = location == MemoryLocation.Device && SystemFallback;
+		var system = canFallback ? types & systemTypes : 0;
+		var main = location == MemoryLocation.Device && (types & ~systemTypes) != 0 ? types & ~systemTypes : types;
+		if ( system == main && !RefuseDeviceLocal ) system = 0;
+		var type = FindType( main, location );
+		ownAllocation = OwnsAllocation( requirements.size, image, target, content );
+		GpuException failed = null;
+		GpuException mapFailure = null;
 		VkResult? deviceResult = null;
-		try
+
+		for ( var fallback = false; ; fallback = true )
 		{
-			try
+			var remaining = fallback ? system : main;
+			var candidate = fallback ? FindTypeOrNone( remaining, location ) : type;
+			while ( candidate >= 0 )
 			{
-				if ( RefuseDeviceLocal && location == MemoryLocation.Device ) throw new GpuException( "vkAllocateMemory (refused for a test)", VkResult.ErrorOutOfDeviceMemory );
-				if ( RefuseAllForTests )
+				try
 				{
-					ownAllocation = OwnsAllocation( requirements.size, image, target, content );
-					throw new GpuException( "vkAllocateMemory (refused for a test)", location == MemoryLocation.Device ? VkResult.ErrorOutOfDeviceMemory : VkResult.ErrorOutOfHostMemory );
+					if ( RefuseAllForTests || !fallback && location == MemoryLocation.Device && RefuseDeviceLocal )
+						throw new GpuException( "vkAllocateMemory (refused for a test)", !fallback && location == MemoryLocation.Device ? VkResult.ErrorOutOfDeviceMemory : VkResult.ErrorOutOfHostMemory );
+
+					var allocation = Allocate( requirements, image, target, candidate, content, !fallback && system != 0, fallback );
+					if ( fallback ) lock ( allocationLock ) SystemFallbackBytes += (long)allocation.Size;
+					return allocation;
+				}
+				catch ( GpuException e ) when ( e.Result is (int)VkResult.ErrorOutOfDeviceMemory or (int)VkResult.ErrorOutOfHostMemory or (int)VkResult.ErrorMemoryMapFailed )
+				{
+					failed = e;
+					if ( e.Result == (int)VkResult.ErrorMemoryMapFailed ) mapFailure ??= e;
 				}
 
-				var refusable = location == MemoryLocation.Device && SystemFallback && FallbackType( requirements.memoryTypeBits ) is not null;
-				return Allocate( requirements, image, target, FindType( requirements.memoryTypeBits, location ), content, refusable, fallback: false );
+				remaining &= ~(1u << candidate);
+				candidate = FindTypeOrNone( remaining, location );
 			}
-			catch ( GpuException e ) when ( e.Result == (int)VkResult.ErrorOutOfDeviceMemory && location == MemoryLocation.Device && SystemFallback && FallbackType( requirements.memoryTypeBits ) is { } fallback )
-			{
-				deviceResult = (VkResult)e.Result;
-				if ( RefuseAllForTests ) throw new GpuException( "vkAllocateMemory (refused for a test)", VkResult.ErrorOutOfHostMemory );
-				var allocation = Allocate( requirements, image, target, fallback, content, refusable: false, fallback: true );
-				lock ( allocationLock ) SystemFallbackBytes += (long)allocation.Size;
-				return allocation;
-			}
+
+			if ( fallback || system == 0 ) break;
+			deviceResult = (VkResult)failed.Result;
 		}
-		catch ( GpuException failed ) when ( failed.Result is (int)VkResult.ErrorOutOfDeviceMemory or (int)VkResult.ErrorOutOfHostMemory )
-		{
-			// Out of memory for good: the caller reports it with what it was for (Device.ReportAllocationFailure)
-			LastFailure = new AllocationFailure( deviceResult ?? (VkResult)failed.Result, deviceResult is null ? null : (VkResult)failed.Result, ownAllocation );
-			throw;
-		}
+
+		// The caller reports the failed request with its resource information.
+		LastFailure = new AllocationFailure( deviceResult ?? (VkResult)failed.Result, deviceResult is null ? null : (VkResult)failed.Result, ownAllocation );
+		System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw( mapFailure ?? failed );
+		return default;
 	}
 
 	/// <summary>Why the calling thread's last allocation failed for good (out of memory), for its report.</summary>
@@ -422,19 +516,6 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 	/// <summary>Whether an allocation is made as one of its own (a block of its own) rather than room in a shared block.</summary>
 	bool OwnsAllocation( ulong size, bool image, bool target, bool content ) => (!image && (OwnAllocation || OwnsBuffer( size, content ))) || size > OwnAbove( target, content );
-
-	/// <summary>A memory type among <paramref name="typeBits"/> that isn't video memory, for when video memory is full.</summary>
-	int? FallbackType( uint typeBits )
-	{
-		for ( int i = 0; i < properties.memoryTypeCount; i++ )
-		{
-			if ( (typeBits & (1u << i)) == 0 ) continue;
-			var flags = properties.Type( i ).propertyFlags;
-			if ( (flags & Vk.MemoryDeviceLocal) == 0 && (flags & Vk.MemoryLazilyAllocated) == 0 ) return i;
-		}
-
-		return null;
-	}
 
 	/// <summary>
 	/// Size of the large blocks, made only once something needs one: allocations over a quarter of a small block and up to
@@ -462,11 +543,10 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	public bool ShareLargeBlocks { get; init; } = LargeBlocks;
 
 	/// <summary>
-	/// Whether content images over a quarter of a small block (a map's 2048 textures, 5.4 MiB each) are allocations of their
-	/// own rather than sharing large blocks: a loaded Construct left 25-136 MiB free in its large content blocks, ~4.4 MiB
-	/// at the end of each and most of the last one a load filled until it drained. About 150 more of the driver's
-	/// allocations per Construct load, made where the textures are. A device's allocator takes <see cref="BigContentImagesOwn"/>;
-	/// a standalone one shares them, as the tests of large blocks need.
+	/// Prefer dedicated content images over a quarter of a small block (a map's 2048 textures, 5.4 MiB each).
+	/// A loaded Construct left 25–136 MiB free in its large content blocks, versus about 150 more driver calls when
+	/// dedicated. Reuse any shared space that already fits; when native allocation slots are under pressure, open a
+	/// large content block if the heap can afford it. Render targets still use the small-block threshold.
 	/// </summary>
 	public bool OwnBigContentImages { get; init; }
 
@@ -504,9 +584,9 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// (<see cref="Device.Relocate"/>), where a new block would only swap one part-empty block for another.
 	/// </summary>
 	[ThreadStatic] internal static bool ExistingBlocksOnly;
+	[ThreadStatic] internal static MemoryBlock RelocatingFrom;
 
-	// The one block moves out of a large block being drained made (ChooseDraining), which they may fill though it starts empty
-	MemoryBlock movesInto;
+	ulong blockSerial;
 
 	/// <summary>
 	/// While set on a thread, its buffers are allocations of their own (<see cref="OwnBuffer"/>) whatever their size: upload
@@ -524,8 +604,30 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		var size = requirements.size;
 		var alignment = Math.Max( requirements.alignment, 1 );
 		var ownAbove = OwnAbove( target, content );
+		if ( image && content && !target && ShareLargeBlocks && OwnBigContentImages && size > ownAbove && size <= LargeBlockSize / 4 )
+		{
+			lock ( allocationLock )
+			{
+				// Reuse room we already own even when there is no headroom for another large block.
+				if ( (!ExistingBlocksOnly || !fallback) && TryShared( type, image, large: true, content, fallback, size, alignment ) is { } shared )
+				{
+					ownAllocation = false;
+					Allocations++;
+					return shared;
+				}
+
+				var heap = (int)properties.Type( type ).heapIndex;
+				var headroom = HeapBudget( heap ) - NativeHeapUsage( heap ) - heapAllocating[heap];
+				if ( ExistingBlocksOnly
+					? RelocatingFrom is { Large: true, Dedicated: false }
+					: allocationCount >= MaxMemoryAllocations / 2 && headroom >= (long)LargeBlockSize )
+				{
+					ownAbove = LargeBlockSize / 4;
+				}
+			}
+		}
 		if ( ExistingBlocksOnly && (fallback || (!image && OwnsBuffer( size, content )) || size > ownAbove) ) throw NoRoom();
-		ownAllocation = OwnsAllocation( size, image, target, content );
+		ownAllocation = size > ownAbove || !image && (OwnAllocation || OwnsBuffer( size, content ));
 
 		// A buffer over a quarter of a small block is its own (a map's vertex and index pages, views' visibility buffers,
 		// tables that grow): one still used after what was made beside it has gone doesn't hold a large block
@@ -552,7 +654,6 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 			}
 
 			var dedicated = NewBlock( type, size, image, content, refusable, AllocationTrace.Dedicated );
-			dedicated.Dedicated = true;
 			dedicated.Fallback = fallback;
 			dedicated.TryAllocate( size, alignment, out var dedicatedOffset, out var dedicatedNode );
 			lock ( allocationLock )
@@ -632,6 +733,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 	Allocation AllocateInNewBlock( ulong size, ulong alignment, bool image, int type, bool content, bool refusable, bool fallback, bool large, ulong freshSize )
 	{
+		ulong drainGeneration = 0;
 		if ( ExistingBlocksOnly )
 		{
 			// A move out of a large block being drained may make one smaller block, when that was what made draining it worth it
@@ -639,12 +741,13 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 			{
 				var key = (type, image, large, content, fallback);
 				if ( !kinds.TryGetValue( key, out var draining ) || draining.Draining is null || !draining.DrainMayMake || draining.DrainMade || size > draining.DrainMakes ) throw NoRoom();
+				drainGeneration = draining.DrainGeneration;
 				if ( MakeDrainBlocksAhead && !disposed )
 				{
 					if ( !draining.DrainMaking )
 					{
 						draining.DrainMaking = true;
-						MakeDrainBlock( key, draining.Draining, draining.DrainMakes );
+						MakeDrainBlock( key, drainGeneration, draining.DrainMakes );
 					}
 
 					throw NotYet();
@@ -664,23 +767,27 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		lock ( allocationLock )
 		{
 			Add( fresh );
-			if ( ExistingBlocksOnly ) movesInto = fresh;
+			if ( drainGeneration != 0 )
+			{
+				var kind = KindOf( fresh );
+				if ( kind.Draining is not null && kind.DrainGeneration == drainGeneration ) kind.MovesInto = fresh;
+			}
 			if ( TryShared( type, image, large, content, fallback, size, alignment ) is { } placed ) return placed;
+			if ( ExistingBlocksOnly ) throw NoRoom();
 			throw new GpuException( "A new memory block couldn't fit an allocation" );
 		}
 	}
 
 	/// <summary>
-	/// Make the one block the drain of <paramref name="drained"/> may make on a worker; once made, moves out of it fill it
-	/// (<see cref="movesInto"/>). If the drain has ended meanwhile it's kept as a spare like any empty block. Under the lock.
+	/// Make a drain's destination for <paramref name="generation"/> on a worker. A stale result is an ordinary spare.
 	/// </summary>
-	void MakeDrainBlock( (int Type, bool Images, bool Large, bool Content, bool Fallback) kind, MemoryBlock drained, ulong size )
+	void MakeDrainBlock( (int Type, bool Images, bool Large, bool Content, bool Fallback) kind, ulong generation, ulong size )
 	{
 		DrainBlocksAhead++;
 		drainBlocksMaking++;
 		System.Threading.ThreadPool.UnsafeQueueUserWorkItem( static state =>
 		{
-			var (allocator, kind, drained, size) = state;
+			var (allocator, kind, generation, size) = state;
 			MemoryBlock block = null;
 			try
 			{
@@ -698,9 +805,12 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 			{
 				allocator.drainBlocksMaking--;
 				var current = allocator.kinds[kind];
-				var same = current.Draining == drained;
-				current.DrainMaking = false;
-				if ( same ) current.DrainMade = true;
+				var same = current.Draining is not null && current.DrainGeneration == generation;
+				if ( same )
+				{
+					current.DrainMaking = false;
+					current.DrainMade = true;
+				}
 
 				if ( block is null ) return;
 				if ( allocator.disposed )
@@ -711,9 +821,9 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 				// Not a load's block: the next drain waits for no quiet after it (Add)
 				allocator.Add( block, drainMade: true );
-				if ( same ) allocator.movesInto = block;
+				if ( same ) current.MovesInto = block;
 			}
-		}, (this, kind, drained, size), preferLocal: false );
+		}, (this, kind, generation, size), preferLocal: false );
 	}
 
 	/// <summary>Blocks a drain made on a worker (<see cref="MakeDrainBlocksAhead"/>) so far.</summary>
@@ -870,27 +980,27 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		lock ( allocationLock )
 		{
 			Allocations++;
-			foreach ( var block in spares )
+			if ( pageSpares.TryGetValue( (type, size, fallback), out var ready ) && ready.Count != 0 )
 			{
-				if ( !block.Dedicated || !block.Reusable || block.Used != 0 || block.Size != size || block.TypeIndex != type || block.Images || block.Fallback != fallback ) continue;
+				var block = ready[^1];
 				Unspare( block );
 				block.TryAllocate( size, alignment, out var spareOffset, out var spareNode );
 				CountUsed( type, (long)size );
-				if ( !fallback && ahead ) PageTaken( type, size, ready: true );
+				if ( !fallback && ahead ) PageTaken( type, size, content, refusable, ready: true );
 				return new Allocation( block, spareOffset, size, spareNode );
 			}
 		}
 
 		var page = NewBlock( type, size, image: false, content, refusable, AllocationTrace.Dedicated );
-		page.Dedicated = true;
 		page.Reusable = true;
 		page.Fallback = fallback;
+		page.Content = content;
 		page.TryAllocate( size, alignment, out var offset, out var node );
 		lock ( allocationLock )
 		{
 			Add( page );
 			CountUsed( type, (long)size );
-			if ( !fallback && ahead ) PageTaken( type, size, ready: false );
+			if ( !fallback && ahead ) PageTaken( type, size, content, refusable, ready: false );
 		}
 
 		return new Allocation( page, offset, size, node );
@@ -901,7 +1011,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// taken before, make spares of it ahead, one or <see cref="PagesAheadInBurst"/> with those already kept or being made.
 	/// Under the lock.
 	/// </summary>
-	void PageTaken( int type, ulong size, bool ready )
+	void PageTaken( int type, ulong size, bool content, bool refusable, bool ready )
 	{
 		var key = (type, size);
 		var takes = pageTakes.GetValueOrDefault( key ) + 1;
@@ -912,22 +1022,22 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		for ( var have = SparePages( type, size ) + makingPagesAhead.GetValueOrDefault( key ); have < wanted; have++ )
 		{
 			makingPagesAhead[key] = makingPagesAhead.GetValueOrDefault( key ) + 1;
-			MakePageAhead( type, size );
+			MakePageAhead( type, size, content, refusable );
 		}
 	}
 
 	/// <summary>Make an empty own buffer allocation of <paramref name="size"/> on a worker and keep it as a spare.</summary>
-	void MakePageAhead( int type, ulong size )
+	void MakePageAhead( int type, ulong size, bool content, bool refusable )
 	{
 		System.Threading.ThreadPool.UnsafeQueueUserWorkItem( static state =>
 		{
-			var (allocator, type, size) = state;
+			var (allocator, type, size, content, refusable) = state;
 			MemoryBlock block = null;
 			try
 			{
-				block = allocator.NewBlock( type, size, image: false, content: false, refusable: true, AllocationTrace.Dedicated | AllocationTrace.Ahead );
-				block.Dedicated = true;
+				block = allocator.NewBlock( type, size, image: false, content, refusable, AllocationTrace.Dedicated | AllocationTrace.Ahead );
 				block.Reusable = true;
+				block.Content = content;
 			}
 			catch ( GpuException )
 			{
@@ -948,31 +1058,11 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 				allocator.Add( block );
 			}
-		}, (this, type, size), preferLocal: false );
+		}, (this, type, size, content, refusable), preferLocal: false );
 	}
 
-	/// <summary>Empty own buffer allocations of <paramref name="size"/> kept; under the lock.</summary>
-	int SparePages( int type, ulong size )
-	{
-		var count = 0;
-		foreach ( var block in spares )
-		{
-			if ( block.Dedicated && block.Reusable && block.Used == 0 && block.Size == size && block.TypeIndex == type && !block.Images ) count++;
-		}
-
-		return count;
-	}
-
-	/// <summary>Whether an empty own buffer allocation of <paramref name="size"/> other than <paramref name="except"/> is kept; under the lock.</summary>
-	bool HasSparePage( int type, ulong size, MemoryBlock except )
-	{
-		foreach ( var block in spares )
-		{
-			if ( block != except && block.Dedicated && block.Reusable && block.Used == 0 && block.Size == size && block.TypeIndex == type && !block.Images ) return true;
-		}
-
-		return false;
-	}
+	// Empty own-buffer allocations of this size; under the lock.
+	int SparePages( int type, ulong size, bool fallback = false ) => pageSpares.TryGetValue( (type, size, fallback), out var ready ) ? ready.Count : 0;
 
 	/// <summary>
 	/// Whether an image's own allocation that empties is kept as a spare for a while (on), for the next image of about its
@@ -1005,28 +1095,23 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// <summary>The smallest spare image allocation of <paramref name="type"/> that holds <paramref name="size"/> with at most <see cref="ImageSpareSlack"/> over; under the lock.</summary>
 	MemoryBlock SpareImageAllocation( int type, ulong size )
 	{
-		MemoryBlock best = null;
-		foreach ( var block in spares )
+		var spares = imageSpares[type];
+		if ( spares is null ) return null;
+		int first = 0, end = spares.Count;
+		while ( first < end )
 		{
-			if ( !block.Dedicated || !block.Images || block.Fallback || block.Used != 0 || block.TypeIndex != type ) continue;
-			if ( block.Size < size || block.Size - size > size / ImageSpareSlack || (best is not null && block.Size >= best.Size) ) continue;
-			best = block;
+			var middle = first + (end - first) / 2;
+			if ( spares.Keys[middle] < size ) first = middle + 1;
+			else end = middle;
 		}
-
-		return best;
+		return first < spares.Count && spares.Keys[first] - size <= size / ImageSpareSlack ? spares.Values[first][^1] : null;
 	}
 
 	/// <summary>Whether an image's own allocation that emptied is kept as a spare (<see cref="ReuseImageAllocations"/>); under the lock.</summary>
 	bool KeepsImageSpare( MemoryBlock block )
 	{
 		if ( !ReuseImageAllocations || block.Fallback || disposed || imageSpareBytes + block.Size > ImageSpareBytes ) return false;
-		var same = 0;
-		foreach ( var spare in spares )
-		{
-			if ( spare.Dedicated && spare.Images && spare.Size == block.Size && spare.TypeIndex == block.TypeIndex && ++same >= ImageSparesPerSize ) return false;
-		}
-
-		return true;
+		return imageSpares[block.TypeIndex] is not { } bySize || !bySize.TryGetValue( block.Size, out var same ) || same.Count < ImageSparesPerSize;
 	}
 
 	/// <summary>Room in the fullest shared block of its kind with room, so the emptier ones drain; under the lock.</summary>
@@ -1064,22 +1149,40 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		// one block the drain may make, when an empty one of that size is kept as a spare (one drained just before)
 		var spareMayTake = ExistingBlocksOnly && kind.Draining is not null && kind.DrainMayMake && !kind.DrainMade;
 		MemoryBlock best = null;
-		foreach ( var block in kind.Blocks )
+		var bestNode = -1;
+		var classes = kind.FitMask & (~0ul << System.Numerics.BitOperations.Log2( size ));
+		while ( classes != 0 )
 		{
-			if ( block.Draining || (best is not null && block.Used <= best.Used) ) continue;
-			if ( ExistingBlocksOnly && block.Used == 0 && block != movesInto && !(spareMayTake && block.Size == kind.DrainMakes) ) continue;
-			if ( block.Fits( size, alignment ) ) best = block;
+			var bucket = System.Numerics.BitOperations.TrailingZeroCount( classes );
+			classes &= classes - 1;
+			for ( var block = kind.Fits[bucket]; block is not null; block = block.FitNext )
+			{
+				if ( ReferenceEquals( block, RelocatingFrom ) ) continue;
+				if ( best is not null && (block.Used < best.Used || block.Used == best.Used && block.Serial > best.Serial) ) continue;
+				if ( block.Used == 0 )
+				{
+					if ( ExistingBlocksOnly && block != kind.MovesInto && !(spareMayTake && block.Size == kind.DrainMakes) ) continue;
+					if ( !ExistingBlocksOnly && ReservedForDrain( kind, block ) ) continue;
+				}
+				if ( block.LargestFree < size ) continue;
+				var candidate = block.Find( size, alignment );
+				if ( candidate < 0 ) continue;
+				best = block;
+				bestNode = candidate;
+			}
 		}
 
-		if ( ExistingBlocksOnly && best is { Used: 0 } && best != movesInto )
+		if ( ExistingBlocksOnly && best is { Used: 0 } && best != kind.MovesInto )
 		{
 			kind.DrainMade = true;
-			movesInto = best;
+			kind.MovesInto = best;
 		}
 
-		var empty = best is not null && best.Used == 0;
+		if ( best is null ) return null;
+		var empty = best.Used == 0;
 		if ( empty ) Unspare( best );
-		if ( best is null || !best.TryAllocate( size, alignment, out var offset, out var node ) ) return null;
+		var offset = best.Take( bestNode, size, alignment );
+		UpdateFit( kind, best );
 		CountUsed( type, (long)size );
 		if ( empty && image && !content ) kind.Unit = AlignUp( size, alignment );
 
@@ -1087,7 +1190,35 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		// made one again once the last had been trimmed, and a loaded map kept an empty block of every kind it allocated in
 		// (up to 330 MiB of video memory)
 		if ( empty ) MakeAhead( best );
-		return new Allocation( best, offset, size, node );
+		return new Allocation( best, offset, size, bestNode );
+	}
+
+	static bool ReservedForDrain( Kind kind, MemoryBlock block ) => kind.Draining is not null && kind.DrainMade && block == kind.MovesInto;
+
+	static void RemoveFit( Kind kind, MemoryBlock block )
+	{
+		var bucket = block.FitClass;
+		if ( bucket < 0 ) return;
+		if ( block.FitPrevious is { } previous ) previous.FitNext = block.FitNext;
+		else kind.Fits[bucket] = block.FitNext;
+		if ( block.FitNext is { } next ) next.FitPrevious = block.FitPrevious;
+		if ( kind.Fits[bucket] is null ) kind.FitMask &= ~(1ul << bucket);
+		block.FitPrevious = block.FitNext = null;
+		block.FitClass = -1;
+	}
+
+	static void UpdateFit( Kind kind, MemoryBlock block )
+	{
+		var hole = block.Draining ? 0 : block.LargestFree;
+		var bucket = hole == 0 ? -1 : System.Numerics.BitOperations.Log2( hole );
+		if ( bucket == block.FitClass ) return;
+		RemoveFit( kind, block );
+		if ( bucket < 0 ) return;
+		if ( kind.Fits[bucket] is { } head ) head.FitPrevious = block;
+		block.FitNext = kind.Fits[bucket];
+		kind.Fits[bucket] = block;
+		kind.FitMask |= 1ul << bucket;
+		block.FitClass = bucket;
 	}
 
 	public void Free( in Allocation allocation )
@@ -1099,6 +1230,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 			var block = allocation.Block;
 			var start = System.Diagnostics.Stopwatch.GetTimestamp();
 			block.Release( allocation.Node );
+			if ( !block.Dedicated ) UpdateFit( KindOf( block ), block );
 			ReleaseTicks += System.Diagnostics.Stopwatch.GetTimestamp() - start;
 			Releases++;
 			CountUsed( block.TypeIndex, -(long)allocation.Size );
@@ -1106,9 +1238,9 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 			// Dedicated blocks go at once, but for one big buffer's of each size and a few images' kept as spares for a while
 			// (Trim); shared ones once empty, keeping one spare per kind for a while
-			if ( block.Dedicated && block.Reusable && !HasSparePage( block.TypeIndex, block.Size, block ) ) KeepSpare( block );
+			if ( block.Dedicated && block.Reusable && SparePages( block.TypeIndex, block.Size, block.Fallback ) == 0 ) KeepSpare( block );
 			else if ( block.Dedicated && block.Images && block.Used == 0 && KeepsImageSpare( block ) ) KeepSpare( block );
-			else if ( block.Dedicated || (block.Used == 0 && HasSpare( block )) )
+			else if ( block.Dedicated || (block.Used == 0 && HasSpare( block ) && !ReservedForDrain( KindOf( block ), block )) )
 			{
 				Remove( block );
 				FreeBlock( block );
@@ -1141,6 +1273,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 			for ( int i = spares.Count - 1; i >= 0 && freed < SparesFreedPerTrim; i-- )
 			{
 				var block = spares[i];
+				if ( !block.Dedicated && ReservedForDrain( KindOf( block ), block ) ) continue;
 				if ( frame - block.EmptySince < SpareFrames || !KeptLongEnough( block.EmptySinceTicks ) ) continue;
 				Remove( block );
 				FreeBlock( block );
@@ -1238,8 +1371,14 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 			MemoryBlock emptiest = null;
 			var emptiestPacks = true;
 			var emptiestCompacts = false;
-			foreach ( var block in kind.Blocks )
+			// Bound placement predictions independently from the number of blocks. Rotate first candidates over time.
+			const int maxPredictions = 4;
+			var start = kind.PackStart % kind.Blocks.Count;
+			kind.PackStart = (start + maxPredictions) % kind.Blocks.Count;
+			var predictions = 0;
+			for ( int i = 0; i < kind.Blocks.Count; i++ )
 			{
+				var block = kind.Blocks[(start + i) % kind.Blocks.Count];
 				if ( block.Used == 0 || block.Pinned || block.NoRoom || frame < block.DrainFrame ) continue;
 				if ( emptiest is not null && emptiestPacks && block.Used >= emptiest.Used ) continue;
 
@@ -1247,13 +1386,18 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 				// block the moves before made is what the next drains fill, not drained itself while that goes on
 				var compacting = key.Content && CompactContent && free >= block.Size + block.Size / 4;
 				var compacts = key.Content && block.Used > block.Size * DrainBelow;
-				if ( (compacts && !compacting) || (compacting && block == movesInto) ) continue;
+				if ( (compacts && !compacting) || (compacting && block == kind.MovesInto) ) continue;
 				if ( !key.Content && block.Used > block.Size * MoveBelow ) continue;
 
 				// What the device moves is made again at once, all of it or none: only a block whose contents would pack into the
 				// others' room (making the copies to find out costs the frame a driver call per resource), or into one smaller
 				// block of their own. One that packs is taken before one that needs a block made, then the emptiest
-				var packs = (key.Content && !compacts) || (!key.Content && PacksElsewhere( kind, block ));
+				var packs = key.Content && !compacts;
+				if ( !key.Content && predictions < maxPredictions && free - (block.Size - block.Used) >= block.Used )
+				{
+					predictions++;
+					packs = PacksElsewhere( kind, block );
+				}
 				if ( !packs && !compacts && SmallerBlockFor( block, 0 ) == 0 ) continue;
 				if ( emptiest is not null && (packs == emptiestPacks ? block.Used >= emptiest.Used : !packs) ) continue;
 				emptiest = block;
@@ -1344,7 +1488,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		ulong most = 0;
 		foreach ( var block in kind.Blocks )
 		{
-			if ( block.Used == 0 || block.Pinned || block.Draining || block == movesInto || frame < block.DrainFrame ) continue;
+			if ( block.Used == 0 || block.Pinned || block.Draining || block == kind.MovesInto || frame < block.DrainFrame ) continue;
 			var makes = TailBlockFor( block );
 			if ( makes == 0 || block.Size - makes <= most ) continue;
 			tail = block;
@@ -1422,6 +1566,9 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	void StartDrain( Kind kind, MemoryBlock block )
 	{
 		block.Draining = true;
+		kind.DrainGeneration++;
+		kind.DrainMaking = false;
+		UpdateFit( kind, block );
 		block.DrainFrame = frame;
 		kind.Draining = block;
 		Owner?.Breadcrumb( block.Content ? "drain of a content block begins, KiB used:" : "drain of a block begins, KiB used:", (long)(block.Used >> 10) );
@@ -1438,6 +1585,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		if ( !block.Content ) drainingToMove--;
 		var kind = KindOf( block );
 		if ( kind.Draining == block ) kind.Draining = null;
+		UpdateFit( kind, block );
 	}
 
 	/// <summary>Whether a block that isn't content (which the device moves, not the streamer) is being drained.</summary>
@@ -1578,7 +1726,9 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// <summary>A block from the driver, not yet in <see cref="blocks"/> (<see cref="Add"/>): made without the lock.</summary>
 	MemoryBlock NewBlock( int type, ulong size, bool image, bool content, bool refusable, byte trace = 0 )
 	{
-		CheckBudget( type, size, content, refusable );
+		var heap = (int)properties.Type( type ).heapIndex;
+		var ahead = (trace & AllocationTrace.Ahead) != 0;
+		ReserveNative( heap, size, content, refusable, ahead );
 		System.Threading.Interlocked.Increment( ref driverAllocations );
 		var info = new VkMemoryAllocateInfo
 		{
@@ -1593,19 +1743,25 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 		ulong memory;
 		var start = System.Diagnostics.Stopwatch.GetTimestamp();
-		using ( Owner is { } owner ? owner.AllocateMemoryZone() : default )
-		using ( Owner is { } watched ? watched.Enter( "vkAllocateMemory" ) : default )
+		var allocated = false;
+		try
 		{
+			using var profile = Owner is { } owner ? owner.AllocateMemoryZone() : default;
+			using var watched = Owner is { } device ? device.Enter( "vkAllocateMemory" ) : default;
 			var result = vk.vkAllocateMemory( vk.Device, &info, null, &memory );
 
-			// Out of memory with spares kept or blocks still waiting for the driver's free on the worker: once they're freed, again
-			if ( result is VkResult.ErrorOutOfDeviceMemory or VkResult.ErrorOutOfHostMemory && (FreeSpares() || !releasing.IsEmpty) )
+			if ( !ahead && result is (VkResult.ErrorOutOfDeviceMemory or VkResult.ErrorOutOfHostMemory) && (FreeSpares( heap, (long)size ) || FreeingBytes( heap ) > 0) )
 			{
 				FinishReleases();
 				result = vk.vkAllocateMemory( vk.Device, &info, null, &memory );
 			}
 
 			result.Check( "vkAllocateMemory" );
+			allocated = true;
+		}
+		finally
+		{
+			FinishAllocation( heap, size, allocated );
 		}
 		Owner?.Breadcrumb( image ? "vkAllocateMemory for images, KiB:" : "vkAllocateMemory, KiB:", (long)(size >> 10) );
 		var ticks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
@@ -1613,10 +1769,12 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		long longest;
 		while ( ticks > (longest = System.Threading.Interlocked.Read( ref longestDriverAllocation )) && System.Threading.Interlocked.CompareExchange( ref longestDriverAllocation, ticks, longest ) != longest ) { }
 
-		var block = new MemoryBlock( size ) { Memory = memory, TypeIndex = type, Images = image, DeviceLocal = (properties.Type( type ).propertyFlags & Vk.MemoryDeviceLocal) != 0 };
+		var block = new MemoryBlock( size, (trace & AllocationTrace.Dedicated) != 0 ) { Memory = memory, TypeIndex = type, Images = image, DeviceLocal = (properties.Type( type ).propertyFlags & Vk.MemoryDeviceLocal) != 0 };
 		if ( AllocationTrace.Enabled ) AllocationTrace.Note( false, size, type, (byte)(trace | (image ? AllocationTrace.Image : 0) | (content ? AllocationTrace.Content : 0)), frame, start, ticks );
 
-		if ( (properties.Type( type ).propertyFlags & Vk.MemoryHostVisible) != 0 )
+		// Expose only coherent mappings: buffer Map and direct writes don't own a flush/invalidate lifetime.
+		const uint hostMappable = Vk.MemoryHostVisible | Vk.MemoryHostCoherent;
+		if ( (properties.Type( type ).propertyFlags & hostMappable) == hostMappable )
 		{
 			void* mapped = null;
 			var mapping = FailMapsForTests != VkResult.Success ? FailMapsForTests : vk.vkMapMemory( vk.Device, memory, 0, Vk.WholeSize, 0, &mapped );
@@ -1624,7 +1782,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 			// Nothing has the block yet: its memory goes back before the failure is thrown
 			if ( mapping != VkResult.Success )
 			{
-				FreeMemory( memory );
+				FreeMemory( memory, heap, (long)size, queued: false );
 				System.Threading.Interlocked.Increment( ref driverFrees );
 				mapping.Check( "vkMapMemory" );
 			}
@@ -1635,24 +1793,29 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		return block;
 	}
 
-	/// <summary>Free every spare now (out of memory, or over the budget); whether there were any. Takes the lock.</summary>
-	bool FreeSpares()
+	// Reclaim at most one allocation's worth from the affected heap before a native retry.
+	bool FreeSpares( int heap, long bytes )
 	{
-		lock ( allocationLock ) return FreeSparesLocked();
+		lock ( allocationLock ) return FreeSparesLocked( heap, bytes );
 	}
 
 	// Under the lock
-	bool FreeSparesLocked()
+	bool FreeSparesLocked( int heap, long bytes )
 	{
-		if ( spares.Count == 0 ) return false;
-		for ( int i = spares.Count - 1; i >= 0; i-- )
+		var candidates = heap < 0 ? spares : heapSpares[heap];
+		if ( candidates is null ) return false;
+		var freed = false;
+		for ( int i = candidates.Count - 1; i >= 0 && bytes > 0; i-- )
 		{
-			var block = spares[i];
+			var block = candidates[i];
+			if ( !block.Dedicated && ReservedForDrain( KindOf( block ), block ) ) continue;
+			bytes -= (long)block.Size;
 			Remove( block );
 			FreeBlock( block );
+			freed = true;
 		}
 
-		return true;
+		return freed;
 	}
 
 	/// <summary>A result mapping a new block takes in place of calling <c>vkMapMemory</c> while it isn't success, for the tests.</summary>
@@ -1661,8 +1824,16 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// <summary>Keep a block made by <see cref="NewBlock"/>; under the lock. <paramref name="drainMade"/>: the block a drain made on a worker.</summary>
 	void Add( MemoryBlock block, bool drainMade = false )
 	{
+		block.Serial = ++blockSerial;
+		block.AllIndex = blocks.Count;
 		blocks.Add( block );
-		if ( !block.Dedicated ) KindOf( block ).Blocks.Add( block );
+		if ( !block.Dedicated )
+		{
+			var kind = KindOf( block );
+			block.KindIndex = kind.Blocks.Count;
+			kind.Blocks.Add( block );
+			UpdateFit( kind, block );
+		}
 		if ( block.Used == 0 ) KeepSpare( block );
 		Reserved += block.Size;
 		var heap = (int)properties.Type( block.TypeIndex ).heapIndex;
@@ -1683,11 +1854,24 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// <summary>Take a block out of the lists before it's freed; under the lock.</summary>
 	void Remove( MemoryBlock block )
 	{
-		blocks.Remove( block );
-		if ( !block.Dedicated ) KindOf( block ).Blocks.Remove( block );
+		SwapRemove( blocks, block.AllIndex ).AllIndex = block.AllIndex;
 		Unspare( block );
 		EndDrain( block );
-		if ( movesInto == block ) movesInto = null;
+		if ( !block.Dedicated )
+		{
+			var kind = KindOf( block );
+			SwapRemove( kind.Blocks, block.KindIndex ).KindIndex = block.KindIndex;
+			RemoveFit( kind, block );
+			if ( kind.MovesInto == block ) kind.MovesInto = null;
+		}
+	}
+
+	static MemoryBlock SwapRemove( List<MemoryBlock> list, int index )
+	{
+		var last = list[^1];
+		list[index] = last;
+		list.RemoveAt( list.Count - 1 );
+		return last;
 	}
 
 	// A drained block emptied (or went): it takes allocations again
@@ -1739,18 +1923,64 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		block.EmptySinceTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 		if ( block.Spare ) return;
 		block.Spare = true;
+		block.SpareIndex = spares.Count;
+		var heap = properties.Type( block.TypeIndex ).heapIndex;
+		var onHeap = heapSpares[heap] ??= new();
+		block.HeapSpareIndex = onHeap.Count;
+		onHeap.Add( block );
 		spares.Add( block );
 		if ( !block.Dedicated ) KindOf( block ).Spares++;
-		else if ( block.Images ) imageSpareBytes += block.Size;
+		else
+		{
+			List<MemoryBlock> matching;
+			if ( block.Images )
+			{
+				imageSpareBytes += block.Size;
+				var bySize = imageSpares[block.TypeIndex] ??= new();
+				if ( !bySize.TryGetValue( block.Size, out matching ) ) bySize.Add( block.Size, matching = RentSpareList() );
+			}
+			else
+			{
+				var key = (block.TypeIndex, block.Size, block.Fallback);
+				if ( !pageSpares.TryGetValue( key, out matching ) ) pageSpares.Add( key, matching = RentSpareList() );
+			}
+			block.SizeSpareIndex = matching.Count;
+			matching.Add( block );
+		}
 	}
+
+	List<MemoryBlock> RentSpareList() => spareLists.TryPop( out var list ) ? list : new();
 
 	void Unspare( MemoryBlock block )
 	{
 		if ( !block.Spare ) return;
 		block.Spare = false;
-		spares.Remove( block );
+		SwapRemove( spares, block.SpareIndex ).SpareIndex = block.SpareIndex;
+		SwapRemove( heapSpares[properties.Type( block.TypeIndex ).heapIndex], block.HeapSpareIndex ).HeapSpareIndex = block.HeapSpareIndex;
 		if ( !block.Dedicated ) KindOf( block ).Spares--;
-		else if ( block.Images ) imageSpareBytes -= block.Size;
+		else if ( block.Images )
+		{
+			imageSpareBytes -= block.Size;
+			var bySize = imageSpares[block.TypeIndex];
+			var matching = bySize[block.Size];
+			SwapRemove( matching, block.SizeSpareIndex ).SizeSpareIndex = block.SizeSpareIndex;
+			if ( matching.Count == 0 )
+			{
+				bySize.Remove( block.Size );
+				spareLists.Push( matching );
+			}
+		}
+		else
+		{
+			var key = (block.TypeIndex, block.Size, block.Fallback);
+			var matching = pageSpares[key];
+			SwapRemove( matching, block.SizeSpareIndex ).SizeSpareIndex = block.SizeSpareIndex;
+			if ( matching.Count == 0 )
+			{
+				pageSpares.Remove( key );
+				spareLists.Push( matching );
+			}
+		}
 	}
 
 	void FreeBlock( MemoryBlock block, bool counted = true )
@@ -1761,14 +1991,14 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		// Freeing memory unmaps it. The block is in no list any more, so nothing reads or maps it: the driver's free (slow, and
 		// made under the lock on whichever thread let the block go, the frame thread's frame start mostly) goes to a worker,
 		// but while disposing, which frees the rest at once
-		if ( disposed ) FreeMemory( block.Memory );
+		var heap = (int)properties.Type( block.TypeIndex ).heapIndex;
+		if ( disposed ) FreeMemory( block.Memory, heap, (long)block.Size, queued: false );
 		else
 		{
 			// Still the driver's until it's freed: the heap's peak counts it until then (PeakUsage), so a new block made meanwhile
 			// is seen on top of it
-			var heap = (int)properties.Type( block.TypeIndex ).heapIndex;
-			var bytes = counted ? (long)block.Size : 0;
-			if ( bytes > 0 ) System.Threading.Interlocked.Add( ref heapFreeing[heap], bytes );
+			var bytes = (long)block.Size;
+			heapFreeing[heap] += bytes;
 			releasing.Enqueue( (block.Memory, heap, bytes) );
 			if ( System.Threading.Interlocked.Exchange( ref releaserQueued, 1 ) == 0 ) System.Threading.ThreadPool.UnsafeQueueUserWorkItem( releaser ??= new Releaser( this ), preferLocal: false );
 		}
@@ -1781,15 +2011,27 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 	// A block's memory the worker frees: no longer the heap's once the driver has it back
 	void FreeQueued( (ulong Memory, int Heap, long Bytes) queued )
-	{
-		FreeMemory( queued.Memory );
-		if ( queued.Bytes > 0 ) System.Threading.Interlocked.Add( ref heapFreeing[queued.Heap], -queued.Bytes );
-	}
+		=> FreeMemory( queued.Memory, queued.Heap, queued.Bytes, queued: true );
 
-	void FreeMemory( ulong memory )
+	void FreeMemory( ulong memory, int heap, long bytes, bool queued )
 	{
-		using ( Owner is { } watched ? watched.Enter( "vkFreeMemory" ) : default )
+		lock ( allocationLock ) changingMemory++;
+		try
+		{
+			using var watched = Owner is { } device ? device.Enter( "vkFreeMemory" ) : default;
 			vk.vkFreeMemory( vk.Device, memory, null );
+		}
+		finally
+		{
+			lock ( allocationLock )
+			{
+				heapNative[heap] -= bytes;
+				if ( queued ) heapFreeing[heap] -= bytes;
+				allocationCount--;
+				memoryChanges++;
+				changingMemory--;
+			}
+		}
 	}
 
 	// Blocks' memory waiting for the driver's free on a worker (FreeBlock), and whether the worker is queued
@@ -1861,7 +2103,8 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		while ( releasing.TryDequeue( out var queued ) ) FreeQueued( queued );
 	}
 
-	public void Dispose()
+	/// <summary>Stop and join the allocator's native work before its owner tears down resources.</summary>
+	internal void StopWorkers()
 	{
 		// Blocks being made ahead finish first: the device must outlive their allocations
 		lock ( allocationLock ) disposed = true;
@@ -1875,6 +2118,11 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 
 			System.Threading.Thread.Sleep( 1 );
 		}
+	}
+
+	public void Dispose()
+	{
+		StopWorkers();
 
 		lock ( allocationLock )
 		{

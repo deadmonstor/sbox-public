@@ -31,9 +31,8 @@ internal struct BufferRecord
 /// </summary>
 internal sealed class AttachmentViews
 {
-	// Read without a lock: every rendering scope asks, from the frame thread and every recording worker, and a texture's
-	// few views are made once. A new view replaces the whole dictionary, under a lock on this object
-	public volatile Dictionary<int, ulong> Views = new();
+	// Reads are concurrent; native creation is serialized so only one view wins a cache miss.
+	public readonly System.Collections.Concurrent.ConcurrentDictionary<int, ulong> Views = new( 1, 4 );
 }
 
 internal struct TextureRecord
@@ -78,6 +77,7 @@ internal struct ViewRecord
 	public TextureHandle Texture;
 	public int BindlessIndex;
 	public int StorageIndex;
+	public TextureUsage Roles;
 
 	/// <summary>What it was made with, to make it again over a texture moved in place.</summary>
 	public TextureViewInfo Info;
@@ -101,6 +101,7 @@ internal struct ShaderRecord
 
 	/// <summary>Whether it discards (OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation), where that's looked for (<see cref="Device.LinksDiscardsOptimised"/>).</summary>
 	public bool Discards;
+	public byte[] SpirvForManifest;
 }
 
 internal struct LayoutRecord
@@ -110,7 +111,7 @@ internal struct LayoutRecord
 }
 
 // The Vulkan handle can be reused after a set layout is destroyed while a pipeline layout made with it still lives.
-internal readonly record struct PipelineSetLayout( ulong Handle, BindingLayoutHandle Identity );
+internal readonly record struct PipelineSetLayout( ulong Handle, BindingLayoutHandle Identity, BindingSlot[] Slots );
 internal readonly record struct PipelineSetLayouts( PipelineSetLayout First, PipelineSetLayout Second, PipelineSetLayout Third, PipelineSetLayout Fourth, bool Independent );
 
 internal struct PipelineRecord
@@ -122,14 +123,24 @@ internal struct PipelineRecord
 	/// <summary>A graphics pipeline's dynamic render state (<see cref="RenderStateBits"/>), set when it's bound.</summary>
 	public ulong RenderState;
 
-	/// <summary>The parts it was linked from, or null for a pipeline made whole.</summary>
-	public LinkedParts Parts;
+	/// <summary>The shared native link when this pipeline was made from libraries.</summary>
+	public SharedPipelineLink Link;
+
+	public ulong NativePipeline
+	{
+		get
+		{
+			var link = Volatile.Read( ref Link );
+			return link is null ? Volatile.Read( ref Pipeline ) : Volatile.Read( ref link.Pipeline );
+		}
+	}
 
 	/// <summary>Its optimised link has replaced the fast one.</summary>
 	public bool Optimised;
 
 	/// <summary>Workers are making it (<see cref="GraphicsPipelineInfo.SkipUntilReady"/>): <see cref="Pipeline"/> is 0 until then.</summary>
 	public bool Pending;
+	public Exception Failure;
 
 	/// <summary>Its name (its shader and variant), for the device-loss report's pipelines in flight.</summary>
 	public string Name;
@@ -145,6 +156,9 @@ public sealed unsafe partial class Device
 	internal readonly HandlePool<LayoutRecord> Layouts = new( "binding layout" );
 	internal readonly HandlePool<PipelineRecord> Pipelines = new( "pipeline" );
 
+	// One owner for the lifetime of each custom view. The lock covers native creation and parent/child retirement order.
+	readonly Dictionary<TextureHandle, HashSet<TextureViewHandle>> textureViews = new();
+
 	internal BindlessTable Bindless { get; }
 
 	ulong pipelineCache;
@@ -158,7 +172,7 @@ public sealed unsafe partial class Device
 	/// shaders read as no lights, no sun and no volumes.
 	/// </summary>
 	public BindingSetHandle DefaultViewSet { get; private set; }
-	readonly Dictionary<((ulong, ulong, ulong, ulong) Sets, bool Independent, uint PushStages), ulong> pipelineLayouts = new();
+	readonly Dictionary<((BindingLayoutHandle, BindingLayoutHandle, BindingLayoutHandle, BindingLayoutHandle) Sets, bool Independent, uint PushStages), ulong> pipelineLayouts = new();
 	readonly Dictionary<ulong, PipelineSetLayouts> pipelineLayoutSets = new();
 	readonly List<ulong> retiredPipelineLayouts = new();
 
@@ -178,13 +192,12 @@ public sealed unsafe partial class Device
 		{
 			lock ( pipelineLayouts )
 			{
-				var alive = new HashSet<ulong> { emptySetLayout };
-				foreach ( var record in Layouts.All() ) alive.Add( record.SetLayout );
+				bool Alive( BindingLayoutHandle handle ) => !handle.IsValid || Layouts.IsAlive( handle.Index, handle.Generation );
 				foreach ( var (key, layout) in pipelineLayouts )
 				{
 					if ( !pipelineLayoutHashes.ContainsKey( layout ) ) return false;
 					var (a, b, c, d) = key.Sets;
-					if ( !alive.Contains( a ) || !alive.Contains( b ) || !alive.Contains( c ) || !alive.Contains( d ) ) return false;
+					if ( !Alive( a ) || !Alive( b ) || !Alive( c ) || !Alive( d ) ) return false;
 				}
 
 				return true;
@@ -202,7 +215,7 @@ public sealed unsafe partial class Device
 
 	UInt128 SetsHash( BindingLayoutHandle[] sets )
 	{
-		var key = new PartKeyWriter( 0 );
+		var key = new PartKeyWriter( 0, stackalloc byte[256] );
 		foreach ( var set in SlotsOf( sets ) )
 		{
 			key.Add( set.Length );
@@ -257,7 +270,7 @@ public sealed unsafe partial class Device
 
 	/// <summary>
 	/// Create a buffer. <see cref="MemoryLocation.Upload"/> and <see cref="MemoryLocation.Readback"/> buffers stay mapped
-	/// (<see cref="Map"/>).
+	/// (<see cref="Map(BufferHandle)"/>).
 	/// </summary>
 	public BufferHandle CreateBuffer( in BufferInfo info )
 	{
@@ -293,7 +306,7 @@ public sealed unsafe partial class Device
 			try
 			{
 				memory = Allocator.Allocate( requirements, info.Memory, image: false, content: info.Content );
-				using ( BindingMemory( VkObjectType.Buffer, info.Name, memory ) ) Vk.vkBindBufferMemory( Vk.Device, buffer, memory.Memory, memory.Offset ).Check( "vkBindBufferMemory" );
+				using ( BindingMemory( VkObjectType.Buffer, buffer, info.Name, memory ) ) Vk.vkBindBufferMemory( Vk.Device, buffer, memory.Memory, memory.Offset ).Check( "vkBindBufferMemory" );
 				if ( bufferAddresses ) NoteBufferAddress( buffer, info.Name, info.Size, memory );
 			}
 			catch ( Exception e )
@@ -313,13 +326,44 @@ public sealed unsafe partial class Device
 	}
 
 	/// <summary>
-	/// A host-visible buffer's memory. Writes are seen by work submitted afterwards; reads see what finished work wrote.
+	/// All of a coherent host-visible buffer. Use <see cref="Map(BufferHandle,long,int)"/> for buffers larger than a span.
+	/// Keep the buffer alive and synchronize GPU use for as long as the returned span is in use.
 	/// </summary>
-	public Span<byte> Map( BufferHandle buffer )
+	public Span<byte> Map( BufferHandle buffer ) => MapRange( buffer, 0, -1 );
+
+	/// <summary>
+	/// A byte range of a coherent host-visible buffer. Writes are seen by subsequently submitted work; reads see what
+	/// finished work wrote. Keep the buffer alive and synchronize GPU use for as long as the returned span is in use.
+	/// </summary>
+	public Span<byte> Map( BufferHandle buffer, long offset, int length )
 	{
-		ref var record = ref Get( buffer );
-		if ( record.Memory.Mapped == 0 ) throw new InvalidOperationException( $"Buffer {record.Name} is in {record.Location} memory, which isn't mappable" );
-		return new Span<byte>( (void*)record.Memory.Mapped, (int)record.Size );
+		ArgumentOutOfRangeException.ThrowIfNegative( length );
+		return MapRange( buffer, offset, length );
+	}
+
+	Span<byte> MapRange( BufferHandle buffer, long offset, int length )
+	{
+		var gated = EnterGate();
+		try
+		{
+			ref var record = ref Get( buffer );
+			var mapped = record.Memory.Mapped;
+			if ( mapped == 0 ) throw new InvalidOperationException( $"Buffer {record.Name} in {record.Location} memory isn't coherently mapped" );
+			if ( length < 0 ) length = checked((int)record.Size);
+			if ( offset < 0 || offset > record.Size - length ) throw new ArgumentOutOfRangeException( nameof( offset ) );
+
+			// A Span can outlive the gate. Don't move device buffers after handing their address to the caller.
+			if ( record.Location == MemoryLocation.Device && !record.Pinned )
+			{
+				Allocator.Pin( record.Memory );
+				record.Pinned = true;
+			}
+			return new Span<byte>( (void*)(mapped + checked((nint)offset)), length );
+		}
+		finally
+		{
+			if ( gated ) ExitGate();
+		}
 	}
 
 	/// <summary>A buffer's size in bytes.</summary>
@@ -342,35 +386,30 @@ public sealed unsafe partial class Device
 	/// Create a texture. Its contents are undefined, and it's in <see cref="ImageLayout.Undefined"/>.
 	/// </summary>
 	public TextureHandle CreateTexture( in TextureInfo info )
+		=> CreateTextureCore( info, addBindless: true );
+
+	/// <summary>Create an unpublished image for <see cref="Replace"/>; it has native views but no public bindless slots.</summary>
+	public TextureHandle CreateTextureReplacement( in TextureInfo info )
+		=> CreateTextureCore( info, addBindless: false );
+
+	TextureHandle CreateTextureCore( in TextureInfo info, bool addBindless )
 	{
 		ArgumentOutOfRangeException.ThrowIfLessThan( info.Width, 1 );
 		ArgumentOutOfRangeException.ThrowIfLessThan( info.Height, 1 );
 
-		var desc = info;
-		desc.Depth = Math.Max( desc.Depth, 1 );
-		desc.Layers = Math.Max( desc.Layers, 1 );
-		desc.Mips = Math.Max( desc.Mips, 1 );
-		desc.Samples = Math.Max( desc.Samples, 1 );
+		var desc = NormalizeTextureInfo( info );
 
 		var format = ResolveFormat( desc.Format );
-		var cube = desc.Dimension is TextureDimension.TextureCube or TextureDimension.TextureCubeArray;
-		var arrayLayers = desc.Dimension switch
-		{
-			TextureDimension.Texture3D => 1,
-			TextureDimension.TextureCube or TextureDimension.TextureCubeArray => 6 * desc.Layers,
-			_ => desc.Layers,
-		};
+		var arrayLayers = TextureArrayLayers( desc.Dimension, desc.Layers );
 
 		var srgbPair = desc.Format.HasSrgb();
-		uint usage = Vulkan.Vk.ImageTransferSrc | Vulkan.Vk.ImageTransferDst;
-		if ( (desc.Usage & TextureUsage.Sampled) != 0 ) usage |= Vulkan.Vk.ImageSampled;
-		if ( (desc.Usage & TextureUsage.Storage) != 0 ) usage |= Vulkan.Vk.ImageStorage;
-		if ( (desc.Usage & TextureUsage.ColorTarget) != 0 ) usage |= Vulkan.Vk.ImageColorAttachment;
-		if ( (desc.Usage & TextureUsage.DepthTarget) != 0 ) usage |= Vulkan.Vk.ImageDepthStencilAttachment;
-
-		uint flags = 0;
-		if ( cube ) flags |= Vulkan.Vk.ImageCreateCubeCompatible;
-		if ( srgbPair ) flags |= Vulkan.Vk.ImageCreateMutableFormat | Vulkan.Vk.ImageCreateExtendedUsage;
+		var usage = TextureImageUsage( desc.Usage );
+		var flags = TextureImageFlags( desc.Format, desc.Dimension );
+		var imageType = TextureImageType( desc.Dimension );
+		if ( !SupportsTexture( desc, arrayLayers ) )
+		{
+			throw new NotSupportedException( $"Texture '{desc.Name}': {desc.Format} {desc.Dimension} ({desc.Usage}), {desc.Width}x{desc.Height}x{desc.Depth}, {arrayLayers} layers, {desc.Mips} mips, {desc.Samples} samples is not supported" );
+		}
 
 		ulong image;
 		Allocation memory = default;
@@ -380,7 +419,7 @@ public sealed unsafe partial class Device
 			{
 				sType = VkStructureType.ImageCreateInfo,
 				flags = flags,
-				imageType = desc.Dimension == TextureDimension.Texture3D ? Vulkan.Vk.ImageType3D : Vulkan.Vk.ImageType2D,
+				imageType = imageType,
 				format = format,
 				extent = new VkExtent3D { width = (uint)desc.Width, height = (uint)desc.Height, depth = (uint)desc.Depth },
 				mipLevels = (uint)desc.Mips,
@@ -401,7 +440,7 @@ public sealed unsafe partial class Device
 			{
 				var target = (desc.Usage & (TextureUsage.ColorTarget | TextureUsage.DepthTarget | TextureUsage.Storage)) != 0;
 				memory = Allocator.Allocate( requirements, MemoryLocation.Device, image: true, target, desc.Content );
-				using ( BindingMemory( VkObjectType.Image, desc.Name, memory ) ) Vk.vkBindImageMemory( Vk.Device, image, memory.Memory, memory.Offset ).Check( "vkBindImageMemory" );
+				using ( BindingMemory( VkObjectType.Image, image, desc.Name, memory ) ) Vk.vkBindImageMemory( Vk.Device, image, memory.Memory, memory.Offset ).Check( "vkBindImageMemory" );
 			}
 			catch ( Exception e )
 			{
@@ -420,7 +459,7 @@ public sealed unsafe partial class Device
 			Info = desc,
 			Format = format,
 			Aspect = desc.Format.Aspect(),
-			ArrayLayers = arrayLayers,
+			ArrayLayers = (int)arrayLayers,
 			BindlessIndex = -1,
 			StorageIndex = -1,
 		};
@@ -428,14 +467,14 @@ public sealed unsafe partial class Device
 		var depth = desc.Format.IsDepth();
 		var sampledAspect = depth ? Vulkan.Vk.AspectDepth : Vulkan.Vk.AspectColor;
 		var linear = depth ? format : desc.Format.Linear().ToVk();
-		var sampledUsage = usage & ~Vulkan.Vk.ImageStorage;
 
+		var gated = false;
 		try
 		{
-			if ( (desc.Usage & (TextureUsage.Sampled | TextureUsage.Storage)) != 0 )
+			if ( (desc.Usage & TextureUsage.Sampled) != 0 )
 			{
-				record.View = MakeView( image, ViewType( desc.Dimension ), linear, sampledAspect, 0, (uint)desc.Mips, 0, (uint)arrayLayers, srgbPair ? usage : 0 );
-				record.SrgbView = srgbPair ? MakeView( image, ViewType( desc.Dimension ), desc.Format.Srgb().ToVk(), sampledAspect, 0, (uint)desc.Mips, 0, (uint)arrayLayers, sampledUsage ) : record.View;
+				record.View = MakeView( image, ViewType( desc.Dimension ), linear, sampledAspect, 0, (uint)desc.Mips, 0, (uint)arrayLayers, srgbPair ? Vulkan.Vk.ImageSampled : 0 );
+				record.SrgbView = srgbPair ? MakeView( image, ViewType( desc.Dimension ), desc.Format.Srgb().ToVk(), sampledAspect, 0, (uint)desc.Mips, 0, (uint)arrayLayers, Vulkan.Vk.ImageSampled ) : record.View;
 			}
 
 			if ( (desc.Usage & TextureUsage.Storage) != 0 )
@@ -447,16 +486,25 @@ public sealed unsafe partial class Device
 					_ => Vulkan.Vk.ViewType2DArray,
 				};
 
-				record.StorageView = MakeView( image, storageType, linear, Vulkan.Vk.AspectColor, 0, 1, 0, (uint)arrayLayers, srgbPair ? usage : 0 );
-				record.StorageIndex = Bindless.AddStorage( record.StorageView );
+				record.StorageView = MakeView( image, storageType, linear, Vulkan.Vk.AspectColor, 0, 1, 0, (uint)arrayLayers, srgbPair ? Vulkan.Vk.ImageStorage : 0 );
 			}
 
-			if ( (desc.Usage & TextureUsage.Sampled) != 0 ) record.BindlessIndex = Bindless.AddTexture( record.View, record.SrgbView );
+			if ( addBindless && (record.View != 0 || record.StorageView != 0) )
+			{
+				// Ordinary slot writes and their rollback must not land in a mover's staged set.
+				gated = EnterGate();
+				if ( record.StorageView != 0 ) record.StorageIndex = Bindless.AddStorage( record.StorageView );
+				if ( record.View != 0 ) record.BindlessIndex = Bindless.AddTexture( record.View, record.SrgbView );
+			}
 		}
 		catch
 		{
 			FreeTexture( record );
 			throw;
+		}
+		finally
+		{
+			if ( gated ) ExitGate();
 		}
 
 		var (index, generation) = Textures.Add( record );
@@ -480,7 +528,6 @@ public sealed unsafe partial class Device
 			BindlessIndex = -1,
 			StorageIndex = -1,
 			External = true,
-			Attachments = new AttachmentViews(),
 		} );
 
 		return new TextureHandle( index, generation );
@@ -491,8 +538,17 @@ public sealed unsafe partial class Device
 	/// </summary>
 	internal void RemoveExternalTexture( TextureHandle texture )
 	{
-		var record = Textures.Remove( texture.Index, texture.Generation );
-		if ( record.Attachments is { } attachments ) foreach ( var view in attachments.Views.Values ) Vk.vkDestroyImageView( Vk.Device, view, null );
+		lock ( textureViews )
+		{
+			TextureRecord record;
+			lock ( bindingSetPools )
+			{
+				record = Textures.Remove( texture.Index, texture.Generation );
+				InvalidateSets( BoundResource.Of( texture ) );
+			}
+			RetireTextureViews( texture, immediate: true );
+			if ( record.Attachments is { } attachments ) foreach ( var (_, view) in attachments.Views ) Vk.vkDestroyImageView( Vk.Device, view, null );
+		}
 	}
 
 	VkFormat ResolveFormat( Format format )
@@ -501,35 +557,117 @@ public sealed unsafe partial class Device
 		if ( vk == VkFormat.Undefined ) throw new ArgumentException( $"Format {format} has no Vulkan form" );
 
 		// AMD has no D24S8; native makes the same swap (CTextureManagerVulkan::CreateVulkanImageInternal)
-		if ( vk == VkFormat.D24UnormS8Uint )
-		{
-			VkFormatProperties properties;
-			Instance.vkGetPhysicalDeviceFormatProperties( PhysicalDevice, vk, &properties );
-			if ( (properties.optimalTilingFeatures & Vulkan.Vk.FormatFeatureDepthStencilAttachment) == 0 ) return VkFormat.D32SfloatS8Uint;
-		}
+		if ( vk == VkFormat.D24UnormS8Uint && QueryTextureFormat( vk, Vulkan.Vk.ImageType2D, TextureImageUsage( TextureUsage.DepthTarget | TextureUsage.Sampled ), 0 ) is null )
+			return VkFormat.D32SfloatS8Uint;
 
 		return vk;
 	}
 
-	/// <summary>
-	/// Whether textures in <paramref name="format"/> can be used as <paramref name="usage"/> (optimal tiling).
-	/// </summary>
-	public bool Supports( Format format, TextureUsage usage )
+	static int TextureImageType( TextureDimension dimension ) => dimension == TextureDimension.Texture3D ? Vulkan.Vk.ImageType3D : Vulkan.Vk.ImageType2D;
+
+	static uint TextureImageFlags( Format format, TextureDimension dimension )
 	{
-		var vk = format.ToVk();
-		if ( vk == VkFormat.Undefined ) return false;
-		if ( vk == VkFormat.D24UnormS8Uint ) vk = ResolveFormat( format );
-
-		VkFormatProperties properties;
-		Instance.vkGetPhysicalDeviceFormatProperties( PhysicalDevice, vk, &properties );
-		var features = properties.optimalTilingFeatures;
-
-		if ( (usage & TextureUsage.Sampled) != 0 && (features & Vulkan.Vk.FormatFeatureSampledImage) == 0 ) return false;
-		if ( (usage & TextureUsage.Storage) != 0 && (features & Vulkan.Vk.FormatFeatureStorageImage) == 0 ) return false;
-		if ( (usage & TextureUsage.ColorTarget) != 0 && (features & Vulkan.Vk.FormatFeatureColorAttachment) == 0 ) return false;
-		if ( (usage & TextureUsage.DepthTarget) != 0 && (features & Vulkan.Vk.FormatFeatureDepthStencilAttachment) == 0 ) return false;
-		return true;
+		var flags = format.HasSrgb() ? Vulkan.Vk.ImageCreateMutableFormat | Vulkan.Vk.ImageCreateExtendedUsage : 0;
+		if ( dimension is TextureDimension.TextureCube or TextureDimension.TextureCubeArray ) flags |= Vulkan.Vk.ImageCreateCubeCompatible;
+		return flags;
 	}
+
+	static uint TextureImageUsage( TextureUsage usage )
+	{
+		var flags = Vulkan.Vk.ImageTransferSrc | Vulkan.Vk.ImageTransferDst;
+		if ( (usage & TextureUsage.Sampled) != 0 ) flags |= Vulkan.Vk.ImageSampled;
+		if ( (usage & TextureUsage.Storage) != 0 ) flags |= Vulkan.Vk.ImageStorage;
+		if ( (usage & TextureUsage.ColorTarget) != 0 ) flags |= Vulkan.Vk.ImageColorAttachment;
+		if ( (usage & TextureUsage.DepthTarget) != 0 ) flags |= Vulkan.Vk.ImageDepthStencilAttachment;
+		return flags;
+	}
+
+	readonly System.Collections.Concurrent.ConcurrentDictionary<(VkFormat Format, int Type, uint Usage, uint Flags), VkImageFormatProperties?> textureFormats = new();
+	readonly System.Collections.Concurrent.ConcurrentDictionary<VkFormat, uint> formatFeatures = new();
+
+	VkImageFormatProperties? QueryTextureFormat( VkFormat format, int imageType, uint usage, uint flags )
+		=> textureFormats.GetOrAdd( (format, imageType, usage, flags), static ( key, device ) =>
+		{
+			VkImageFormatProperties supported;
+			var result = device.Instance.vkGetPhysicalDeviceImageFormatProperties( device.PhysicalDevice, key.Format, key.Type, 0, key.Usage, key.Flags, &supported );
+			if ( result == VkResult.ErrorFormatNotSupported ) return null;
+			result.Check( "vkGetPhysicalDeviceImageFormatProperties" );
+			return supported;
+		}, this );
+
+	uint ViewFeatures( VkFormat format ) => formatFeatures.GetOrAdd( format, static ( vkFormat, device ) =>
+	{
+		VkFormatProperties properties;
+		device.Instance.vkGetPhysicalDeviceFormatProperties( device.PhysicalDevice, vkFormat, &properties );
+		return properties.optimalTilingFeatures;
+	}, this );
+
+	VkImageFormatProperties? TextureCapabilities( Format format, TextureDimension dimension, TextureUsage usage )
+	{
+		if ( format.ToVk() == VkFormat.Undefined ) return null;
+		if ( dimension == TextureDimension.TextureCubeArray && !cubeArrayViews ) return null;
+		var native = ResolveFormat( format );
+		if ( format.HasSrgb() )
+		{
+			uint view = 0;
+			if ( (usage & TextureUsage.Sampled) != 0 ) view |= Vulkan.Vk.FormatFeatureSampledImage;
+			if ( (usage & TextureUsage.ColorTarget) != 0 ) view |= Vulkan.Vk.FormatFeatureColorAttachment;
+			if ( view != 0 && (ViewFeatures( format.Srgb().ToVk() ) & view) != view ) return null;
+			if ( (usage & TextureUsage.Storage) != 0 ) view |= Vulkan.Vk.FormatFeatureStorageImage;
+			if ( view != 0 && (ViewFeatures( format.Linear().ToVk() ) & view) != view ) return null;
+		}
+		return QueryTextureFormat( native, TextureImageType( dimension ), TextureImageUsage( usage ), TextureImageFlags( format, dimension ) );
+	}
+
+	/// <summary>Whether a single-sampled 2D image can be made with this exact format and usage.</summary>
+	public bool Supports( Format format, TextureUsage usage ) => (SupportedSampleCounts( format, usage ) & 1) != 0;
+
+	/// <summary>Whether a single-sampled texture of this shape can be made with this exact format and usage.</summary>
+	public bool Supports( Format format, TextureUsage usage, TextureDimension dimension )
+		=> TextureCapabilities( format, dimension, usage ) is { } supported && (supported.sampleCounts & 1) != 0
+			&& (dimension is not (TextureDimension.TextureCube or TextureDimension.TextureCubeArray) || supported.maxArrayLayers >= 6);
+
+	/// <summary>Whether the device supports an image's format, usage, extent, layers, mips and sample count.</summary>
+	public bool SupportsTexture( in TextureInfo info )
+	{
+		var desc = NormalizeTextureInfo( info );
+		return SupportsTexture( desc, TextureArrayLayers( desc.Dimension, desc.Layers ) );
+	}
+
+	static TextureInfo NormalizeTextureInfo( TextureInfo info )
+	{
+		info.Depth = Math.Max( info.Depth, 1 );
+		info.Layers = Math.Max( info.Layers, 1 );
+		info.Mips = Math.Max( info.Mips, 1 );
+		info.Samples = Math.Max( info.Samples, 1 );
+		return info;
+	}
+
+	static long TextureArrayLayers( TextureDimension dimension, int layers ) => dimension switch
+	{
+		TextureDimension.Texture3D => 1,
+		TextureDimension.TextureCube or TextureDimension.TextureCubeArray => 6L * layers,
+		_ => layers,
+	};
+
+	bool SupportsTexture( in TextureInfo desc, long arrayLayers )
+	{
+		var cube = desc.Dimension is TextureDimension.TextureCube or TextureDimension.TextureCubeArray;
+		var largest = Math.Max( desc.Depth, Math.Max( desc.Width, desc.Height ) );
+		return desc.Width > 0 && desc.Height > 0
+			&& TextureCapabilities( desc.Format, desc.Dimension, desc.Usage ) is { } supported
+			&& (uint)desc.Width <= supported.maxExtent.width && (uint)desc.Height <= supported.maxExtent.height && (uint)desc.Depth <= supported.maxExtent.depth
+			&& arrayLayers <= int.MaxValue && arrayLayers <= supported.maxArrayLayers && (uint)desc.Mips <= supported.maxMipLevels
+			&& desc.Mips <= 1 + System.Numerics.BitOperations.Log2( (uint)largest )
+			&& System.Numerics.BitOperations.IsPow2( desc.Samples ) && (supported.sampleCounts & (uint)desc.Samples) != 0
+			&& (desc.Samples == 1 || desc.Mips == 1 && !cube && desc.Dimension != TextureDimension.Texture3D)
+			&& (!cube || desc.Width == desc.Height) && (desc.Dimension != TextureDimension.TextureCube || arrayLayers == 6)
+			&& (desc.Dimension != TextureDimension.Texture2D || arrayLayers == 1);
+	}
+
+	/// <summary>The available Vulkan sample-count bits for a 2D texture's format and usage, or 0 if unsupported.</summary>
+	public uint SupportedSampleCounts( Format format, TextureUsage usage )
+		=> TextureCapabilities( format, TextureDimension.Texture2D, usage ) is { } supported ? supported.sampleCounts : 0;
 
 	/// <summary>
 	/// Whether a blit (<c>CommandList.Blit</c>) can write <paramref name="format"/>. Not every format a device draws to can be
@@ -601,7 +739,7 @@ public sealed unsafe partial class Device
 			}
 
 			view = MakeView( record.Image, Vulkan.Vk.ViewType2D, format, record.Aspect, (uint)mip, 1, (uint)layer, 1, usage );
-			attachments.Views = new Dictionary<int, ulong>( views ) { [key] = view };
+			views[key] = view;
 			return view;
 		}
 	}
@@ -611,23 +749,41 @@ public sealed unsafe partial class Device
 	/// <paramref name="bindless"/>.
 	/// </summary>
 	public TextureViewHandle CreateView( TextureHandle texture, in TextureViewInfo info, bool bindless = false )
+		=> CreateViewWithRoles( texture, info, bindless ? TextureUsage.Sampled | TextureUsage.Storage : default );
+
+	/// <summary>Make a range view with only the bindless slot the dispatch reads.</summary>
+	public TextureViewHandle CreateBindlessView( TextureHandle texture, in TextureViewInfo info, bool storage )
+		=> CreateViewWithRoles( texture, info, storage ? TextureUsage.Storage : TextureUsage.Sampled );
+
+	TextureViewHandle CreateViewWithRoles( TextureHandle texture, in TextureViewInfo info, TextureUsage bindless )
 	{
 		var gated = EnterGate();
 		try
 		{
-			ref var record = ref Get( texture );
-			var view = MakeViewOf( record, info, out var storage );
-			var viewRecord = new ViewRecord
+			lock ( textureViews )
 			{
-				View = view,
-				Texture = texture,
-				BindlessIndex = bindless && (record.Info.Usage & TextureUsage.Sampled) != 0 ? Bindless.AddTexture( view, view ) : -1,
-				StorageIndex = bindless && storage ? Bindless.AddStorage( view ) : -1,
-				Info = info,
-			};
-
-			var (index, generation) = Views.Add( viewRecord );
-			return new TextureViewHandle( index, generation );
+				ref var record = ref Get( texture );
+				var view = MakeViewOf( record, info, out var roles );
+				var viewRecord = new ViewRecord { View = view, Texture = texture, BindlessIndex = -1, StorageIndex = -1, Roles = roles, Info = info };
+				TextureViewHandle handle = default;
+				try
+				{
+					var slots = bindless & roles;
+					if ( (slots & TextureUsage.Sampled) != 0 ) viewRecord.BindlessIndex = Bindless.AddTexture( view, view );
+					if ( (slots & TextureUsage.Storage) != 0 ) viewRecord.StorageIndex = Bindless.AddStorage( view );
+					if ( !textureViews.TryGetValue( texture, out var children ) ) textureViews[texture] = children = new();
+					var (index, generation) = Views.Add( viewRecord );
+					handle = new TextureViewHandle( index, generation );
+					children.Add( handle );
+					return handle;
+				}
+				catch
+				{
+					if ( handle.IsValid ) Views.Remove( handle.Index, handle.Generation );
+					FreeView( viewRecord );
+					throw;
+				}
+			}
 		}
 		finally
 		{
@@ -635,9 +791,14 @@ public sealed unsafe partial class Device
 		}
 	}
 
+	static bool ViewFits( in TextureRecord record, in TextureViewInfo info )
+		=> info.BaseMip >= 0 && info.BaseMip < record.Info.Mips && info.MipCount >= 0 && info.MipCount <= record.Info.Mips - info.BaseMip
+		&& info.BaseLayer >= 0 && info.BaseLayer < record.ArrayLayers && info.LayerCount >= 0 && info.LayerCount <= record.ArrayLayers - info.BaseLayer;
+
 	/// <summary>A view of <paramref name="record"/>'s image as <paramref name="info"/> asks, and whether it can be a storage view.</summary>
-	ulong MakeViewOf( in TextureRecord record, in TextureViewInfo info, out bool storage )
+	ulong MakeViewOf( in TextureRecord record, in TextureViewInfo info, out TextureUsage roles )
 	{
+		if ( !ViewFits( record, info ) ) throw new ArgumentOutOfRangeException( nameof( info ), $"The view's mip or layer range does not fit '{record.Info.Name}'" );
 		var format = info.Format == Format.Unknown ? record.Info.Format.Linear().ToVk() : info.Format.ToVk();
 		if ( record.Info.Format.IsDepth() ) format = record.Format;
 
@@ -645,19 +806,43 @@ public sealed unsafe partial class Device
 		var layers = info.LayerCount > 0 ? (uint)info.LayerCount : (uint)(record.ArrayLayers - info.BaseLayer);
 		var aspect = record.Info.Format.IsDepth() ? Vulkan.Vk.AspectDepth : Vulkan.Vk.AspectColor;
 
-		// An sRGB view of a storage texture mustn't claim storage use
+		roles = record.Info.Usage & (TextureUsage.Sampled | TextureUsage.Storage);
 		var usage = 0u;
 		if ( record.Info.Format.HasSrgb() && info.Format != Format.Unknown && info.Format == info.Format.Srgb() && info.Format != info.Format.Linear() )
 		{
-			usage = Vulkan.Vk.ImageSampled;
+			roles &= ~TextureUsage.Storage;
+			if ( (record.Info.Usage & TextureUsage.Sampled) != 0 ) usage = Vulkan.Vk.ImageSampled;
+			else if ( (record.Info.Usage & TextureUsage.ColorTarget) != 0 ) usage = Vulkan.Vk.ImageColorAttachment;
+			else usage = Vulkan.Vk.ImageTransferSrc | Vulkan.Vk.ImageTransferDst;
 		}
 
-		storage = (record.Info.Usage & TextureUsage.Storage) != 0 && mips == 1 && usage == 0 && info.Dimension != TextureDimension.TextureCube;
+		if ( mips != 1 || info.Dimension is TextureDimension.TextureCube or TextureDimension.TextureCubeArray ) roles &= ~TextureUsage.Storage;
 		return MakeView( record.Image, ViewType( info.Dimension ), format, aspect, (uint)info.BaseMip, mips, (uint)info.BaseLayer, layers, usage );
 	}
 
 	/// <summary>What a texture was created with.</summary>
 	public TextureInfo InfoOf( TextureHandle texture ) => Get( texture ).Info;
+
+	/// <summary>Describe a live texture view's dimension, sampling and allowed descriptor uses.</summary>
+	public bool TryDescribeTextureView( TextureViewHandle view, out TextureDimension dimension, out int samples, out TextureUsage usage, out string name )
+	{
+		lock ( textureViews )
+		{
+			if ( Views.IsAlive( view.Index, view.Generation ) )
+			{
+				ref readonly var record = ref Get( view );
+				ref readonly var texture = ref Get( record.Texture );
+				(dimension, samples, usage, name) = (record.Info.Dimension, texture.Info.Samples, record.Roles, texture.Info.Name);
+				return true;
+			}
+		}
+
+		dimension = default;
+		samples = 0;
+		usage = default;
+		name = null;
+		return false;
+	}
 
 	/// <summary>Whether a handle names a texture that hasn't been destroyed.</summary>
 	public bool IsAlive( TextureHandle texture ) => Textures.IsAlive( texture.Index, texture.Generation );
@@ -696,6 +881,13 @@ public sealed unsafe partial class Device
 	/// chain images).
 	/// </summary>
 	public TextureHandle Relocate( TextureHandle texture, ImageLayout layout = ImageLayout.ShaderRead )
+		=> RelocateCore( texture, layout, addBindless: true );
+
+	/// <summary>Copy a texture for <see cref="Replace"/>, without claiming public bindless slots for the donor.</summary>
+	public TextureHandle RelocateReplacement( TextureHandle texture, ImageLayout layout )
+		=> RelocateCore( texture, layout, addBindless: false );
+
+	TextureHandle RelocateCore( TextureHandle texture, ImageLayout layout, bool addBindless )
 	{
 		ref var record = ref Get( texture );
 		var info = record.Info;
@@ -707,9 +899,11 @@ public sealed unsafe partial class Device
 		// Made before anything reads the record again: making it can move the records
 		TextureHandle copy;
 		MemoryAllocator.ExistingBlocksOnly = true;
+		// A donor must leave its source block; an ordinary copy only avoids it when it is draining.
+		MemoryAllocator.RelocatingFrom = !addBindless || Allocator.Draining( from ) ? from.Block : null;
 		try
 		{
-			copy = CreateTexture( info );
+			copy = CreateTextureCore( info, addBindless );
 		}
 		catch ( GpuException e ) when ( e.Result == (int)VkResult.ErrorFragmentedPool )
 		{
@@ -725,26 +919,46 @@ public sealed unsafe partial class Device
 		finally
 		{
 			MemoryAllocator.ExistingBlocksOnly = false;
+			MemoryAllocator.RelocatingFrom = null;
 		}
 
-		var deferred = DeferredUploads();
-		var list = deferred ?? BeginCommandList( QueueType.Graphics, "Relocate" );
+		CommandList deferred = null;
+		CommandList list = null;
+		var returned = false;
 		try
 		{
+			deferred = DeferredUploads();
+			list = deferred ?? BeginCommandList( QueueType.Graphics, "Relocate" );
 			list.Barrier( TextureBarrier.Transition( texture, layout, ImageLayout.CopySource, PipelineStage.AllCommands, MemoryAccess.MemoryWrite, PipelineStage.Transfer, MemoryAccess.TransferRead ) );
 			list.Barrier( TextureBarrier.Transition( copy, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
 			for ( int mip = 0; mip < info.Mips; mip++ ) list.CopyImage( texture, copy, mip, 0, layers );
 			list.Barrier( TextureBarrier.Transition( texture, ImageLayout.CopySource, layout, PipelineStage.Transfer, MemoryAccess.TransferRead, PipelineStage.AllCommands, MemoryAccess.MemoryRead ) );
 			list.Barrier( TextureBarrier.Transition( copy, ImageLayout.CopyDestination, layout, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead ) );
+			if ( deferred is null )
+			{
+				if ( !SubmitAndRecycle( list ) ) return default;
+			}
+			else Interlocked.Add( ref deferredBytes, bytes );
+			returned = true;
+			return copy;
 		}
-		catch
+		finally
 		{
-			if ( deferred is null ) list.Discard();
-			throw;
+			if ( !returned )
+			{
+				if ( deferred is not null || list?.Submitted.IsValid == true ) Destroy( copy );
+				else
+				{
+					try { list?.Discard(); }
+					finally
+					{
+						var gated = EnterGate();
+						try { FreeTexture( Textures.Remove( copy.Index, copy.Generation ) ); }
+						finally { if ( gated ) ExitGate(); }
+					}
+				}
+			}
 		}
-		if ( deferred is null ) SubmitAndRecycle( list );
-		else Interlocked.Add( ref deferredBytes, bytes );
-		return copy;
 	}
 
 	/// <summary>
@@ -824,8 +1038,20 @@ public sealed unsafe partial class Device
 		try
 		{
 			var sampler = MakeSampler( info, out var anisotropy, out var mipBias );
-			var (index, generation) = Samplers.Add( new SamplerRecord { Sampler = sampler, Index = Bindless.AddSampler( sampler ), Info = info, Anisotropy = anisotropy, MipBias = mipBias } );
-			var handle = new SamplerHandle( index, generation );
+			var slot = -1;
+			SamplerHandle handle;
+			try
+			{
+				slot = Bindless.AddSampler( sampler );
+				var (index, generation) = Samplers.Add( new SamplerRecord { Sampler = sampler, Index = slot, Info = info, Anisotropy = anisotropy, MipBias = mipBias } );
+				handle = new SamplerHandle( index, generation );
+			}
+			catch
+			{
+				if ( slot >= 0 ) Bindless.RemoveSampler( slot );
+				Vk.vkDestroySampler( Vk.Device, sampler, null );
+				throw;
+			}
 			if ( info.MaxAnisotropy > 1 )
 			{
 				lock ( anisotropicSamplers ) anisotropicSamplers.Add( handle );
@@ -859,7 +1085,7 @@ public sealed unsafe partial class Device
 	/// <summary>
 	/// Limit every sampler's anisotropy, as native clamps each anisotropic sampler to <c>r_max_anisotropy</c>. Samplers made
 	/// anisotropic are remade in place: their handles and bindless slots stay, and the persistent sets that bind them are
-	/// rewritten. Waits for the GPU to go idle; if the device gate is busy, retries at the next <see cref="BeginFrame"/>.
+	/// versioned. If the device gate is busy, retries at the next <see cref="BeginFrame"/>.
 	/// </summary>
 	public void SetAnisotropyLimit( float limit )
 	{
@@ -879,8 +1105,8 @@ public sealed unsafe partial class Device
 
 	/// <summary>
 	/// Set <see cref="GlobalMipBias"/>. The samplers it applies to are remade in place, as <see cref="SetAnisotropyLimit"/>
-	/// remakes them: their handles and bindless slots stay, and the persistent sets that bind them are rewritten. Waits for
-	/// the GPU to go idle; if the device gate is busy, retries at the next <see cref="BeginFrame"/>.
+	/// remakes them: handles and bindless slots stay and the persistent sets are versioned for new recordings.
+	/// If the device gate is busy, retries at the next <see cref="BeginFrame"/>.
 	/// </summary>
 	public void SetGlobalMipBias( float bias )
 	{
@@ -902,9 +1128,9 @@ public sealed unsafe partial class Device
 			var limitChanged = !limit.Equals( AnisotropyLimit );
 			if ( !limitChanged && bias == GlobalMipBias ) return;
 
+			if ( !RemakeAnisotropicSamplers( limit, bias, biasedOnly: !limitChanged ) ) return;
 			AnisotropyLimit = limit;
 			GlobalMipBias = bias;
-			RemakeAnisotropicSamplers( biasedOnly: !limitChanged );
 		}
 		finally
 		{
@@ -917,32 +1143,52 @@ public sealed unsafe partial class Device
 	static bool TakesGlobalMipBias( in SamplerInfo info ) => info.MaxAnisotropy > 1 && info.Compare == CompareFunction.Never && !info.FixedMipBias;
 
 	// Every anisotropic sampler remade in place, or only those the global mip bias reaches
-	void RemakeAnisotropicSamplers( bool biasedOnly )
+	bool RemakeAnisotropicSamplers( float limit, float bias, bool biasedOnly )
 	{
-		if ( anisotropicSamplers.Count == 0 ) return;
-
-		var old = new List<ulong>( anisotropicSamplers.Count );
-		var remade = new HashSet<SamplerHandle>( anisotropicSamplers.Count );
-		foreach ( var handle in anisotropicSamplers )
+		if ( anisotropicSamplers.Count == 0 ) return true;
+		samplerVersions.EnsureCapacity( anisotropicSamplers.Count );
+		try
 		{
-			ref var record = ref Get( handle );
-			if ( biasedOnly && !TakesGlobalMipBias( record.Info ) ) continue;
-			if ( remade.Count == 0 ) WaitIdle();
-			remade.Add( handle );
-			old.Add( record.Sampler );
-			record.Sampler = MakeSampler( record.Info, out record.Anisotropy, out record.MipBias );
-			Bindless.SetSampler( record.Index, record.Sampler );
+			foreach ( var handle in anisotropicSamplers )
+			{
+				var next = Get( handle );
+				if ( biasedOnly && !TakesGlobalMipBias( next.Info ) ) continue;
+				next.Sampler = MakeSampler( next.Info, limit, bias, out next.Anisotropy, out next.MipBias );
+				samplerVersions.Add( handle, next );
+			}
+			if ( samplerVersions.Count == 0 ) return true;
+			if ( !TryPrepareBindlessPublication( QueueWaitReason.Replacement, out _, out _, out _ ) ) return false;
+			var written = PrepareDescriptorVersions( new SamplersIn( samplerVersions ) );
+
+			foreach ( var (handle, next) in samplerVersions )
+			{
+				ref var record = ref Get( handle );
+				var old = record.Sampler;
+				Bindless.SetSampler( next.Index, next.Sampler );
+				record = next;
+				Defer( new Garbage( GarbageKind.Sampler, -1, old ) );
+			}
+			samplerVersions.Clear();
+			PublishDescriptorVersions();
+			SamplerBindingsRewritten += written;
+			return true;
 		}
-
-		if ( remade.Count == 0 ) return;
-		SamplerBindingsRewritten += RewriteSets( new SamplersIn( remade ) );
-
-		foreach ( var sampler in old ) Vk.vkDestroySampler( Vk.Device, sampler, null );
+		finally
+		{
+			foreach ( var next in samplerVersions.Values ) Vk.vkDestroySampler( Vk.Device, next.Sampler, null );
+			samplerVersions.Clear();
+			CancelDescriptorVersions();
+		}
 	}
 
-	readonly struct SamplersIn( HashSet<SamplerHandle> samplers ) : IBindingFilter
+	readonly struct SamplersIn( Dictionary<SamplerHandle, SamplerRecord> samplers ) : IBindingFilter
 	{
-		public bool Names( in Binding binding ) => binding.Type == BindingType.Sampler && samplers.Contains( binding.Sampler );
+		public void Collect( Device device )
+		{
+			foreach ( var handle in samplers.Keys ) device.AddSetUsers( BoundResource.Of( handle ) );
+		}
+
+		public bool Names( in Binding binding ) => binding.Type == BindingType.Sampler && samplers.ContainsKey( binding.Sampler );
 	}
 
 	/// <summary>
@@ -952,11 +1198,14 @@ public sealed unsafe partial class Device
 	internal int SamplerBindingsRewritten { get; private set; }
 
 	ulong MakeSampler( in SamplerInfo info, out float anisotropy, out float mipBias )
+		=> MakeSampler( info, AnisotropyLimit, GlobalMipBias, out anisotropy, out mipBias );
+
+	ulong MakeSampler( in SamplerInfo info, float limit, float bias, out float anisotropy, out float mipBias )
 	{
 		static int Address( AddressMode mode ) => mode switch { AddressMode.Mirror => 1, AddressMode.Clamp => 2, AddressMode.Border => 3, _ => 0 };
 
-		anisotropy = Math.Max( Math.Min( Math.Min( info.MaxAnisotropy, Capabilities.MaxAnisotropy ), AnisotropyLimit ), 1 );
-		mipBias = info.MipBias + (TakesGlobalMipBias( info ) ? GlobalMipBias : 0);
+		anisotropy = Math.Max( Math.Min( Math.Min( info.MaxAnisotropy, Capabilities.MaxAnisotropy ), limit ), 1 );
+		mipBias = info.MipBias + (TakesGlobalMipBias( info ) ? bias : 0);
 		mipBias = Math.Clamp( mipBias, -Limits.maxSamplerLodBias, Limits.maxSamplerLodBias );
 		var create = new VkSamplerCreateInfo
 		{
@@ -996,22 +1245,48 @@ public sealed unsafe partial class Device
 		if ( spirv.Length < 20 || spirv.Length % 4 != 0 || MemoryMarshal.Read<uint>( spirv ) != 0x07230203 )
 			throw new ArgumentException( $"Shader {name} isn't SPIR-V" );
 
+		var hash = pipelineLibraries ? SpirvHash( spirv ) : 0;
+		if ( partManifest is null ) return CreateShaderModule( spirv, name, hash, recordSource: false );
+
+		lock ( replayModules )
+		{
+			if ( replayModules.Remove( hash, out var warm ) )
+			{
+				aftermath?.AddShader( spirv, name, SpirvPath( hash ) );
+				return warm;
+			}
+			creatingModules[hash] = creatingModules.GetValueOrDefault( hash ) + 1;
+		}
+
+		try
+		{
+			return CreateShaderModule( spirv, name, hash, recordSource: true );
+		}
+		finally
+		{
+			lock ( replayModules )
+			{
+				var creating = creatingModules[hash] - 1;
+				if ( creating == 0 ) creatingModules.Remove( hash );
+				else creatingModules[hash] = creating;
+			}
+		}
+	}
+
+	ShaderHandle CreateShaderModule( ReadOnlySpan<byte> spirv, string name, UInt128 hash, bool recordSource )
+	{
+
 		fixed ( byte* code = spirv )
 		{
 			var info = new VkShaderModuleCreateInfo { sType = VkStructureType.ShaderModuleCreateInfo, codeSize = (nuint)spirv.Length, pCode = (uint*)code };
 			ulong module;
 			using ( Zone( ZoneShaderModule ) ) Vk.vkCreateShaderModule( Vk.Device, &info, null, &module ).Check( $"vkCreateShaderModule ({name})" );
 			SetName( VkObjectType.ShaderModule, module, name );
-			aftermath?.AddShader( spirv, name );
-
-			var hash = pipelineLibraries ? SpirvHash( spirv ) : 0;
-			var (index, generation) = Shaders.Add( new ShaderRecord { Module = module, Hash = hash, Discards = LinksDiscardsOptimised && Discards( spirv ) } );
+			aftermath?.AddShader( spirv, name, pipelineLibraries && spirvFolder is not null ? SpirvPath( hash ) : null );
+			var source = recordSource && !System.IO.File.Exists( SpirvPath( hash ) ) ? spirv.ToArray() : null;
+			var (index, generation) = Shaders.Add( new ShaderRecord { Module = module, Hash = hash, Discards = LinksDiscardsOptimised && Discards( spirv ), SpirvForManifest = source } );
 			var handle = new ShaderHandle( index, generation );
-			if ( pipelineLibraries )
-			{
-				KeepSpirv( hash, spirv );
-				ShaderMade( handle, hash );
-			}
+			if ( pipelineLibraries ) ShaderMade( handle, hash, spirv );
 			return handle;
 		}
 	}
@@ -1030,8 +1305,14 @@ public sealed unsafe partial class Device
 	/// Describe a descriptor set that's filled per draw or dispatch (<see cref="CommandList.SetBindings"/>).
 	/// </summary>
 	public BindingLayoutHandle CreateBindingLayout( ReadOnlySpan<BindingSlot> slots )
+		=> CreateBindingLayoutCore( slots, checkReplaySupport: false );
+
+	BindingLayoutHandle CreateBindingLayoutCore( ReadOnlySpan<BindingSlot> slots, bool checkReplaySupport )
 	{
-		var bindings = stackalloc VkDescriptorSetLayoutBinding[Math.Max( slots.Length, 1 )];
+		const int StackBindings = 32;
+		Span<VkDescriptorSetLayoutBinding> bindings = slots.Length <= StackBindings
+			? stackalloc VkDescriptorSetLayoutBinding[slots.Length]
+			: new VkDescriptorSetLayoutBinding[slots.Length];
 		for ( int i = 0; i < slots.Length; i++ )
 		{
 			bindings[i] = new VkDescriptorSetLayoutBinding
@@ -1043,11 +1324,24 @@ public sealed unsafe partial class Device
 			};
 		}
 
-		var info = new VkDescriptorSetLayoutCreateInfo { sType = VkStructureType.DescriptorSetLayoutCreateInfo, bindingCount = (uint)slots.Length, pBindings = bindings };
 		ulong layout;
-		Vk.vkCreateDescriptorSetLayout( Vk.Device, &info, null, &layout ).Check( "vkCreateDescriptorSetLayout" );
+		fixed ( VkDescriptorSetLayoutBinding* nativeBindings = bindings )
+		{
+			var info = new VkDescriptorSetLayoutCreateInfo { sType = VkStructureType.DescriptorSetLayoutCreateInfo, bindingCount = (uint)slots.Length, pBindings = nativeBindings };
+			if ( checkReplaySupport )
+			{
+				var support = new VkDescriptorSetLayoutSupport { sType = VkStructureType.DescriptorSetLayoutSupport };
+				Vk.vkGetDescriptorSetLayoutSupport( Vk.Device, &info, &support );
+				if ( support.supported == 0 ) throw new ArgumentException( "The device cannot create the recorded descriptor set layout" );
+			}
+			Vk.vkCreateDescriptorSetLayout( Vk.Device, &info, null, &layout ).Check( "vkCreateDescriptorSetLayout" );
+		}
 
-		var (index, generation) = Layouts.Add( new LayoutRecord { SetLayout = layout, Slots = slots.ToArray() } );
+		var canonical = slots.ToArray();
+		Array.Sort( canonical, static ( a, b ) => a.Binding.CompareTo( b.Binding ) );
+		for ( int i = 0; i < canonical.Length; i++ )
+			if ( canonical[i].Count < 1 ) canonical[i] = canonical[i] with { Count = 1 };
+		var (index, generation) = Layouts.Add( new LayoutRecord { SetLayout = layout, Slots = canonical } );
 		return new BindingLayoutHandle( index, generation );
 	}
 
@@ -1056,8 +1350,12 @@ public sealed unsafe partial class Device
 
 	PipelineSetLayout SetLayoutOf( BindingLayoutHandle[] sets, int set )
 	{
-		if ( sets is not null && set < sets.Length && sets[set] is { IsValid: true } handle ) return new( LiveLayout( handle ).SetLayout, handle );
-		return new( emptySetLayout, default );
+		if ( sets is not null && set < sets.Length && sets[set] is { IsValid: true } handle )
+		{
+			var record = LiveLayout( handle );
+			return new( record.SetLayout, handle, record.Slots );
+		}
+		return new( emptySetLayout, default, [] );
 	}
 
 	/// <summary>
@@ -1071,15 +1369,13 @@ public sealed unsafe partial class Device
 		if ( sets is { Length: > ShaderAbi.BindlessSet } ) throw new ArgumentException( $"Sets 0 to {ShaderAbi.BindlessSet - 1} are the pipeline's; set {ShaderAbi.BindlessSet} is the bindless table" );
 
 		var metadata = new PipelineSetLayouts( SetLayoutOf( sets, 0 ), SetLayoutOf( sets, 1 ), SetLayoutOf( sets, 2 ), SetLayoutOf( sets, 3 ), graphics && pipelineLibraries );
-		var key = (Sets: (metadata.First.Handle, metadata.Second.Handle, metadata.Third.Handle, metadata.Fourth.Handle), metadata.Independent, PushStages: graphics ? StageAll : ComputePushStages);
+		var key = (Sets: (metadata.First.Identity, metadata.Second.Identity, metadata.Third.Identity, metadata.Fourth.Identity), metadata.Independent, PushStages: graphics ? StageAll : ComputePushStages);
 		PipelineLayoutSetsRead?.Invoke();
 		lock ( pipelineLayouts )
 		{
+			// Recheck live generations after acquiring the cache lock and before returning a hit.
+			foreach ( var set in sets ?? [] ) if ( set.IsValid ) _ = LiveLayout( set );
 			if ( pipelineLayouts.TryGetValue( key, out var existing ) ) return existing;
-
-			// Read before anything is cached: a set destroyed since its handle was read throws here and caches nothing (a layout
-			// cached for it would be found by the next set the driver gives its handle). Destroy takes a set from its pool before
-			// it clears this cache, so a set still alive here has its layouts cleared after they're added
 			var hash = SetsHash( sets );
 
 			// Its own sets' storage buffers beside the fixed sets', within the device's limit: past it the layout is invalid
@@ -1092,7 +1388,7 @@ public sealed unsafe partial class Device
 
 			if ( PipelineStorageBufferProblem( own, StorageBuffersPerLayout ) is { } problem ) throw new GpuException( $"A pipeline layout can't be made: {problem}" );
 
-			var setLayouts = stackalloc ulong[ShaderAbi.SetCount] { key.Sets.Item1, key.Sets.Item2, key.Sets.Item3, key.Sets.Item4, Bindless.SetLayout, Get( ViewSetLayout ).SetLayout };
+			var setLayouts = stackalloc ulong[ShaderAbi.SetCount] { metadata.First.Handle, metadata.Second.Handle, metadata.Third.Handle, metadata.Fourth.Handle, Bindless.SetLayout, Get( ViewSetLayout ).SetLayout };
 			var push = new VkPushConstantRange { stageFlags = key.PushStages, size = ShaderAbi.PushConstantSize };
 			var info = new VkPipelineLayoutCreateInfo
 			{
@@ -1126,13 +1422,18 @@ public sealed unsafe partial class Device
 		var pipeline = line is null ? 0 : TakeComputeAhead( line );
 		if ( pipeline == 0 )
 		{
+			var compileStart = System.Diagnostics.Stopwatch.GetTimestamp();
 			using ( Zone( ZonePipeline ) ) pipeline = MakeCompute( info, layout );
-			Interlocked.Add( ref computeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started );
+			Interlocked.Add( ref computeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - compileStart );
 			Interlocked.Increment( ref computeMade );
 		}
 
 		CountPipeline( started );
-		if ( line is not null ) partManifest?.Use( line, ShaderHash( info.Shader ) );
+		if ( line is not null && partManifest is not null )
+		{
+			var hash = ShaderHash( info.Shader );
+			if ( partManifest.Use( line, hash ) ) WriteSpirv( info.Shader, hash );
+		}
 		SetName( VkObjectType.Pipeline, pipeline, info.Name );
 		if ( shaderStatistics ) KeepStatistics( pipeline, info.Name );
 
@@ -1234,11 +1535,11 @@ public sealed unsafe partial class Device
 			pipelineCache = cache;
 		}
 
-		savedSize = CacheSize();
+		if ( PipelineCacheLoaded ) savedCache = (data.Length, PipelineCacheFile.Checksum( data ));
 	}
 
-	// The cache's size when loaded or last saved: pipelines made from it (the part manifest's at load, say) don't grow it
-	nuint savedSize;
+	readonly object pipelineCacheLock = new();
+	(int Size, ulong Checksum) savedCache;
 
 	nuint CacheSize()
 	{
@@ -1275,38 +1576,41 @@ public sealed unsafe partial class Device
 	/// </summary>
 	public bool SavePipelineCache()
 	{
-		if ( pipelineCachePath is null || pipelineCache == 0 ) return false;
-		partManifest?.Save();
-
-		// Parts and optimised links go into the cache too, the latter on background threads after their pipelines were made
-		var made = Volatile.Read( ref pipelinesMade ) + Volatile.Read( ref partsMade ) + Volatile.Read( ref optimisedMade );
-		if ( made == Volatile.Read( ref pipelinesSaved ) ) return false;
-
-		// Made from what the cache had (nothing new), or grown past what a file holds: looked at again once more are made
-		var size = CacheSize();
-		if ( size == savedSize || size == 0 || size > PipelineCacheFile.MaxBytes )
+		lock ( pipelineCacheLock )
 		{
-			Volatile.Write( ref pipelinesSaved, made );
-			return false;
-		}
+			if ( pipelineCachePath is null || pipelineCache == 0 ) return false;
+			partManifest?.Save();
 
-		// Read into native memory: a map's cache runs to hundreds of MiB, which as a managed array went to the large object
-		// heap on every save
-		var data = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc( size );
-		try
-		{
-			// Grown since it was sized: the next save takes it whole
-			if ( Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, data ) != VkResult.Success ) return false;
-			if ( !PipelineCacheFile.Save( pipelineCachePath, new ReadOnlySpan<byte>( data, (int)size ) ) ) return false;
-		}
-		finally
-		{
-			System.Runtime.InteropServices.NativeMemory.Free( data );
-		}
+			// Parts and optimised links go into the cache too, including links completed by background threads.
+			var made = Volatile.Read( ref pipelinesMade ) + Volatile.Read( ref partsMade ) + Volatile.Read( ref optimisedMade );
+			if ( made == pipelinesSaved ) return false;
 
-		savedSize = size;
-		Volatile.Write( ref pipelinesSaved, made );
-		return true;
+			var size = CacheSize();
+			if ( size == 0 || size > PipelineCacheFile.MaxBytes ) return false;
+
+			// Big maps can produce hundreds of MiB: don't put a second serialized copy on the large object heap.
+			var data = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc( size );
+			try
+			{
+				if ( Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, data ) != VkResult.Success ) return false;
+				var contents = new ReadOnlySpan<byte>( data, (int)size );
+				var snapshot = (contents.Length, PipelineCacheFile.Checksum( contents ));
+				if ( snapshot == savedCache )
+				{
+					pipelinesSaved = made;
+					return false;
+				}
+
+				if ( !PipelineCacheFile.Save( pipelineCachePath, contents ) ) return false;
+				savedCache = snapshot;
+				pipelinesSaved = made;
+				return true;
+			}
+			finally
+			{
+				System.Runtime.InteropServices.NativeMemory.Free( data );
+			}
+		}
 	}
 
 	/// <summary>
@@ -1314,11 +1618,26 @@ public sealed unsafe partial class Device
 	/// </summary>
 	public byte[] GetPipelineCacheData()
 	{
-		nuint size;
-		Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, null ).Check( "vkGetPipelineCacheData" );
-		var data = new byte[(int)size];
-		fixed ( byte* p = data ) Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, p ).Check( "vkGetPipelineCacheData" );
-		return data;
+		lock ( pipelineCacheLock )
+		{
+			ObjectDisposedException.ThrowIf( pipelineCache == 0, this );
+			for ( int attempt = 0; ; attempt++ )
+			{
+				nuint size;
+				Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, null ).Check( "vkGetPipelineCacheData" );
+				if ( size == 0 ) return [];
+				var data = GC.AllocateUninitializedArray<byte>( checked((int)size) );
+				VkResult result;
+				fixed ( byte* p = data ) result = Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, p );
+				if ( result == VkResult.Incomplete )
+				{
+					if ( attempt < 2 ) continue;
+					throw new GpuException( "vkGetPipelineCacheData could not return a complete cache snapshot" );
+				}
+				Check( result, "vkGetPipelineCacheData" );
+				return size == (nuint)data.Length ? data : data.AsSpan( 0, (int)size ).ToArray();
+			}
+		}
 	}
 
 	void DestroyPipelineCache()
@@ -1328,51 +1647,61 @@ public sealed unsafe partial class Device
 		pipelineLayouts.Clear();
 		retiredPipelineLayouts.Clear();
 		Vk.vkDestroyDescriptorSetLayout( Vk.Device, emptySetLayout, null );
-		Vk.vkDestroyPipelineCache( Vk.Device, pipelineCache, null );
+		lock ( pipelineCacheLock )
+		{
+			if ( pipelineCache == 0 ) return;
+			Vk.vkDestroyPipelineCache( Vk.Device, pipelineCache, null );
+			pipelineCache = 0;
+		}
 	}
 
 	//
 	// Destruction: deferred until every queue has finished the frame it was destroyed in
 	//
 
-	// What to free: a callback, a persistent binding set back to its layout's free list, or a buffer, texture or view by its
-	// record (sets are destroyed every frame, and resources while textures stream and memory is relocated: a callback each
-	// would allocate)
-	enum GarbageKind : byte { Callback, Set, Buffer, Texture, View, ImageView }
+	// Queue order matters (views before their images), but large payloads don't have to move with the queue tags.
+	enum GarbageKind : byte { Callback, Set, Buffer, Texture, View, ImageView, Sampler, BindlessPool }
 
-	readonly struct Garbage
+	readonly record struct Garbage( GarbageKind Kind, int Index = 0, ulong Native = 0, Action Free = null, ulong Graphics = 0, ulong Compute = 0 )
 	{
-		public readonly ulong Graphics, Compute;
-		public readonly GarbageKind Kind;
-		public readonly Action Free;
-		public readonly BindingSetRecord Set;
-		public readonly BufferRecord Buffer;
-		public readonly TextureRecord Texture;
-		public readonly ViewRecord View;
+		public Garbage Tagged( ulong graphics, ulong compute ) => this with { Graphics = graphics, Compute = compute };
+	}
 
-		public Garbage( Action free ) => (Kind, Free) = (GarbageKind.Callback, free);
-		public Garbage( in BindingSetRecord set ) => (Kind, Set) = (GarbageKind.Set, set);
-		public Garbage( in BufferRecord buffer ) => (Kind, Buffer) = (GarbageKind.Buffer, buffer);
-		public Garbage( in TextureRecord texture ) => (Kind, Texture) = (GarbageKind.Texture, texture);
-		public Garbage( in ViewRecord view, bool imageViewOnly ) => (Kind, View) = (imageViewOnly ? GarbageKind.ImageView : GarbageKind.View, view);
+	sealed class RetirePayloads<T> where T : struct
+	{
+		readonly List<T> records = new();
+		readonly Stack<int> free = new();
 
-		Garbage( in Garbage item, ulong graphics, ulong compute )
+		public int Store( in T record )
 		{
-			this = item;
-			(Graphics, Compute) = (graphics, compute);
+			lock ( records )
+			{
+				if ( free.TryPop( out var index ) ) records[index] = record;
+				else
+				{
+					index = records.Count;
+					records.Add( record );
+				}
+				return index;
+			}
 		}
 
-		/// <summary>This, tagged with the queues' values it waits for.</summary>
-		public Garbage Tagged( ulong graphics, ulong compute ) => new( this, graphics, compute );
-
-		/// <summary>The device-local memory a buffer or texture holds (<see cref="VideoBytes"/>); 0 for anything else.</summary>
-		public long MemoryBytes => Kind switch
+		public T Take( int index )
 		{
-			GarbageKind.Buffer => VideoBytes( Buffer.Memory ),
-			GarbageKind.Texture => VideoBytes( Texture.Memory ),
-			_ => 0,
-		};
+			lock ( records )
+			{
+				var record = records[index];
+				records[index] = default;
+				free.Push( index );
+				return record;
+			}
+		}
 	}
+
+	readonly RetirePayloads<BindingSetRecord> retiredSets = new();
+	readonly RetirePayloads<BufferRecord> retiredBuffers = new();
+	readonly RetirePayloads<TextureRecord> retiredTextures = new();
+	readonly RetirePayloads<ViewRecord> retiredViews = new();
 
 	readonly List<Garbage> garbage = new();
 
@@ -1387,18 +1716,29 @@ public sealed unsafe partial class Device
 	/// recording or held for a later submission as well as those submitted, since any of them may use it. A frame's lists
 	/// all have their timeline values once <see cref="BeginFrame"/> has flushed them, so it's tagged then.
 	/// </summary>
-	internal void Defer( Action free )
-	{
-		lock ( garbage ) destroyedThisFrame.Add( new Garbage( free ) );
-	}
+	internal void Defer( Action free ) => Defer( new Garbage( GarbageKind.Callback, Free: free ) );
+	internal void DeferBindlessPool( ulong pool ) => Defer( new Garbage( GarbageKind.BindlessPool, Native: pool ) );
 
-	// As Defer, a resource by its record
 	void Defer( in Garbage item )
 	{
-		var bytes = item.MemoryBytes;
-		if ( bytes > 0 ) Interlocked.Add( ref retiringBytes, bytes );
 		lock ( garbage ) destroyedThisFrame.Add( item );
 	}
+
+	void Defer( in BufferRecord record )
+	{
+		var bytes = VideoBytes( record.Memory );
+		if ( bytes > 0 ) Interlocked.Add( ref retiringBytes, bytes );
+		Defer( new Garbage( GarbageKind.Buffer, retiredBuffers.Store( record ), record.Buffer ) );
+	}
+
+	void Defer( in TextureRecord record, Action retired = null )
+	{
+		var bytes = VideoBytes( record.Memory );
+		if ( bytes > 0 ) Interlocked.Add( ref retiringBytes, bytes );
+		Defer( new Garbage( GarbageKind.Texture, retiredTextures.Store( record ), record.Image, Free: retired ) );
+	}
+
+	void Defer( in ViewRecord record ) => Defer( new Garbage( GarbageKind.View, retiredViews.Store( record ) ) );
 
 	long retiringBytes;
 
@@ -1418,30 +1758,50 @@ public sealed unsafe partial class Device
 	public long RetiringBytes => Interlocked.Read( ref retiringBytes );
 
 	/// <summary>Return a persistent binding set to its layout's free list once the GPU is done with it, as <see cref="Defer(Action)"/>.</summary>
-	void DeferSet( in BindingSetRecord set )
-	{
-		lock ( garbage ) destroyedThisFrame.Add( new Garbage( set ) );
-	}
+	void DeferSet( in BindingSetRecord set ) => Defer( new Garbage( GarbageKind.Set, retiredSets.Store( set ) ) );
 
 	/// <summary>The queues' values what was destroyed in the frame <see cref="BeginFrame"/> last closed waits for, for the tests.</summary>
 	internal (ulong Graphics, ulong Compute) LastGarbageTag { get; private set; }
 
 	/// <summary>Tag what was destroyed this frame with every queue's last value, once the frame's lists are all submitted.</summary>
-	void TagDestroyed()
+	void TagDestroyed( bool force = false )
 	{
 		lock ( garbage )
 		{
 			if ( destroyedThisFrame.Count == 0 ) return;
-			var (graphics, compute) = (graphicsQueue.Submitted, computeQueue.Submitted);
-			foreach ( var item in destroyedThisFrame ) garbage.Add( item.Tagged( graphics, compute ) );
-			destroyedThisFrame.Clear();
+			var pinned = !force && carried.Count != 0;
+			if ( !force && GateUsers != carried.Count ) return;
+			if ( pinned )
+				foreach ( var list in carried )
+					if ( !list.ConfinedUploads ) return;
+
+			var (graphics, compute) = (graphicsQueue.Flushed, computeQueue.Flushed);
+			var kept = 0;
+			for ( int i = 0; i < destroyedThisFrame.Count; i++ )
+			{
+				var item = destroyedThisFrame[i];
+				if ( pinned && IsPinnedUpload( item ) ) destroyedThisFrame[kept++] = item;
+				else garbage.Add( item.Tagged( graphics, compute ) );
+			}
+			destroyedThisFrame.RemoveRange( kept, destroyedThisFrame.Count - kept );
 			LastGarbageTag = (graphics, compute);
 		}
 	}
 
+	bool IsPinnedUpload( in Garbage item )
+	{
+		// An opaque callback can own a transfer resource too; wait until those lists are resolved for it.
+		if ( item.Kind == GarbageKind.Callback ) return true;
+		if ( item.Kind is not (GarbageKind.Buffer or GarbageKind.Texture) ) return false;
+		var key = (item.Native, item.Kind == GarbageKind.Texture);
+		foreach ( var list in carried )
+			if ( list.UploadPins?.Contains( key ) == true ) return true;
+		return false;
+	}
+
 	void CollectGarbage( bool force = false )
 	{
-		if ( force ) TagDestroyed();
+		if ( force ) TagDestroyed( force: true );
 		var graphics = graphicsQueue.Completed;
 		var compute = computeQueue.Completed;
 
@@ -1470,15 +1830,28 @@ public sealed unsafe partial class Device
 			long freed = 0;
 			foreach ( ref readonly var item in System.Runtime.InteropServices.CollectionsMarshal.AsSpan( due ) )
 			{
-				freed += item.MemoryBytes;
 				switch ( item.Kind )
 				{
 					case GarbageKind.Callback: item.Free(); break;
-					case GarbageKind.Set: FreeSet( item.Set ); break;
-					case GarbageKind.Buffer: FreeBuffer( item.Buffer ); break;
-					case GarbageKind.Texture: FreeTexture( item.Texture ); break;
-					case GarbageKind.View: FreeView( item.View ); break;
-					case GarbageKind.ImageView: Vk.vkDestroyImageView( Vk.Device, item.View.View, null ); break;
+					case GarbageKind.Set: FreeSet( retiredSets.Take( item.Index ) ); break;
+					case GarbageKind.Buffer:
+						var buffer = retiredBuffers.Take( item.Index );
+						freed += VideoBytes( buffer.Memory );
+						FreeBuffer( buffer );
+						break;
+					case GarbageKind.Texture:
+						var texture = retiredTextures.Take( item.Index );
+						freed += VideoBytes( texture.Memory );
+						FreeTexture( texture );
+						item.Free?.Invoke();
+						break;
+					case GarbageKind.View: FreeView( retiredViews.Take( item.Index ) ); break;
+					case GarbageKind.ImageView: Vk.vkDestroyImageView( Vk.Device, item.Native, null ); break;
+					case GarbageKind.Sampler:
+						if ( item.Index >= 0 ) Bindless.RemoveSampler( item.Index );
+						Vk.vkDestroySampler( Vk.Device, item.Native, null );
+						break;
+					case GarbageKind.BindlessPool: Bindless.ReleaseVersion( item.Native ); break;
 				}
 			}
 
@@ -1495,14 +1868,18 @@ public sealed unsafe partial class Device
 		var gated = EnterGate();
 		try
 		{
-			record = Buffers.Remove( buffer.Index, buffer.Generation );
+			lock ( bindingSetPools )
+			{
+				record = Buffers.Remove( buffer.Index, buffer.Generation );
+				InvalidateSets( BoundResource.Of( buffer ) );
+			}
 		}
 		finally
 		{
 			if ( gated ) ExitGate();
 		}
 
-		Defer( new Garbage( record ) );
+		Defer( record );
 	}
 
 	void FreeBuffer( in BufferRecord record )
@@ -1513,31 +1890,39 @@ public sealed unsafe partial class Device
 	}
 
 	/// <summary>Destroy a texture, its views and its bindless entries once the GPU is done with it.</summary>
-	public void Destroy( TextureHandle texture )
+	public void Destroy( TextureHandle texture ) => Destroy( texture, null );
+
+	/// <summary>Destroy a texture, then invoke <paramref name="retired"/> when its native allocation has been freed.</summary>
+	public void Destroy( TextureHandle texture, Action retired )
 	{
 		TextureRecord record;
 		var gated = EnterGate();
 		try
 		{
-			if ( Get( texture ).External ) throw new InvalidOperationException( "Swap chain images belong to their swap chain" );
-			record = Textures.Remove( texture.Index, texture.Generation );
+			lock ( textureViews )
+			{
+				if ( Get( texture ).External ) throw new InvalidOperationException( "Swap chain images belong to their swap chain" );
+				lock ( bindingSetPools )
+				{
+					record = Textures.Remove( texture.Index, texture.Generation );
+					InvalidateSets( BoundResource.Of( texture ) );
+				}
+				RetireTextureViews( texture, immediate: false );
+				Defer( record, retired );
+				if ( CancelReplacement( texture, record.Memory ) is { IsValid: true } waiting ) Destroy( waiting );
+			}
 		}
 		finally
 		{
 			if ( gated ) ExitGate();
 		}
-
-		Defer( new Garbage( record ) );
-
-		// A new image waiting to be swapped in goes with it, counted once: as retiring, not as replacing or replaced too
-		if ( CancelReplacement( texture, record.Memory ) is { IsValid: true } waiting ) Destroy( waiting );
 	}
 
 	void FreeTexture( in TextureRecord record )
 	{
 		if ( record.BindlessIndex >= 0 ) Bindless.RemoveTexture( record.BindlessIndex );
 		if ( record.StorageIndex >= 0 ) Bindless.RemoveStorage( record.StorageIndex );
-		if ( record.Attachments is { } attachments ) foreach ( var view in attachments.Views.Values ) Vk.vkDestroyImageView( Vk.Device, view, null );
+		if ( record.Attachments is { } attachments ) foreach ( var (_, view) in attachments.Views ) Vk.vkDestroyImageView( Vk.Device, view, null );
 		if ( record.SrgbView != record.View ) Vk.vkDestroyImageView( Vk.Device, record.SrgbView, null );
 		if ( record.View != 0 ) Vk.vkDestroyImageView( Vk.Device, record.View, null );
 		if ( record.StorageView != 0 ) Vk.vkDestroyImageView( Vk.Device, record.StorageView, null );
@@ -1547,19 +1932,54 @@ public sealed unsafe partial class Device
 
 	/// <summary>Destroy a view once the GPU is done with it.</summary>
 	public void Destroy( TextureViewHandle view )
+		=> DestroyView( view, allowRetired: false );
+
+	/// <summary>Retire a cached view if its owner has not already retired it with the parent texture.</summary>
+	public bool TryDestroy( TextureViewHandle view )
+		=> DestroyView( view, allowRetired: true );
+
+	bool DestroyView( TextureViewHandle view, bool allowRetired )
 	{
-		ViewRecord record;
+		// Queue the view before releasing the owner lock, so its image cannot be queued ahead of it.
 		var gated = EnterGate();
 		try
 		{
-			record = Views.Remove( view.Index, view.Generation );
+			lock ( textureViews )
+			{
+				if ( allowRetired && !Views.IsAlive( view.Index, view.Generation ) ) return false;
+
+				ViewRecord record;
+				lock ( bindingSetPools )
+				{
+					record = Views.Remove( view.Index, view.Generation );
+					InvalidateSets( BoundResource.Of( view ) );
+				}
+				if ( textureViews.TryGetValue( record.Texture, out var children ) && children.Remove( view ) && children.Count == 0 )
+					textureViews.Remove( record.Texture );
+				Defer( record );
+				return true;
+			}
 		}
 		finally
 		{
 			if ( gated ) ExitGate();
 		}
+	}
 
-		Defer( new Garbage( record, imageViewOnly: false ) );
+	void RetireTextureViews( TextureHandle texture, bool immediate )
+	{
+		if ( !textureViews.Remove( texture, out var children ) ) return;
+		foreach ( var child in children )
+		{
+			ViewRecord record;
+			lock ( bindingSetPools )
+			{
+				record = Views.Remove( child.Index, child.Generation );
+				InvalidateSets( BoundResource.Of( child ) );
+			}
+			if ( immediate ) FreeView( record );
+			else Defer( record );
+		}
 	}
 
 	void FreeView( in ViewRecord record )
@@ -1576,12 +1996,13 @@ public sealed unsafe partial class Device
 		try
 		{
 			lock ( anisotropicSamplers ) anisotropicSamplers.Remove( sampler );
-			var record = Samplers.Remove( sampler.Index, sampler.Generation );
-			Defer( () =>
+			SamplerRecord record;
+			lock ( bindingSetPools )
 			{
-				Bindless.RemoveSampler( record.Index );
-				Vk.vkDestroySampler( Vk.Device, record.Sampler, null );
-			} );
+				record = Samplers.Remove( sampler.Index, sampler.Generation );
+				InvalidateSets( BoundResource.Of( sampler ) );
+			}
+			Defer( new Garbage( GarbageKind.Sampler, record.Index, record.Sampler ) );
 		}
 		finally
 		{
@@ -1631,18 +2052,20 @@ public sealed unsafe partial class Device
 	/// <summary>Destroy a binding layout once the GPU is done with it.</summary>
 	public void Destroy( BindingLayoutHandle layout )
 	{
-		var record = Layouts.Remove( layout.Index, layout.Generation );
-		lock ( bindingSetPools ) freeBindingSets.Remove( layout );
-
-		// Pipeline layouts made with it leave the cache: the driver may give the next set layout the same handle, and a cached
-		// layout found by it would point at this one once it's gone. They live on, for pipelines made with them, until shutdown
+		// Pipeline layouts made with the retired generation live on for pipelines that already own them.
 		lock ( pipelineLayouts )
 		{
-			List<((ulong, ulong, ulong, ulong) Sets, bool Independent, uint PushStages)> stale = null;
+			lock ( bindingSetPools )
+			{
+				var record = Layouts.Remove( layout.Index, layout.Generation );
+				RetireBindingLayout( layout, record.SetLayout );
+			}
+
+			List<((BindingLayoutHandle, BindingLayoutHandle, BindingLayoutHandle, BindingLayoutHandle) Sets, bool Independent, uint PushStages)> stale = null;
 			foreach ( var key in pipelineLayouts.Keys )
 			{
 				var (a, b, c, d) = key.Sets;
-				if ( a == record.SetLayout || b == record.SetLayout || c == record.SetLayout || d == record.SetLayout ) (stale ??= new()).Add( key );
+				if ( a == layout || b == layout || c == layout || d == layout ) (stale ??= new()).Add( key );
 			}
 
 			foreach ( var key in stale ?? [] )
@@ -1651,8 +2074,6 @@ public sealed unsafe partial class Device
 				pipelineLayouts.Remove( key );
 			}
 		}
-
-		Defer( () => Vk.vkDestroyDescriptorSetLayout( Vk.Device, record.SetLayout, null ) );
 	}
 
 	/// <summary>Destroy a pipeline once the GPU is done with it.</summary>
@@ -1661,11 +2082,8 @@ public sealed unsafe partial class Device
 		// Under the parts' lock, so an optimised link finishing now either replaces the pipeline first or sees it gone
 		PipelineRecord record;
 		lock ( partLock ) record = Pipelines.Remove( pipeline.Index, pipeline.Generation );
-		Defer( () =>
-		{
-			if ( record.Pipeline != 0 ) Vk.vkDestroyPipeline( Vk.Device, record.Pipeline, null );
-			if ( record.Parts is { } parts ) ReleaseParts( parts );
-		} );
+		if ( record.Link is { } link ) ReleaseLink( link );
+		else if ( record.Pipeline != 0 ) Defer( () => Vk.vkDestroyPipeline( Vk.Device, record.Pipeline, null ) );
 	}
 
 	readonly List<Task> moduleDestroys = new();
@@ -1686,7 +2104,7 @@ public sealed unsafe partial class Device
 			if ( record.Pipeline != 0 ) Vk.vkDestroyPipeline( Vk.Device, record.Pipeline, null );
 		}
 
-		DestroyParts( pipelines );
+		DestroyParts();
 		foreach ( var record in Shaders.All() ) Vk.vkDestroyShaderModule( Vk.Device, record.Module, null );
 		foreach ( var record in Layouts.All() ) Vk.vkDestroyDescriptorSetLayout( Vk.Device, record.SetLayout, null );
 		foreach ( var record in Samplers.All() ) Vk.vkDestroySampler( Vk.Device, record.Sampler, null );
