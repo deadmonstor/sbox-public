@@ -188,11 +188,11 @@ internal sealed class DecalSceneObject : SceneObject
 
 		if ( (change & Rendering.SceneObjectChange.Settings) != 0 )
 		{
-			decal.Color = render.Texture( colorTexture );
-			decal.Normal = render.Texture( normalTexture );
-			decal.RoughnessMetalnessOcclusion = render.Texture( rmoTexture );
-			decal.Height = render.Texture( heightTexture );
-			decal.Emission = render.Texture( emissionTexture );
+			decal.Color = render.Texture( colorTexture, this, 0 );
+			decal.Normal = render.Texture( normalTexture, this, 1 );
+			decal.RoughnessMetalnessOcclusion = render.Texture( rmoTexture, this, 2 );
+			decal.Height = render.Texture( heightTexture, this, 3 );
+			decal.Emission = render.Texture( emissionTexture, this, 4 );
 			decal.Tint = Color;
 			decal.SortOrder = sortOrder;
 			decal.ExclusionBitMask = exclusionBitMask;

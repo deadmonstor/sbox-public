@@ -293,10 +293,10 @@ public sealed partial class Fog : BasePostProcess<Fog>
 	/// </summary>
 	internal FogSetup GetSettings( CameraComponent camera ) => GetSettings( Scene.SceneWorld, camera.RenderTags, camera.RenderExcludeTags );
 
-	internal FogSetup GetSettings( SceneWorld world, ITagSet renderTags, ITagSet excludeTags )
+	internal FogSetup GetSettings( SceneWorld world, ITagSet renderTags, ITagSet excludeTags, bool allowSceneSky = true )
 	{
-		var distanceSky = ResolveSky( world, renderTags, excludeTags, ColorSource, Sky, Color.WithAlpha( 1 ) );
-		var heightSky = ResolveSky( world, renderTags, excludeTags, HeightColorSource, HeightSky, HeightColor.WithAlpha( HeightColor.a.Clamp( 0, 1 ) ) );
+		var distanceSky = ResolveSky( world, renderTags, excludeTags, ColorSource, Sky, Color.WithAlpha( 1 ), allowSceneSky );
+		var heightSky = ResolveSky( world, renderTags, excludeTags, HeightColorSource, HeightSky, HeightColor.WithAlpha( HeightColor.a.Clamp( 0, 1 ) ), allowSceneSky );
 
 		return new FogSetup
 		{
@@ -347,7 +347,7 @@ public sealed partial class Fog : BasePostProcess<Fog>
 	/// <summary>
 	/// Resolve a sky's texture, tint, encoding and orientation using this camera's visibility.
 	/// </summary>
-	(Color Color, Texture Texture, FogSkyEncoding Encoding, Rotation Rotation) ResolveSky( SceneWorld world, ITagSet renderTags, ITagSet excludeTags, FogColorSource source, Material customSky, Color color )
+	(Color Color, Texture Texture, FogSkyEncoding Encoding, Rotation Rotation) ResolveSky( SceneWorld world, ITagSet renderTags, ITagSet excludeTags, FogColorSource source, Material customSky, Color color, bool allowSceneSky )
 	{
 		Material skyMaterial = null;
 		var rotation = WorldRotation.Conjugate;
@@ -356,7 +356,7 @@ public sealed partial class Fog : BasePostProcess<Fog>
 		{
 			skyMaterial = customSky;
 		}
-		else if ( source == FogColorSource.SceneSky &&
+		else if ( allowSceneSky && source == FogColorSource.SceneSky &&
 			(renderTags.GetTokens().Count == 0 || renderTags.Has( "skybox" )) &&
 			!excludeTags.Has( "skybox" ) )
 		{

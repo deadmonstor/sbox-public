@@ -72,9 +72,7 @@ internal static class BorealisGpuCustomDraw
 		view.LayerType = layerType;
 		view.LightingWorld = lightingWorld;
 		view.LightingSubWorlds = subWorlds;
-		var viewport = target.Viewport;
-		var aspect = viewport.Height > 0 ? viewport.Width / viewport.Height : 1;
-		view.SetCamera( camera.Position, camera.Rotation, camera.FieldOfView, camera.ZNear, camera.ZFar, aspect, camera.Orthographic, camera.OrthoSize );
+		view.SetCamera( camera );
 		// The object's transform, as its run bound it (MeshRenderFeature binds instance ids before a custom object renders)
 		var (transforms, ids, offset) = ((BackendContext)context).LentInstances;
 		backend.LendInstances( transforms, ids, offset );

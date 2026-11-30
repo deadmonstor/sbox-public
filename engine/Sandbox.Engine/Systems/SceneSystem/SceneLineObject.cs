@@ -39,6 +39,8 @@ public class SceneLineObject : SceneCustomObject
 	private static Material _defaultMaterial = Material.FromShader( "line" );
 	public Material Material = _defaultMaterial;
 
+	internal override bool ReadsSceneDepth => Attributes.GetFloat( "g_DepthFeather" ) > 0;
+
 	public CapStyle StartCap
 	{
 		get => (CapStyle)Attributes.GetInt( "StartCap" );

@@ -61,6 +61,9 @@ internal sealed class ScreenSpaceReflectionsPass : IDisposable
 	GpuBuffer<GpuBuffer.IndirectDispatchArguments> dispatchArgs;
 
 	Texture historyColor;
+	Texture historyDepth;
+	Vector2 historyDepthRange;
+	Vector2 historyViewportOffset;
 	ImageFormat? historyFormat;
 	bool hasHistory;
 	BorealisGpuUpscaler.CutDetector cuts;
@@ -76,7 +79,8 @@ internal sealed class ScreenSpaceReflectionsPass : IDisposable
 		var cut = cuts.Cut( position, rotation, world, Application.FrameCount );
 		var size = Graphics.Viewport.Size;
 		var lastFrame = hasHistory && !cut && historyColor.ImageFormat == colorFormat
-			&& historyColor.Width == (int)size.x && historyColor.Height == (int)size.y ? historyColor : null;
+			&& historyColor.Width == (int)size.x && historyColor.Height == (int)size.y
+			&& Graphics.Attributes.GetTexture( "DepthChainDownsample" ) is not null ? historyColor : null;
 		historyFormat = colorFormat;
 		hasHistory = false;
 
@@ -89,15 +93,25 @@ internal sealed class ScreenSpaceReflectionsPass : IDisposable
 	}
 
 	/// <summary>
-	/// Keep the lit scene as the next frame's history. After opaque, with the view's colour bound.
+	/// Keep the lit scene and matching viewport-local depth as the next frame's history. After opaque.
 	/// </summary>
 	internal void CaptureHistory()
 	{
-		if ( historyFormat is not { } format ) return;
+		hasHistory = false;
+		if ( historyFormat is not { } format || Graphics.Backend is not BorealisGpuRenderBackend backend ) return;
+		var depth = Graphics.Attributes.GetTexture( "DepthChainDownsample" );
+		if ( depth is null ) return;
 
 		using var scope = Performance.Scope( "SSR history" );
 		var viewport = Graphics.Viewport;
 		int width = (int)viewport.Width, height = (int)viewport.Height;
+		if ( depth.Width != width || depth.Height != height || depth.ImageFormat != ImageFormat.RG3232F ) return;
+		if ( historyDepth is null || historyDepth.Width != width || historyDepth.Height != height )
+		{
+			var copy = Texture.CreateRenderTarget().WithSize( width, height ).WithFormat( ImageFormat.RG3232F ).Create( "SSR history depth" );
+			historyDepth?.Dispose();
+			historyDepth = copy;
+		}
 		if ( historyColor is null || historyColor.Width != width || historyColor.Height != height || historyColor.ImageFormat != format )
 		{
 			// This is the view's own image, not a frame grab returned to the shared pool at the end of the block.
@@ -109,7 +123,11 @@ internal sealed class ScreenSpaceReflectionsPass : IDisposable
 		}
 
 		// Both stages record on the graphics queue, so this overwrites the image only after the trace has read it.
-		Graphics.Backend.ResolveColor( historyColor, viewport );
+		backend.ResolveColor( historyColor, viewport );
+		backend.CopyTexture( depth, historyDepth, 0, 0, 0, 0 );
+		var (minZ, maxZ) = backend.DepthRange;
+		historyDepthRange = new Vector2( minZ, maxZ );
+		historyViewportOffset = new( viewport.Left, viewport.Top );
 		// The cone blur samples the mip matching its footprint, taps along the lobe hide the box filter
 		Graphics.GenerateMipMaps( historyColor, Graphics.DownsampleMethod.GGX );
 		hasHistory = true;
@@ -130,6 +148,9 @@ internal sealed class ScreenSpaceReflectionsPass : IDisposable
 		var tiles = trace.GetRenderTarget( "SSR_Tiles", Ratio * 4, ImageFormat.R32_UINT, ImageFormat.None );
 
 		trace.Attributes.Set( "PreviousFrameColorIndex", lastFrame.Index );
+		trace.Attributes.Set( "SSRPreviousDepth", historyDepth );
+		trace.Attributes.Set( "SSRPreviousDepthRange", historyDepthRange );
+		trace.Attributes.Set( "SSRPreviousViewportOffset", historyViewportOffset );
 		trace.Attributes.Set( "RoughnessCutoff", RoughnessCutoff );
 		trace.Attributes.Set( "Scale", 1.0f / Ratio );
 		trace.Attributes.Set( "ScaleInv", (float)Ratio );
@@ -137,6 +158,7 @@ internal sealed class ScreenSpaceReflectionsPass : IDisposable
 		trace.Attributes.SetValue( "D_MSAA_NORMALS", RenderValue.MsaaCombo );
 
 		trace.ResourceBarrierTransition( lastFrame, ResourceState.NonPixelShaderResource );
+		trace.ResourceBarrierTransition( historyDepth, ResourceState.NonPixelShaderResource );
 
 		// The indirect passes write only classified tiles; classify writes the zeros everything else reads
 		trace.ResourceBarrierTransition( reflection, ResourceState.UnorderedAccess );
@@ -194,6 +216,8 @@ internal sealed class ScreenSpaceReflectionsPass : IDisposable
 		hasHistory = false;
 		historyColor?.Dispose();
 		historyColor = null;
+		historyDepth?.Dispose();
+		historyDepth = null;
 		dispatchArgs?.Dispose();
 		dispatchArgs = null;
 	}

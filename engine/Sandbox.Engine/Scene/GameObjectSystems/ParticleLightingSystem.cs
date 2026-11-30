@@ -22,6 +22,9 @@ internal sealed class ParticleLightingSystem : GameObjectSystem<ParticleLighting
 		public int Current;
 		public Matrix? LastWorldToProjection;
 		public Vector3Int First, Count;
+		public uint LastFrame;
+		public Vector2 LastDepthRange;
+		public Vector3 LastOrigin, LastDirection;
 
 		public void Dispose()
 		{
@@ -140,13 +143,15 @@ internal sealed class ParticleLightingSystem : GameObjectSystem<ParticleLighting
 
 		var frustum = Graphics.ViewFrustum;
 		var worldToProjection = frustum.GetReverseZViewProjTranspose();
-		var lastWorldToProjection = f.LastWorldToProjection ?? worldToProjection;
-		f.LastWorldToProjection = worldToProjection;
-
-		if ( !TryGetClusters( frustum, bounds, out var first, out var count ) )
+		var near = MathF.Max( frustum.GetCameraNearPlane(), 0.0001f );
+		var far = MathF.Max( frustum.GetCameraFarPlane(), near + 0.01f );
+		var origin = frustum.GetCameraPosition();
+		var direction = frustum.GetCameraAngles().Forward;
+		if ( !TryGetClusters( worldToProjection, origin, direction, near, far, bounds, out var first, out var count ) )
 			return;
 
-		(f.First, f.Count) = (first, count);
+		var frame = (uint)Application.FrameCount;
+		var historyValid = f.LastWorldToProjection.HasValue && unchecked(f.LastFrame + 1) == frame;
 
 		var attributes = Graphics.Attributes;
 		attributes.Set( "ParticleLightingFirstCluster", first );
@@ -155,7 +160,13 @@ internal sealed class ParticleLightingSystem : GameObjectSystem<ParticleLighting
 		attributes.Set( "ParticleLightingOutRaw", f.Lighting );
 		attributes.Set( "ParticleLightingHistory", f.History[f.Current ^ 1] );
 		attributes.Set( "ParticleLightingOut", f.History[f.Current] );
-		attributes.Set( "ParticleLightingLastWorldToProjection", lastWorldToProjection );
+		attributes.Set( "ParticleLightingLastWorldToProjection", f.LastWorldToProjection ?? worldToProjection );
+		attributes.Set( "ParticleLightingHistoryValid", historyValid );
+		attributes.Set( "ParticleLightingLastFirstCluster", (Vector3)f.First );
+		attributes.Set( "ParticleLightingLastClusterCount", (Vector3)f.Count );
+		attributes.Set( "ParticleLightingLastDepthRange", f.LastDepthRange );
+		attributes.Set( "ParticleLightingLastViewOrigin", f.LastOrigin );
+		attributes.Set( "ParticleLightingLastViewDirection", f.LastDirection );
 		attributes.Set( "ParticleLightingJitter", new Vector2Int( Random.Shared.Next( 256 ), Random.Shared.Next( 256 ) ) );
 
 		// A group per cluster: light, then denoise
@@ -165,6 +176,13 @@ internal sealed class ParticleLightingSystem : GameObjectSystem<ParticleLighting
 			shader.DispatchWithAttributes( attributes, count.x * FroxelsX, count.y * FroxelsY, count.z * FroxelsZ );
 		}
 		attributes.SetCombo( "D_PASS", 0 );
+
+		(f.First, f.Count) = (first, count);
+		f.LastWorldToProjection = worldToProjection;
+		f.LastFrame = frame;
+		f.LastDepthRange = new( near, far );
+		f.LastOrigin = origin;
+		f.LastDirection = direction;
 	}
 
 	// Lit bounds in yellow, the clusters lit in each camera in cyan
@@ -201,15 +219,10 @@ internal sealed class ParticleLightingSystem : GameObjectSystem<ParticleLighting
 	/// <summary>
 	/// The clusters a world box touches in this view, one wider each way, sliced as ClusteredCullingLayer slices them.
 	/// </summary>
-	static bool TryGetClusters( CFrustum frustum, BBox box, out Vector3Int first, out Vector3Int count )
+	static bool TryGetClusters( System.Numerics.Matrix4x4 worldToProjection, Vector3 position, Vector3 forward, float near, float far, BBox box, out Vector3Int first, out Vector3Int count )
 	{
 		first = count = default;
 
-		var near = MathF.Max( frustum.GetCameraNearPlane(), 0.0001f );
-		var far = MathF.Max( frustum.GetCameraFarPlane(), near + 0.01f );
-		var position = frustum.GetCameraPosition();
-		var forward = frustum.GetCameraAngles().Forward;
-		System.Numerics.Matrix4x4 worldToProjection = frustum.GetReverseZViewProjTranspose();
 
 		var uvMin = new Vector2( 1 );
 		var uvMax = new Vector2( 0 );

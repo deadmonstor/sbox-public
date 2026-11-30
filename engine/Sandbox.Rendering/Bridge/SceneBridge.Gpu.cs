@@ -150,8 +150,7 @@ internal sealed partial class SceneBridge
 		gpuView.SrgbWrite = false;
 		gpuView.PostProcessEnabled = setup.EnablePostprocessing ?? camera.EnablePostProcessing;
 		gpuView.ToolsVisMode = view.ToolsVisMode;
-		float aspect = view.Viewport.Height > 0 ? view.Viewport.Width / view.Viewport.Height : 1;
-		gpuView.SetCamera( view.Position, view.Rotation, view.FieldOfView, view.ZNear, view.ZFar, aspect, view.Orthographic, view.OrthoSize );
+		gpuView.SetCamera( view );
 	}
 
 	// What the window's output block draws, which the one delegate handed to it reads, so a frame allocates no closure
@@ -182,11 +181,11 @@ internal sealed partial class SceneBridge
 
 	/// <summary>
 	/// Render a camera into an engine texture on Borealis.Gpu (a scene panel's), as native's texture render: its scene and stages
-	/// as into a window, without multisampling, then the frame copied into the texture (mirrored as the setup asks) and the
+	/// as into a window, with an optional depth attachment, then the frame copied into the texture (mirrored as the setup asks) and the
 	/// stages that draw into the output. An 8-bit texture is written through its sRGB view, as Source 2 writes one: encoded,
 	/// with the frame's alpha kept (a scene panel's transparent background).
 	/// </summary>
-	bool RenderIntoTexture( BorealisGpuRenderBackend backend, SceneCamera camera, Texture target, Vector2 size, in ViewSetup setup, out ViewData viewData, object destination = null )
+	bool RenderIntoTexture( BorealisGpuRenderBackend backend, SceneCamera camera, Texture target, Vector2 size, in ViewSetup setup, out ViewData viewData, object destination = null, Texture depthDestination = null )
 	{
 		using var rendererAllocations = Borealis.RendererAllocations.Measure();
 		viewData = default;
@@ -195,9 +194,18 @@ internal sealed partial class SceneBridge
 		var draw = setup;
 		// The final copy flips color; the scene and its stages draw in unflipped camera coordinates.
 		draw.FlipX = draw.FlipY = false;
-		var frame = RenderScene( backend, camera, size, 1, draw, out var state, destination: destination ?? target, fullTarget: true, leads: true );
+		var samples = depthDestination is null ? 1 : Source2Formats.Samples( depthDestination.MultisampleType );
+		var frame = RenderScene( backend, camera, size, samples, draw, out var state, destination: destination ?? target, fullTarget: true, leads: true, depthDestination: depthDestination );
 		try
 		{
+			if ( depthDestination is not null )
+			{
+				var depth = state.GpuTarget.Depth;
+				if ( !MirrorContent.CaptureMatches( depthDestination, depth ) ) return false;
+				state.System.AfterSubmit( makeReadable, depth );
+				MirrorContent.SetCapture( depthDestination, depth );
+			}
+
 			copyMaterial ??= Material.FromShader( "shaders/copytexture.shader" );
 			uberMaterial ??= Material.FromShader( "shaders/postprocess/pp_uber.shader" );
 			gpuView.Target = OutputTarget( target );
@@ -314,6 +322,8 @@ internal sealed partial class SceneBridge
 
 	void DrawOutputStages( SceneCamera camera, BorealisGpuFrame frame, StagePlan plan, bool encode, bool flipX, bool flipY, RenderView overlay )
 	{
+		camera.Attributes?.MergeTo( Graphics.Attributes );
+
 		// The view's lookup tables, as the scene's blocks have them: film grain reads the blue noise
 		BorealisGpuFrame.SetViewTextures( Graphics.Attributes );
 
@@ -381,12 +391,12 @@ internal sealed partial class SceneBridge
 	/// rest at <paramref name="size"/>. A scene shown in a window (<paramref name="inWindow"/>) gives the dev tools its frame plan
 	/// and the debug views their report.
 	/// </summary>
-	BorealisGpuFrame RenderScene( BorealisGpuRenderBackend backend, SceneCamera camera, Vector2 size, int samples, in ViewSetup setup, out CameraState state, bool upscale = false, bool inWindow = false, object destination = null, bool fullTarget = false, bool leads = false )
+	BorealisGpuFrame RenderScene( BorealisGpuRenderBackend backend, SceneCamera camera, Vector2 size, int samples, in ViewSetup setup, out CameraState state, bool upscale = false, bool inWindow = false, object destination = null, bool fullTarget = false, bool leads = false, Texture depthDestination = null )
 	{
 		// The view's viewport at the display size: the stages inside the scene's frame move it to theirs
 		var display = new Vector2Int( (int)size.x, (int)size.y );
 		var displayViewport = PixelViewport( camera, size, fullTarget );
-		state = destination is null ? StateFor( camera, setup.ViewHash ) : CaptureStateFor( camera, setup.ViewHash, destination, null, directCapture: false );
+		state = destination is null ? StateFor( camera, setup.ViewHash ) : CaptureStateFor( camera, setup.ViewHash, destination, depthDestination, directCapture: false );
 		var upscaler = upscale ? state.GpuUpscaler ??= new BorealisGpuUpscaler( backend ) : null;
 		var upscaling = upscaler?.Begin( display, allowed: true, debugReactiveMask: ToolsVisModeOf( camera ) == (int)SceneCameraDebugMode.ReactiveMask, temporalAllowed: !camera.DisableAntiAliasing ) ?? false;
 		upscaler?.Track( setup.Transform?.Position ?? camera.Position, setup.Transform?.Rotation ?? camera.Rotation, camera.World );
@@ -440,10 +450,11 @@ internal sealed partial class SceneBridge
 
 		var targetSize = new Vector2Int( (int)size.x, (int)size.y );
 		samples = Math.Max( samples, 1 );
-		if ( state.GpuTarget is null || state.GpuTarget.Size != targetSize || state.GpuTarget.Samples != samples )
+		var depthFormat = depthDestination is not null ? TextureFormat.D32FS8 : state.System.DepthFormat;
+		if ( state.GpuTarget is null || state.GpuTarget.Size != targetSize || state.GpuTarget.Samples != samples || depthDestination is not null && state.GpuTarget.Depth.Format != depthFormat )
 		{
 			state.GpuTarget?.Dispose();
-			state.GpuTarget = ViewTarget.Create( targetSize, samples, TextureFormat.RGBA16161616F, state.System.DepthFormat, "Borealis.Gpu camera" );
+			state.GpuTarget = ViewTarget.Create( targetSize, samples, TextureFormat.RGBA16161616F, depthFormat, "Borealis.Gpu camera" );
 		}
 
 		// The stages before the scene is finished draw inside its frame. Ambient occlusion runs early on the async compute queue
@@ -480,6 +491,7 @@ internal sealed partial class SceneBridge
 		}
 
 		frame.Adopt( state.GpuTarget, state.System.Frame.Constants, state.System.BloomObjects, state.System.ReactiveDepth, state.System.DepthChain, state.System.ObjectMotion );
+		gpuView.VisibilityIdsResult = state.System.Frame.VisibilityIdsResult;
 
 		gpuView.LayerType = SceneLayerType.Translucent;
 		if ( upscaling ) gpuView.Viewport = state.View.Viewport;
@@ -568,17 +580,53 @@ internal sealed partial class SceneBridge
 
 		var renderSize = size ?? window.Size;
 		if ( renderSize.x < 1 || renderSize.y < 1 ) return null;
+		var viewport = PixelViewport( lead, renderSize );
+		if ( viewport.Width < 1 || viewport.Height < 1 ) return null;
+		var part = PartOfWindow( viewport, renderSize );
+		if ( part ) renderSize = viewport.Size;
 
 		// At the upscaler's render size when it upscales the camera, as it did last frame
 		var setup = lead.MainView;
-		if ( !Application.IsEditor && !lead.ToolsView && views.TryGetValue( new ViewKey( lead._cameraId, setup.ViewHash ), out var states ) && states.Main?.GpuUpscaler is { } upscaler && upscaler.Active != BorealisGpuUpscaler.Mode.Off )
+		if ( !Application.IsEditor && !lead.ToolsView )
 		{
-			if ( upscaler.IsTemporal || upscaler.DisplaySize != new Vector2Int( (int)renderSize.x, (int)renderSize.y ) ) return null;
-			renderSize = upscaler.RenderSize;
+			BorealisGpuUpscaler upscaler = null;
+			if ( views.TryGetValue( new ViewKey( lead._cameraId, setup.ViewHash ), out var states ) && states.Captures is { } captures )
+			{
+				foreach ( var state in captures )
+				{
+					if ( ReferenceEquals( state.Destination, window ) )
+					{
+						upscaler = state.GpuUpscaler;
+						break;
+					}
+				}
+			}
+
+			if ( upscaler is { Active: not BorealisGpuUpscaler.Mode.Off } )
+			{
+				if ( upscaler.IsTemporal || upscaler.DisplaySize != new Vector2Int( (int)renderSize.x, (int)renderSize.y ) ) return null;
+				renderSize = upscaler.RenderSize;
+			}
+			else if ( BorealisGpuUpscaler.Settings().Mode != BorealisGpuUpscaler.Mode.Off ) return null;
 		}
 
-		FillView( leadView, lead, setup, renderSize, render );
-		leadView.SubWorlds = view.SubWorlds;
+		FillView( leadView, lead, setup, renderSize, render, fullTarget: part );
+		leadView.SubWorlds = 0;
+		foreach ( var world in lead.Worlds )
+		{
+			if ( world is null || world == lead.World || !world.IsValid() ) continue;
+			if ( !extras.TryGetValue( new ExtraKey( world, render ), out var extra ) ) return null;
+			leadView.SubWorlds |= SubWorldBit( extra.SubWorld );
+		}
+		if ( setup.EnableDebugOverlays != false )
+		{
+			foreach ( var world in lead.DebugWorlds )
+			{
+				if ( world is null || world == lead.World || !world.IsValid() ) continue;
+				if ( !extras.TryGetValue( new ExtraKey( world, render ), out var extra ) ) return null;
+				leadView.SubWorlds |= SubWorldBit( extra.SubWorld );
+			}
+		}
 		leadView.HostView = lead.Attributes;
 		leadView.HostViewHash = setup.ViewHash;
 		leadView.HostViewInstance = 0;

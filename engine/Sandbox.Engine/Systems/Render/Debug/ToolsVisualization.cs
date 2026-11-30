@@ -31,19 +31,17 @@ internal static partial class DebugOverlay
 
 		/// <summary>
 		/// Why a visibility ids view (<see cref="SceneCameraDebugMode.VisibilityTriangles"/> and the two after it) shows no ids,
-		/// or null while it draws them or <paramref name="mode"/> is another view. From the last ids view Borealis drew
-		/// (<see cref="Borealis.IdsViewLayer.LastResult"/>), so it says the same in every view in that mode.
+		/// or null while it draws them or <paramref name="mode"/> is another view. The result is from this view's frame.
 		/// </summary>
-		internal static string IdsViewNotice( int mode )
+		internal static string IdsViewNotice( int mode, Borealis.IdsViewResult? result )
 		{
 			if ( mode is not ((int)SceneCameraDebugMode.VisibilityTriangles or (int)SceneCameraDebugMode.VisibilityInstances or (int)SceneCameraDebugMode.VisibilityDraws) )
 				return null;
 
-			var at = Borealis.IdsViewLayer.LastAt;
-			if ( at == 0 || Environment.TickCount64 - at > 1000 )
+			if ( result is null )
 				return "No visibility ids: this view isn't drawn on Borealis.Gpu's GPU-driven path";
 
-			return Borealis.IdsViewLayer.LastResult switch
+			return result switch
 			{
 				Borealis.IdsViewResult.Drawn => null,
 				Borealis.IdsViewResult.NoInstances => "No instance ids yet: the view's ids are being made with instance records",
@@ -57,7 +55,7 @@ internal static partial class DebugOverlay
 		/// </summary>
 		internal static void DrawIdsViewNotice()
 		{
-			if ( IdsViewNotice( Graphics.ToolsVisMode ) is not { } notice )
+			if ( IdsViewNotice( Graphics.ToolsVisMode, (Graphics.CurrentView as BorealisGpuView)?.VisibilityIdsResult ) is not { } notice )
 				return;
 
 			var viewport = Graphics.Viewport;

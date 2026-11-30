@@ -50,7 +50,9 @@ internal sealed partial class SceneBridge
 
 		var from = device.Gpu.InfoOf( handle );
 		var to = device.Gpu.InfoOf( gpu.TextureOf( engine ) );
-		return from.Format == to.Format && from.Samples == to.Samples && from.Width == to.Width && from.Height == to.Height;
+		return from.Dimension == Vk.TextureDimension.Texture2D && to.Dimension == Vk.TextureDimension.Texture2D
+			&& from.Layers == 1 && to.Layers == 1 && from.Depth == 1 && to.Depth == 1 && from.Mips == to.Mips
+			&& from.Format == to.Format && from.Samples == to.Samples && from.Width == to.Width && from.Height == to.Height;
 	}
 
 	/// <summary>
@@ -78,26 +80,32 @@ internal sealed partial class SceneBridge
 	}
 
 	/// <summary>
-	/// A bitmap render inside a render block: the camera as a child view into an 8-bit texture, read back once the GPU has
+	/// A bitmap render inside a render block: the camera as a child view into a matching texture, read back once the GPU has
 	/// drawn it.
 	/// </summary>
 	void RenderBitmapInBlock( SceneCamera camera, Bitmap bitmap, Texture bitmapTarget, in ViewSetup setup )
 	{
-		if ( RenderCapture( camera, setup, bitmapTarget, null, out var capture, bitmap ) && ReadBack( capture.Color ) is { } pixels )
-			Write( bitmap, pixels );
+		if ( RenderCapture( camera, setup, bitmapTarget, null, out var capture, bitmap ) )
+			ReadBack( capture.Color, bitmap );
 	}
 
-	/// <summary>Mip 0 of an RGBA8 texture of Borealis's, read back, waiting for the GPU.</summary>
-	static Color32[] ReadBack( GpuTexture texture )
+	/// <summary>Read mip 0 straight into the bitmap after the child view has finished.</summary>
+	static unsafe void ReadBack( GpuTexture texture, Bitmap bitmap )
 	{
 		var (handle, layout) = BackendDevice.Unwrap( texture );
-		if ( !handle.IsValid || MirrorContent.Gpu is not { } device ) return null;
+		if ( !handle.IsValid || MirrorContent.Gpu is not { } device ) return;
 
 		var gpu = device.Gpu;
 		var info = gpu.InfoOf( handle );
-		if ( info.Format is not (Vk.Format.RGBA8Unorm or Vk.Format.RGBA8Srgb) ) return null;
+		var bytesPerPixel = info.Format switch
+		{
+			Vk.Format.RGBA8Unorm or Vk.Format.RGBA8Srgb => 4,
+			Vk.Format.RGBA16Float => 8,
+			_ => 0,
+		};
+		if ( bytesPerPixel != bitmap.BytesPerPixel || bitmap.Width != info.Width || bitmap.Height != info.Height ) return;
 
-		var size = (long)info.Width * info.Height * 4;
+		var size = checked(info.Width * info.Height * bytesPerPixel);
 		var readback = gpu.CreateBuffer( new Vk.BufferInfo { Size = size, Memory = Vk.MemoryLocation.Readback, Name = "Borealis.Gpu bitmap readback" } );
 		try
 		{
@@ -109,9 +117,7 @@ internal sealed partial class SceneBridge
 			using ( RenderSync.Readback( "a bitmap render" ) ) gpu.Wait( gpu.Submit( list ) );
 			BackendDevice.SetLayout( texture, Vk.ImageLayout.ShaderRead );
 
-			var pixels = new Color32[info.Width * info.Height];
-			gpu.Map( readback )[..(int)size].CopyTo( System.Runtime.InteropServices.MemoryMarshal.AsBytes( pixels.AsSpan() ) );
-			return pixels;
+			gpu.Map( readback )[..size].CopyTo( new Span<byte>( bitmap.GetPointer(), size ) );
 		}
 		finally
 		{

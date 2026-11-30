@@ -147,9 +147,10 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 	/// background every <see cref="PipelineCacheSaveFrames"/> frames when pipelines were made. With <paramref name="frames"/>
 	/// its crash diagnostics go to the process's crash reporter (<see cref="BorealisGpuCrashReports"/>), crash dumps under
 	/// <paramref name="crashDumpFolder"/>; <paramref name="gpuDiagnostics"/> adds Aftermath's instrumentation
-	/// (<see cref="DeviceOptions.GpuDiagnostics"/>).
+	/// <see cref="DeviceOptions.GpuDiagnostics"/>). <paramref name="presentationSurface"/> constrains adapter selection to
+	/// a startup window when the host already knows it.
 	/// </summary>
-	public static BorealisGpuRenderBackend Create( bool validation = false, Action<DeviceMessage> message = null, bool source2Names = true, bool presentation = false, bool frames = false, bool markers = false, string pipelineCacheFolder = null, bool gpuAssisted = false, bool syncValidation = false, bool gpuAssistedDescriptors = false, bool passMarkers = false, bool gpuDiagnostics = false, string crashDumpFolder = null )
+	public static BorealisGpuRenderBackend Create( bool validation = false, Action<DeviceMessage> message = null, bool source2Names = true, bool presentation = false, bool frames = false, bool markers = false, string pipelineCacheFolder = null, bool gpuAssisted = false, bool syncValidation = false, bool gpuAssistedDescriptors = false, bool passMarkers = false, bool gpuDiagnostics = false, string crashDumpFolder = null, SurfaceSource presentationSurface = default )
 	{
 		var gpu = GpuDevice.Create( new DeviceOptions
 		{
@@ -163,6 +164,7 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 			SynchronizationValidation = syncValidation,
 			GpuAssistedDescriptorChecks = gpuAssistedDescriptors,
 			Presentation = presentation,
+			PresentationSurface = presentationSurface,
 			ProgressMarkers = markers,
 			PassProgressMarkers = passMarkers,
 			// The process's device notes frames that stop (where the frame thread waited, how far the queues got)
@@ -771,9 +773,26 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 	{
 		if ( gpu.PipelineCachePath is null || System.Threading.Interlocked.Exchange( ref savingPipelineCache, 1 ) != 0 ) return;
 
-		// A kept work item: this runs every PipelineCacheSaveFrames frames, mostly to find nothing new, and a task each time
-		// allocated
-		System.Threading.ThreadPool.UnsafeQueueUserWorkItem( pipelineCacheSaver ??= new PipelineCacheSaver( this ), preferLocal: false );
+		if ( !gpu.TryLease() )
+		{
+			System.Threading.Volatile.Write( ref savingPipelineCache, 0 );
+			return;
+		}
+
+		// Keep Vulkan alive from admission until both writes finish, including time the work item spends queued.
+		bool queued = false;
+		try
+		{
+			queued = System.Threading.ThreadPool.UnsafeQueueUserWorkItem( pipelineCacheSaver ??= new PipelineCacheSaver( this ), preferLocal: false );
+		}
+		finally
+		{
+			if ( !queued )
+			{
+				System.Threading.Volatile.Write( ref savingPipelineCache, 0 );
+				gpu.EndLease();
+			}
+		}
 	}
 
 	PipelineCacheSaver pipelineCacheSaver;
@@ -794,6 +813,7 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 			finally
 			{
 				System.Threading.Volatile.Write( ref backend.savingPipelineCache, 0 );
+				backend.gpu.EndLease();
 			}
 		}
 	}
@@ -1236,6 +1256,7 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 		Height = height,
 		PresentMode = vsync ? PresentMode.Fifo : NoVSyncMode,
 		Linear = true,
+		RequireBlitDestination = true,
 	} );
 
 	/// <summary>
@@ -1249,53 +1270,91 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 		presentTo = swapChain;
 	}
 
-	/// <summary>
-	/// Read a map's compiled content on this device, after the game's: the loose files of the package it's in and its VPK,
-	/// with its 3D skybox's beside it, as the engine's search path has them once the map is mounted. Its world geometry,
-	/// materials and textures then load here by path.
-	/// </summary>
-	/// <summary>The last map whose content was added (<see cref="AddMapContent"/>), not counting 3D skyboxes: <c>construct_25</c>.</summary>
+	/// <summary>The last map whose content was mounted, not counting 3D skyboxes: <c>construct_25</c>.</summary>
 	internal string LastMap { get; private set; }
 
-	internal void AddMapContent( string vpk )
+	/// <summary>Keep a map's compiled content (and its skybox's) visible to the device until the scene lets it go.</summary>
+	internal IDisposable AddMapContent( string vpk )
 	{
-		// A map's 3D skybox is a map of its own (<map>_sky), loaded after it: it isn't the map being played
-		var mapName = System.IO.Path.GetFileNameWithoutExtension( vpk );
-		if ( LastMap is null || !mapName.EndsWith( "_sky", StringComparison.OrdinalIgnoreCase ) ) LastMap = mapName;
 		vpk = System.IO.Path.GetFullPath( vpk );
-		var sky = System.IO.Path.Combine( System.IO.Path.GetDirectoryName( vpk ), System.IO.Path.GetFileNameWithoutExtension( vpk ) + "_sky.vpk" );
-		var added = mapPackages.Add( vpk );
-		if ( added )
+		var mapName = System.IO.Path.GetFileNameWithoutExtension( vpk );
+		var sky = System.IO.Path.Combine( System.IO.Path.GetDirectoryName( vpk ), mapName + "_sky.vpk" );
+		var map = AcquireMapPackage( vpk, out var added );
+		MapPackage skybox = null;
+		try
 		{
-			// <package>/maps/<map>.vpk
-			if ( System.IO.Path.GetDirectoryName( System.IO.Path.GetDirectoryName( vpk ) ) is { } root && mapRoots.Add( root ) ) files.Add( root );
-			AddPackage( vpk );
-
-			if ( System.IO.File.Exists( sky ) && mapPackages.Add( sky ) ) AddPackage( sky );
+			if ( System.IO.File.Exists( sky ) ) skybox = AcquireMapPackage( sky, out _ );
+			if ( LastMap is null || !mapName.EndsWith( "_sky", StringComparison.OrdinalIgnoreCase ) ) LastMap = mapName;
+			services.ReadMapLightmapsAhead( $"maps/{mapName}" );
+			if ( skybox is not null ) services.ReadMapLightmapsAhead( $"maps/{mapName}_sky" );
+			if ( added ) Log.Info( $"Borealis.Gpu memory at {System.IO.Path.GetFileName( vpk )}: {gpu.DescribeMemory()}{(services.DescribeStreaming() is { } streaming ? $"; {streaming}" : "")}" );
+			return new MapContent( this, map, skybox );
 		}
-
-		// The map's lightmaps (and its 3D skybox's), read and decoded on a worker while the map loads, not on the frame that
-		// first draws it. Every load asks: the lightmaps go when the last world drawing them does, so a map loaded again (a
-		// reload, or a change back to it) reads them again, and nothing is read while they're still held.
-		var map = System.IO.Path.GetFileNameWithoutExtension( vpk );
-		services.ReadMapLightmapsAhead( $"maps/{map}" );
-		if ( System.IO.File.Exists( sky ) ) services.ReadMapLightmapsAhead( $"maps/{map}_sky" );
-
-		// The process's video memory as the map's world is made (both devices: Source 2 still loads the map's lightmaps)
-		if ( added ) Log.Info( $"Borealis.Gpu memory at {System.IO.Path.GetFileName( vpk )}: {gpu.DescribeMemory()}{(services.DescribeStreaming() is { } streaming ? $"; {streaming}" : "")}" );
+		catch
+		{
+			ReleaseMapPackage( skybox );
+			ReleaseMapPackage( map );
+			throw;
+		}
 	}
 
-	void AddPackage( string vpk )
+	MapPackage AcquireMapPackage( string path, out bool added )
 	{
-		var package = Borealis.Source2.Resources.VpkFile.Open( vpk );
-		mapVpks.Add( package );
-		files.AddPackage( package );
+		lock ( mapPackages )
+		{
+			added = !mapPackages.TryGetValue( path, out var package );
+			if ( added )
+			{
+				// <package>/maps/<map>.vpk
+				var root = System.IO.Path.GetDirectoryName( System.IO.Path.GetDirectoryName( path ) );
+#pragma warning disable CA2000 // The mounted package owns it once MountPackage returns; disposed below if mounting throws
+				var archive = Borealis.Source2.Resources.VpkFile.Open( path );
+#pragma warning restore CA2000
+				try
+				{
+					package = new MapPackage( path, files.MountPackage( archive, root ) );
+					mapPackages[path] = package;
+				}
+				catch
+				{
+					archive.Dispose();
+					throw;
+				}
+			}
+			package.References++;
+			return package;
+		}
 	}
 
-	readonly List<Borealis.Source2.Resources.VpkFile> mapVpks = new();
+	void ReleaseMapPackage( MapPackage package )
+	{
+		if ( package is null ) return;
+		lock ( mapPackages )
+		{
+			if ( !ReferenceEquals( mapPackages.GetValueOrDefault( package.Path ), package ) || --package.References != 0 ) return;
+			mapPackages.Remove( package.Path );
+			package.Mount.Dispose();
+		}
+	}
 
-	readonly HashSet<string> mapPackages = new( StringComparer.OrdinalIgnoreCase );
-	readonly HashSet<string> mapRoots = new( StringComparer.OrdinalIgnoreCase );
+	sealed class MapPackage( string path, IDisposable mount )
+	{
+		public string Path { get; } = path;
+		public IDisposable Mount { get; } = mount;
+		public int References;
+	}
+
+	sealed class MapContent( BorealisGpuRenderBackend owner, MapPackage map, MapPackage skybox ) : IDisposable
+	{
+		public void Dispose()
+		{
+			var backend = System.Threading.Interlocked.Exchange( ref owner, null );
+			backend?.ReleaseMapPackage( skybox );
+			backend?.ReleaseMapPackage( map );
+		}
+	}
+
+	readonly Dictionary<string, MapPackage> mapPackages = new( OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal );
 
 	/// <summary>Wait until everything submitted has finished.</summary>
 	public void WaitIdle() => gpu.WaitIdle();
@@ -1347,8 +1406,8 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 	/// </summary>
 	public override void MarkUsed( Texture texture, int requiredMipSize )
 	{
-		if ( texture is null || !Texture.MaterialOrigins.TryGetValue( texture, out _ ) ) return;
-		if ( MaterialTextureOf( texture ) is { } backing ) services.AskTexture( backing, requiredMipSize );
+		if ( texture is null || !Texture.MaterialOrigins.TryGetValue( texture, out var origin ) || origin is not Texture.MaterialOrigin o ) return;
+		services.AskMaterialTexture( o.Material, o.Parameter, requiredMipSize );
 	}
 
 	public override void Release( object resource )
@@ -1620,11 +1679,8 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 		else workerTracks.Enqueue( (handle, layout) );
 	}
 
-	/// <summary>
-	/// The list a texture made on this thread writes into, if it has one of its own (<see cref="GpuDevice.DeferUploads"/>): a
-	/// worker's, or the main thread's while the render thread draws with the main thread's lists and context.
-	/// </summary>
-	GpuCommandList OwnUploads => (!ThreadSafe.IsMainThread || Overlapping) ? gpu.DeferredList : null;
+	// A worker, or the main thread overlapping the renderer, uses its own confined transfer recorder.
+	bool OwnUploads => (!ThreadSafe.IsMainThread || Overlapping) && gpu.HasDeferredUploads;
 
 	void TrackWorkerTextures()
 	{
@@ -1902,7 +1958,7 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 				read = TextureFile.Load( again );
 			}
 
-			var handle = read.Create( gpu, path, UploadList() );
+			var handle = OwnUploads ? read.Create( gpu, path ) : read.Create( gpu, path, UploadList() );
 			Track( handle, ImageLayout.ShaderRead );
 
 			// Content no one else moves: the streamer copies it out of a block being emptied, or the block stays
@@ -2040,10 +2096,9 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 	/// </summary>
 	void Upload( TextureHandle handle, in TextureInfo info, ReadOnlySpan<byte> pixels, ImageLayout from, int x = 0, int y = 0, int width = 0, int height = 0, int layer = 0 )
 	{
-		var target = UploadList();
+		var target = TextureTransfer( handle );
 		target.Barrier( new TextureBarrier
 		{
-			Texture = handle,
 			OldLayout = from,
 			NewLayout = ImageLayout.CopyDestination,
 			SourceStage = PipelineStage.AllCommands,
@@ -2052,9 +2107,9 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 			DestinationAccess = MemoryAccess.TransferWrite,
 		} );
 
-		target.UpdateTexture( handle, pixels, 0, layer, width > 0 ? width : info.Width, height > 0 ? height : info.Height, x, y );
-		target.Barrier( MipBarrier( handle, 0, ImageLayout.CopyDestination, ImageLayout.ShaderRead ) );
-		if ( info.Mips > 1 ) FillMips( target, handle, info, ImageLayout.CopyDestination, layer );
+		target.Update( pixels, 0, layer, width > 0 ? width : info.Width, height > 0 ? height : info.Height, x, y );
+		target.Barrier( MipBarrier( 0, ImageLayout.CopyDestination, ImageLayout.ShaderRead ) );
+		if ( info.Mips > 1 ) FillMips( target, info, ImageLayout.CopyDestination, layer );
 		Track( handle, ImageLayout.ShaderRead );
 		TextureUploads++;
 	}
@@ -2062,13 +2117,15 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 	/// <summary>Texture writes recorded rather than submitted and waited for, for tests.</summary>
 	public int TextureUploads { get; private set; }
 
+	GpuDevice.TextureTransfer TextureTransfer( TextureHandle handle )
+		=> OwnUploads ? gpu.DeferredTextureTransfer( handle ) : new GpuDevice.TextureTransfer( UploadList(), handle );
+
 	/// <summary>
-	/// Where a write is recorded: the block being recorded (outside any rendering scope), or the list of uploads
-	/// submitted before the next one; on a worker making a texture (<see cref="TextureOf"/>), the worker's own list.
+	/// Where a main-thread write is recorded: the block being recorded (outside any rendering scope), or the list of
+	/// uploads submitted before the next one.
 	/// </summary>
 	GpuCommandList UploadList()
 	{
-		if ( OwnUploads is { } deferred ) return deferred;
 		FromMain();
 
 		if ( list is not null )
@@ -2088,7 +2145,7 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 	/// made with only its first mip gets the rest; only <paramref name="onlyLayer"/>'s when one is given (the layer an
 	/// update wrote). Leaves it all in <see cref="ImageLayout.ShaderRead"/>.
 	/// </summary>
-	void FillMips( GpuCommandList mips, TextureHandle handle, in TextureInfo info, ImageLayout rest, int onlyLayer = -1 )
+	void FillMips( GpuDevice.TextureTransfer mips, in TextureInfo info, ImageLayout rest, int onlyLayer = -1 )
 	{
 		var filter = info.Format is GpuFormat.R32Float or GpuFormat.RG32Float or GpuFormat.RGBA32Float or GpuFormat.R32Uint or GpuFormat.RG32Uint or GpuFormat.RGBA32Uint ? Filter.Nearest : Filter.Linear;
 		var first = onlyLayer >= 0 ? onlyLayer : 0;
@@ -2097,11 +2154,11 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 		{
 			int sw = Math.Max( info.Width >> (i - 1), 1 ), sh = Math.Max( info.Height >> (i - 1), 1 );
 			int dw = Math.Max( info.Width >> i, 1 ), dh = Math.Max( info.Height >> i, 1 );
-			mips.Barrier( MipBarrier( handle, i - 1, ImageLayout.ShaderRead, ImageLayout.CopySource ) );
-			mips.Barrier( MipBarrier( handle, i, rest, ImageLayout.CopyDestination ) );
-			for ( int layer = first; layer < layers; layer++ ) mips.Blit( handle, (0, 0, sw, sh), handle, (0, 0, dw, dh), filter, i - 1, i, layer, layer );
-			mips.Barrier( MipBarrier( handle, i - 1, ImageLayout.CopySource, ImageLayout.ShaderRead ) );
-			mips.Barrier( MipBarrier( handle, i, ImageLayout.CopyDestination, ImageLayout.ShaderRead ) );
+			mips.Barrier( MipBarrier( i - 1, ImageLayout.ShaderRead, ImageLayout.CopySource ) );
+			mips.Barrier( MipBarrier( i, rest, ImageLayout.CopyDestination ) );
+			for ( int layer = first; layer < layers; layer++ ) mips.Blit( (0, 0, sw, sh), (0, 0, dw, dh), filter, i - 1, i, layer );
+			mips.Barrier( MipBarrier( i - 1, ImageLayout.CopySource, ImageLayout.ShaderRead ) );
+			mips.Barrier( MipBarrier( i, ImageLayout.CopyDestination, ImageLayout.ShaderRead ) );
 		}
 	}
 
@@ -2273,9 +2330,8 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 		}
 	}
 
-	static TextureBarrier MipBarrier( TextureHandle texture, int mip, ImageLayout from, ImageLayout to ) => new()
+	static TextureBarrier MipBarrier( int mip, ImageLayout from, ImageLayout to ) => new()
 	{
-		Texture = texture,
 		OldLayout = from,
 		NewLayout = to,
 		SourceStage = PipelineStage.AllCommands,
@@ -2293,7 +2349,7 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 	/// </summary>
 	void ClearNew( TextureHandle handle, Color color )
 	{
-		if ( OwnUploads is null ) Track( handle, ImageLayout.Undefined );
+		if ( !OwnUploads ) Track( handle, ImageLayout.Undefined );
 		ClearNow( handle, color );
 	}
 
@@ -2304,10 +2360,11 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 
 		// A worker's new texture: cleared in its own list, without the main thread's context, and left readable, where the
 		// context takes a texture it hasn't been told of yet to be
-		if ( OwnUploads is { } deferred )
+		if ( OwnUploads )
 		{
+			var deferred = gpu.DeferredTextureTransfer( handle );
 			deferred.Barrier( TextureBarrier.Transition( handle, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
-			deferred.ClearTexture( handle, value );
+			deferred.Clear( value );
 			deferred.Barrier( TextureBarrier.Transition( handle, ImageLayout.CopyDestination, ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead ) );
 			Track( handle, ImageLayout.ShaderRead );
 			return;
@@ -3444,16 +3501,19 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 		EvSmoothingRange = p.m_flTonemapEVSmoothingRange,
 	};
 
+	static readonly bool rasterExposure = Sandbox.Utility.CommandLine.HasSwitch( "-exposure-raster" );
+
 	/// <summary>
-	/// Count this frame's luminance bucket over <paramref name="viewport"/> of <paramref name="color"/> (the frame's HDR
-	/// colour, before tonemapping) in the block being recorded, as <c>RenderTools.RenderAutoExposure</c> does on Source 2.
-	/// The bound colour target sets the size counted in and isn't drawn to. <paramref name="bucket"/>: the one
-	/// <see cref="AutoExposure.Reserve"/> picked for the frame, or -1 to pick one now.
+	/// Meter the HDR colour before tonemapping. The parity path uses <paramref name="bucket"/>, the raster count
+	/// reserved by <see cref="AutoExposure.Reserve"/> for the frame.
 	/// </summary>
 	internal void CountExposure( AutoExposure exposure, Texture color, Rect viewport, int samples = 1, int bucket = -1 )
 	{
 		_ = Recording;
-		exposure.Draw( context, Shader( "shaders/tonemap_query.shader" ), TextureOf( color ), (int)viewport.Left, (int)viewport.Top, (int)viewport.Width, (int)viewport.Height, samples, bucket );
+		var image = TextureOf( color );
+		int x = (int)viewport.Left, y = (int)viewport.Top, width = (int)viewport.Width, height = (int)viewport.Height;
+		if ( !rasterExposure && exposure.DrawHistogram( context, Shader( "shaders/borealis_exposure_histogram_cs.shader" ), image, x, y, width, height, samples ) ) return;
+		exposure.Draw( context, Shader( "shaders/tonemap_query.shader" ), image, x, y, width, height, samples, bucket );
 	}
 
 	//
@@ -3758,8 +3818,11 @@ internal sealed partial class BorealisGpuRenderBackend : RenderBackend, IDisposa
 		busyTimer?.Dispose();
 		busyTimer = null;
 		gpu.Destroy( pipelineTextures );
-		foreach ( var package in mapVpks ) package.Dispose();
-		mapVpks.Clear();
+		lock ( mapPackages )
+		{
+			foreach ( var package in mapPackages.Values ) package.Mount.Dispose();
+			mapPackages.Clear();
+		}
 		foreach ( var (sampler, _) in samplers.Values ) gpu.Destroy( sampler );
 		ownedBuffers.Clear();
 		samplers.Clear();

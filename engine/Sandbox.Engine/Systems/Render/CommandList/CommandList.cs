@@ -50,7 +50,20 @@ public sealed unsafe partial class CommandList
 		}
 	}
 
-	public Flag Flags { get; set; }
+	Flag flags;
+	static int flagsRevision;
+	internal static int FlagsRevision => Volatile.Read( ref flagsRevision );
+
+	public Flag Flags
+	{
+		get => flags;
+		set
+		{
+			if ( flags == value ) return;
+			flags = value;
+			Interlocked.Increment( ref flagsRevision );
+		}
+	}
 
 	public CommandList()
 	{
@@ -341,7 +354,7 @@ public sealed unsafe partial class CommandList
 		{
 			Writing();
 			_recorded.Entries.Add( data );
-			_recorded.Inputs |= MaterialSunShadows.Of( material );
+			_recorded.Inputs |= StageInputs.Shading | MaterialSunShadows.Of( material );
 			(_recorded.Materials ??= new List<Material>( 2 )).Add( material );
 		}
 	}
@@ -1215,7 +1228,7 @@ public sealed unsafe partial class CommandList
 			((ComputeShader)entry.Object1).DispatchWithAttributes( Graphics.Attributes, entry.Ints.X, entry.Ints.Y, entry.Ints.Z );
 		}
 
-		AddEntry( &Execute, new Entry { Object1 = compute, Ints = (threadsX, threadsY, threadsZ, 0) }, MaterialSunShadows.Of( compute?.ComputeMaterial ) );
+		AddEntry( &Execute, new Entry { Object1 = compute, Ints = (threadsX, threadsY, threadsZ, 0) }, StageInputs.Shading | MaterialSunShadows.Of( compute?.ComputeMaterial ) );
 	}
 
 	/// <inheritdoc cref="ComputeShader.DispatchIndirect(GpuBuffer, uint)"/>
@@ -1226,7 +1239,7 @@ public sealed unsafe partial class CommandList
 			((ComputeShader)entry.Object1).DispatchIndirectWithAttributes( Graphics.Attributes, (GpuBuffer)entry.Object2, unchecked((uint)entry.Count) );
 		}
 
-		AddEntry( &Execute, new Entry { Object1 = compute, Object2 = indirectBuffer, Count = unchecked((int)indirectElementOffset) }, MaterialSunShadows.Of( compute?.ComputeMaterial ) );
+		AddEntry( &Execute, new Entry { Object1 = compute, Object2 = indirectBuffer, Count = unchecked((int)indirectElementOffset) }, StageInputs.Shading | MaterialSunShadows.Of( compute?.ComputeMaterial ) );
 	}
 
 	/// <summary>
@@ -1253,7 +1266,7 @@ public sealed unsafe partial class CommandList
 			((ComputeShader)entry.Object1).DispatchWithAttributes( Graphics.Attributes, xyz.Value.x, xyz.Value.y, xyz.Value.z );
 		}
 
-		AddEntry( &Execute, new Entry { Object1 = compute, Object5 = dimension.Name, Count = dimension.Divisor, Ints = (dimension.IsViewport ? 1 : 0, 0, 0, 0) }, MaterialSunShadows.Of( compute?.ComputeMaterial ) );
+		AddEntry( &Execute, new Entry { Object1 = compute, Object5 = dimension.Name, Count = dimension.Divisor, Ints = (dimension.IsViewport ? 1 : 0, 0, 0, 0) }, StageInputs.Shading | MaterialSunShadows.Of( compute?.ComputeMaterial ) );
 	}
 
 	/// <summary>

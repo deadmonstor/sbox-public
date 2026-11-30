@@ -229,7 +229,9 @@ public sealed partial class PostProcessSystem : GameObjectSystem<PostProcessSyst
 		if ( !DrawsStage( stage ) )
 			return;
 
-		camera.DrawnPostProcess.OnRenderStage( stage, plan );
+		var prepassDepthAvailable = stage != Sandbox.Rendering.Stage.AfterDepthPrepass
+			|| Graphics.CurrentView is not BorealisGpuView { PrepassDepthAvailable: false };
+		camera.DrawnPostProcess.OnRenderStage( stage, plan, prepassDepthAvailable );
 	}
 
 	// The view's own switches (DrawsStage) are only known inside its block: a layer left to draw is enough to say it may

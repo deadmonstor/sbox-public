@@ -63,6 +63,7 @@ internal sealed partial class WorldRender
 
 		// Variants by a hash of their draw states; hash collisions are checked by value
 		public readonly Dictionary<int, List<CachedVariant>> Variants = new();
+		public readonly Dictionary<(ulong Body, int Group, bool Lightmap), RenderMesh> SharedDraws = new();
 	}
 
 	sealed class CachedVariant : CachedMesh
@@ -150,6 +151,9 @@ internal sealed partial class WorldRender
 	RenderMesh VariantFor( SceneObject sceneObject, CachedModel model )
 	{
 		if ( model?.Mesh is not { } mesh ) return null;
+		var key = default( (ulong Body, int Group, bool Lightmap) );
+		bool canShare = ReferenceEquals( sceneObject.Model, model.Model ) && sceneObject.TryGetSharedDrawKey( out key );
+		if ( canShare && model.SharedDraws.TryGetValue( key, out var shared ) ) return shared;
 
 		// Worked out in managed code. The held materials it resolves are noted, for a variant made of them to hold
 		resolved.Clear();
@@ -165,7 +169,11 @@ internal sealed partial class WorldRender
 			resolvingMaterials = outer;
 		}
 
-		if ( drawStates.Count == 0 ) return mesh;
+		if ( drawStates.Count == 0 )
+		{
+			if ( canShare ) model.SharedDraws[key] = mesh;
+			return mesh;
+		}
 
 		// Compare hash matches against scratch data; allocate only for new variants.
 		var states = CollectionsMarshal.AsSpan( drawStates );
@@ -177,7 +185,9 @@ internal sealed partial class WorldRender
 
 		foreach ( var candidate in candidates )
 		{
-			if ( states.SequenceEqual( candidate.States ) ) return candidate.Mesh;
+			if ( !states.SequenceEqual( candidate.States ) ) continue;
+			if ( canShare ) model.SharedDraws[key] = candidate.Mesh;
+			return candidate.Mesh;
 		}
 
 		var kept = states.ToArray();
@@ -185,6 +195,7 @@ internal sealed partial class WorldRender
 		CountMaterials( variant.Materials, 1 );
 		candidates.Add( variant );
 		variantCount++;
+		if ( canShare ) model.SharedDraws[key] = variant.Mesh;
 
 		// States that change nothing draw the model's own mesh, and go with it
 		if ( variant.Mesh == mesh ) return mesh;
@@ -270,6 +281,7 @@ internal sealed partial class WorldRender
 		{
 			case CachedVariant variant:
 				held.Remove( variant.Mesh );
+				variant.Model.SharedDraws.Clear();
 				var candidates = variant.Model.Variants[variant.Hash];
 				candidates.Remove( variant );
 				if ( candidates.Count == 0 ) variant.Model.Variants.Remove( variant.Hash );
@@ -300,6 +312,7 @@ internal sealed partial class WorldRender
 				}
 
 				model.Variants.Clear();
+				model.SharedDraws.Clear();
 				break;
 		}
 	}
@@ -366,48 +379,49 @@ internal sealed partial class WorldRender
 	readonly Dictionary<SceneObject, int> pendingTextures = new();
 	readonly List<string> readyTextures = new();
 
-	/// <summary>
-	/// A texture an object draws with; on Borealis.Gpu loading asynchronously, null while it loads, and the object is applied
-	/// with <paramref name="change"/> again once it's read. Held by the world (<see cref="WorldRender.WorldTexture"/>), not
-	/// kept for good: an envmap of the sky's cube kept the sky after its map was unloaded.
-	/// </summary>
-	GpuTexture TextureFor( Texture texture, SceneObject sceneObject, SceneObjectChange change )
+	/// <summary>A texture held by one of an object's slots; optionally loaded on a worker before applying it again.</summary>
+	GpuTexture TextureFor( Texture texture, SceneObject owner, int slot, SceneObjectChange change, bool allowAsync = true )
 	{
-		if ( MirrorContent.Gpu is not { AsyncModels: true } gpu || texture is null ) return MirrorContent.Texture( texture );
+		if ( MirrorContent.Gpu is not { } gpu ) return null;
+		bool loadAsync = allowAsync && gpu.AsyncModels;
+		if ( texture is { MadeAtRunTime: false, IsRenderTarget: false } && texture.ResourcePath is { Length: > 0 } path )
+			return FileTextureFor( gpu, path, owner, slot, change, loadAsync );
 
-		// A texture made at run time (a mount's probe atlases) has its name for a path, with no file behind it
-		if ( texture.MadeAtRunTime ) return MirrorContent.Texture( texture );
-
-		// A material's texture (the sky's cube an envmap reflects): the material's files read on a worker first, then as
-		// before. Made where asked, a map's sky loaded again after it was let go took ~380 ms of the frame the map loaded in
-		if ( string.IsNullOrEmpty( texture.ResourcePath ) )
+		lock ( heldTextures ) SetTextureSlot( owner, slot, null );
+		if ( loadAsync && texture is not null && Sandbox.Texture.MaterialOrigins.TryGetValue( texture, out var origin ) &&
+			origin is Sandbox.Texture.MaterialOrigin o && !gpu.MaterialRead( o.Material ) )
 		{
-			if ( Sandbox.Texture.MaterialOrigins.TryGetValue( texture, out var origin ) && origin is Sandbox.Texture.MaterialOrigin o && !gpu.MaterialRead( o.Material ) )
-			{
-				WaitForTexture( o.Material, sceneObject, change );
-				return null;
-			}
-
-			return MirrorContent.Texture( texture );
+			WaitForTexture( o.Material, owner, change );
+			return null;
 		}
+		return MirrorContent.Texture( texture );
+	}
 
-		var path = texture.ResourcePath;
+	GpuTexture FileTextureFor( Borealis.Backend.BackendDevice gpu, string path, SceneObject owner, int slot, SceneObjectChange change, bool allowAsync )
+	{
 		lock ( heldTextures )
 		{
-			if ( heldTextures.Contains( path ) ) return gpu.HeldTexture( path );
-		}
+			GpuTexture loaded;
+			if ( heldTextures.TryGetValue( path, out var existing ) )
+			{
+				loaded = gpu.HeldTexture( path );
+				if ( owner is null )
+				{
+					existing.UsedFrame = Application.FrameCount;
+					heldTextures[path] = existing;
+				}
+			}
+			else
+			{
+				bool pending = false;
+				loaded = allowAsync ? gpu.LoadTextureAsync( path, out pending, hold: true ) : gpu.HoldTexture( path );
+				if ( pending ) WaitForTexture( path, owner, change );
+				if ( loaded is not null ) heldTextures.Add( path, new HeldTexture { UsedFrame = Application.FrameCount } );
+			}
 
-		var loaded = gpu.LoadTextureAsync( path, out var pending, hold: true );
-		if ( pending )
-		{
-			WaitForTexture( path, sceneObject, change );
+			SetTextureSlot( owner, slot, loaded is not null ? path : null );
+			return loaded;
 		}
-		else if ( loaded is not null )
-		{
-			lock ( heldTextures ) heldTextures.Add( path );
-		}
-
-		return loaded;
 	}
 
 	// An object written again with the change once the file at the path (a texture's, or a material's) has been read
@@ -474,6 +488,45 @@ internal sealed partial class WorldRender
 
 		remake.Clear();
 		loaded.Clear();
+	}
+
+	HashSet<Material> changedMaterials = new( ReferenceEqualityComparer.Instance );
+	HashSet<Material> applyingMaterials = new( ReferenceEqualityComparer.Instance );
+
+	void OnMaterialReplaced( Material material )
+	{
+		lock ( gate ) changedMaterials.Add( material );
+		RenderSync.MarkPending( this );
+	}
+
+	void CheckChangedMaterials()
+	{
+		lock ( gate )
+		{
+			if ( changedMaterials.Count == 0 ) return;
+			(changedMaterials, applyingMaterials) = (applyingMaterials, changedMaterials);
+			skiesChanged = true;
+		}
+
+		foreach ( var model in models.Values ) model.SharedDraws.Clear();
+		// A first edit or shader replacement can make a new GPU material. Rebuild the affected variants before drawing.
+		lock ( source.InternalSceneObjects )
+		{
+			foreach ( var obj in source.InternalSceneObjects )
+			{
+				if ( !obj.ResolvesDraws || obj.RenderObject is not (MeshObject or InstancedMeshObject) ) continue;
+				obj.GetDraws( objectDraws );
+				foreach ( var draw in objectDraws )
+				{
+					if ( !applyingMaterials.Contains( draw.Material ) ) continue;
+					Later( obj, SceneObjectChange.Material );
+					break;
+				}
+			}
+		}
+
+		objectDraws.Clear();
+		applyingMaterials.Clear();
 	}
 
 	/// <summary>

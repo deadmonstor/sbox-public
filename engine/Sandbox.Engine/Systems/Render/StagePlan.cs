@@ -17,8 +17,8 @@ internal enum StageInputs : byte
 
 	/// <summary>
 	/// The frame's depth bound with one sample: draws that test or write it, depth grabs, <see cref="RenderValue.DepthTarget"/>.
-	/// A multisampled frame resolves it for this (<c>BorealisGpuFrame.ResolvedDepth</c>). <c>Depth::Get</c> reads the view's
-	/// depth chain instead, which every frame has.
+	/// A multisampled frame resolves it for this (<c>BorealisGpuFrame.ResolvedDepth</c>). Shader sampling through
+	/// <c>Depth::Get</c> reads the view's depth chain instead.
 	/// </summary>
 	Depth = 2,
 
@@ -35,8 +35,14 @@ internal enum StageInputs : byte
 	/// </summary>
 	SunShadows = 16,
 
+	/// <summary>The bloom prefilter's quarter-resolution emissive object input.</summary>
+	BloomObjects = 32,
+
+	/// <summary>A shader or opaque hook may sample pipeline textures, including the scene depth chain.</summary>
+	Shading = 64,
+
 	/// <summary>What something that can't be told may read: as before inputs were planned.</summary>
-	Unknown = Color | Depth | Normals,
+	Unknown = Color | Depth | Normals | Shading,
 }
 
 /// <summary>Which part of a view's rendering a <see cref="StagePlan"/> step draws in.</summary>

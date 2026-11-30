@@ -629,14 +629,15 @@ internal sealed partial class BorealisGpuRenderBackend
 
 	/// <summary>The fewest instances worth culling: a draw of fewer draws them all.</summary>
 	const int MinCulledInstances = 64;
+	const int CullInstancesPerGroup = 128;
 
 	ShaderAttributes cullAttributes;
 
 	/// <summary>
 	/// Draw <paramref name="count"/> instances of a model, their transforms in <paramref name="transforms"/> from entry
-	/// <paramref name="first"/>, without those outside <paramref name="view"/>'s sides: one group of
-	/// <c>borealis_instance_cull_cs</c> writes the instances whose transformed bounds it sees after one another, in order, and
-	/// each draw's instance count into indirect arguments, and every draw of the model reads them. The same pixels: an
+	/// <paramref name="first"/>, without those outside <paramref name="view"/>'s sides. The compute pass keeps the instances
+	/// in order, and writes the resulting count into the indirect arguments. Large draws scan group counts before scattering.
+	/// Every draw of the model reads the same kept instances. The same pixels: an
 	/// instance outside a side draws none (whether the view clips or clamps depth, which the near and far planes would care
 	/// about), and the kept ones draw in their order. False, drawing nothing, where it doesn't cull: too few instances, a draw
 	/// that isn't indexed, or one whose shader reads its instance's index, which leaving instances out would change.
@@ -685,6 +686,11 @@ internal sealed partial class BorealisGpuRenderBackend
 		cull.Set( "CullCount", count );
 		cull.Set( "CullKeptFirst", keptFirst );
 		cull.Set( "CullArgumentsOffset", arguments.Offset );
+		var groups = (count + CullInstancesPerGroup - 1) / CullInstancesPerGroup;
+		var scratch = groups > 1 ? list.AllocateUpload( checked((count + groups) * sizeof( uint )), 16 ) : arguments;
+		cull.Set( "CullScratch", scratch.Buffer );
+		cull.Set( "CullScratchOffset", (uint)scratch.Offset );
+		cull.Set( "CullBlockCount", (uint)groups );
 		cull.Set( "CullCommands", commands );
 		cull.Set( "CullBoundsCenter", bounds.Center.x, bounds.Center.y, bounds.Center.z );
 		var extents = bounds.Size * 0.5f;
@@ -696,7 +702,18 @@ internal sealed partial class BorealisGpuRenderBackend
 		}
 
 		drawer.Material = null;
-		if ( !context.Dispatch( Shader( "shaders/borealis_instance_cull_cs.shader" ), cull, 1, 1, 1 ) ) return false;
+		var cullShader = Shader( "shaders/borealis_instance_cull_cs.shader" );
+		cull.SetCombo( "D_CULL_PASS", 0 );
+		if ( !context.Dispatch( cullShader, cull, count, 1, 1 ) ) return false;
+		if ( groups > 1 )
+		{
+			list.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite );
+			cull.SetCombo( "D_CULL_PASS", 1 );
+			if ( !context.Dispatch( cullShader, cull, 1, 1, 1 ) ) return false;
+			list.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.ComputeShader, MemoryAccess.ShaderRead );
+			cull.SetCombo( "D_CULL_PASS", 2 );
+			if ( !context.Dispatch( cullShader, cull, count, 1, 1 ) ) return false;
+		}
 
 		// Only the draws that read what it wrote wait for it, not the work before it
 		list.Barrier( PipelineStage.ComputeShader, MemoryAccess.ShaderWrite, PipelineStage.DrawIndirect | PipelineStage.VertexShader, MemoryAccess.IndirectRead | MemoryAccess.ShaderRead );

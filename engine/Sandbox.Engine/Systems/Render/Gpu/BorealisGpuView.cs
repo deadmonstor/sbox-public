@@ -60,19 +60,28 @@ internal sealed class BorealisGpuView : Graphics.IFrameView, IDisposable
 	/// <summary>The camera, as the view's frustum: set it up with <see cref="SetCamera(SceneCamera, Vector2)"/>.</summary>
 	public CFrustum Frustum { get; } = CFrustum.Create();
 
+	Borealis.RenderView resolvedCamera;
+
+	internal Sandbox.Frustum? ResolvedFrustum => resolvedCamera is not { } camera ? null
+		: (camera.Jitter == Vector2.Zero ? camera.Frustum : Borealis.Culling.ViewFrustum.FromReverseZ( camera.UnjitteredWorldToProjection )).ToFrustum();
+
 	/// <summary>Point the frustum where a camera is, as <c>CCameraRenderer</c> sets up its view's.</summary>
 	public void SetCamera( SceneCamera camera, Vector2 size )
 	{
+		resolvedCamera = null;
 		var aspect = size.y > 0 ? size.x / size.y : 1;
 		if ( camera.Ortho ) Frustum.InitOrthoCamera( camera.Position, camera.Rotation.Angles(), camera.ZNear, camera.ZFar, camera.OrthoHeight * aspect, camera.OrthoHeight );
 		else Frustum.InitCamera( camera.Position, camera.Rotation.Angles(), camera.ZNear, camera.ZFar, camera.FieldOfView, aspect );
 	}
 
-	/// <summary>Set the camera from a position, rotation and projection, for a view that isn't a scene camera's.</summary>
-	public void SetCamera( Vector3 position, Rotation rotation, float fieldOfView, float zNear, float zFar, float aspect, bool orthographic, Vector2 orthoSize )
+	/// <summary>Use the scene's projection for frustum queries, keeping native camera metadata for the other queries.</summary>
+	public void SetCamera( Borealis.RenderView camera )
 	{
-		if ( orthographic ) Frustum.InitOrthoCamera( position, rotation.Angles(), zNear, zFar, orthoSize.x, orthoSize.y );
-		else Frustum.InitCamera( position, rotation.Angles(), zNear, zFar, fieldOfView, aspect );
+		resolvedCamera = camera;
+		var viewport = camera.Viewport;
+		var aspect = viewport.Height > 0 ? viewport.Width / viewport.Height : 1;
+		if ( camera.Orthographic ) Frustum.InitOrthoCamera( camera.Position, camera.Rotation.Angles(), camera.ZNear, camera.ZFar, camera.OrthoSize.x, camera.OrthoSize.y );
+		else Frustum.InitCamera( camera.Position, camera.Rotation.Angles(), camera.ZNear, camera.ZFar, camera.FieldOfView, aspect );
 	}
 
 	/// <summary>Bind the frame's targets and its viewport, as a stage starts.</summary>
@@ -118,6 +127,9 @@ internal sealed class BorealisGpuView : Graphics.IFrameView, IDisposable
 
 	/// <summary>Which face of a cube capture the frame is (a capture camera's stages run on each face), or -1.</summary>
 	public int CubeFace = -1;
+
+	internal bool PrepassDepthAvailable = true;
+	internal Borealis.IdsViewResult? VisibilityIdsResult;
 
 	Texture Graphics.IFrameView.ColorTexture => Target?.ColorTarget;
 	Texture Graphics.IFrameView.DepthTexture => Target?.DepthTarget;

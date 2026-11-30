@@ -83,22 +83,20 @@ public abstract class Renderer : Component, SceneObjectCallbacks
 		}
 	}
 
-	void SceneObjectCallbacks.OnBeforeObjectRender()
-	{
-		ExecuteBefore?.ExecuteOnRenderThread();
-	}
-
-	void SceneObjectCallbacks.OnAfterObjectRender()
-	{
-		ExecuteAfter?.ExecuteOnRenderThread();
-	}
-
 	void UpdateSceneObjectFlags()
 	{
 		if ( !_sceneObject.IsValid() ) return;
 
-		_sceneObject.Flags.WantsExecuteBefore = ExecuteBefore != null;
-		_sceneObject.Flags.WantsExecuteAfter = ExecuteAfter != null;
+		var flags = _sceneObject.Flags;
+		if ( flags.WantsExecuteBefore == (ExecuteBefore is not null) && flags.WantsExecuteAfter == (ExecuteAfter is not null) )
+		{
+			// Changing the selected list must publish even when the two presence bits are unchanged.
+			_sceneObject.NotifyChanged( Rendering.SceneObjectChange.Flags );
+			return;
+		}
+
+		flags.WantsExecuteBefore = ExecuteBefore is not null;
+		flags.WantsExecuteAfter = ExecuteAfter is not null;
 	}
 
 	/// <summary>

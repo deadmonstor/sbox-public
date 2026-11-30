@@ -111,7 +111,7 @@ internal sealed partial class BorealisGpuRenderBackend
 	/// </summary>
 	void Write( TextureHandle handle, in TextureInfo info, byte[] data, bool everyMip )
 	{
-		var target = UploadList();
+		var target = TextureTransfer( handle );
 		target.Barrier( TextureBarrier.Transition( handle, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
 
 		var layers = ArrayLayersOf( info );
@@ -122,7 +122,7 @@ internal sealed partial class BorealisGpuRenderBackend
 			var slice = (int)(MipBytes( info, mip ) / layers);
 			for ( int layer = 0; layer < layers; layer++, position += slice )
 			{
-				target.UpdateTexture( handle, data.AsSpan( position, slice ), mip, layer, width, height );
+				target.Update( data.AsSpan( position, slice ), mip, layer, width, height );
 			}
 		}
 
@@ -132,8 +132,8 @@ internal sealed partial class BorealisGpuRenderBackend
 		}
 		else
 		{
-			target.Barrier( MipBarrier( handle, 0, ImageLayout.CopyDestination, ImageLayout.ShaderRead ) );
-			FillMips( target, handle, info, ImageLayout.CopyDestination );
+			target.Barrier( MipBarrier( 0, ImageLayout.CopyDestination, ImageLayout.ShaderRead ) );
+			FillMips( target, info, ImageLayout.CopyDestination );
 		}
 
 		Track( handle, ImageLayout.ShaderRead );

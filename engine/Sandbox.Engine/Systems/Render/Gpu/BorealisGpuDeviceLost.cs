@@ -40,7 +40,12 @@ internal static class BorealisGpuDeviceLost
 		// whole report a line at a time so a long one isn't cut. The crash reporter gets it as one breadcrumb with native's
 		// tags and fingerprint, and a report is sent and flushed before the exit below
 		GpuCrashReport report = null;
-		try { report = device.ReportLoss( BorealisGpuCrashReports.ShaderSource ); }
+		try
+		{
+			report = device.ReportLoss( BorealisGpuCrashReports.ShaderSource );
+			if ( !device.LossReported && device.CrashReporter is not null )
+				report = device.ReportLoss( BorealisGpuCrashReports.ShaderSource );
+		}
 		catch ( Exception e ) { Log.Error( e, "Couldn't build the GPU crash report" ); }
 
 		if ( report is not null )

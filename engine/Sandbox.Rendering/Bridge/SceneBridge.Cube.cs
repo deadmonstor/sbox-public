@@ -1,4 +1,5 @@
 using Borealis.Backend;
+using Vk = Borealis.Gpu;
 
 namespace Sandbox.Rendering.Bridge;
 
@@ -21,6 +22,9 @@ internal sealed partial class SceneBridge
 
 	/// <summary>The face target, copy and filter of captures of each size.</summary>
 	readonly Dictionary<int, CubeCapture> cubeCaptures = new();
+	readonly Dictionary<int, CubeCapture> immediateCubeCaptures = new();
+
+	internal bool CanEnqueueCapture => spreadCameras.Count != 0 || Array.IndexOf( spreadCameraPool, null ) >= 0;
 
 	/// <summary>
 	/// A cube capture (an envmap probe) on the Borealis.Gpu device, as native's six face views
@@ -34,27 +38,38 @@ internal sealed partial class SceneBridge
 	/// </summary>
 	public void RenderToCube( SceneCamera camera, Texture cube, in ViewSetup setup, CubemapRendering.GGXFilterType? filter = null )
 	{
-		if ( cube is null || Gpu is null || MirrorContent.Gpu is not { } device ) return;
+		if ( cube is null || Gpu is null || MirrorContent.Gpu is not { } device || !camera.World.IsValid() )
+		{
+			setup.CubeCaptured?.Invoke( false );
+			return;
+		}
 
 		var hooked = camera.OnRenderStageHook is not null;
-		if ( !camera.World.IsValid() ) return;
 		if ( cube.Depth != 6 ) throw new Exception( "Expected a texture with 6 depth slices for RenderToCubeTexture" );
 
 		var size = cube.Width;
-		if ( size <= 0 || MirrorContent.CaptureCube( cube ) is not { } target ) return;
+		if ( size <= 0 || MirrorContent.CaptureCube( cube ) is not { } target )
+		{
+			setup.CubeCaptured?.Invoke( false );
+			return;
+		}
 
 		// Captures run first in the engine's frame: its device frame starts before the faces record, not inside one
 		Gpu.FollowFrame();
 
-		// Captures spread over frames are finished first, their faces waiting in the targets this one would draw into, unless
-		// this one is spread too: it then waits its turn behind them
 		var spreads = SpreadCaptureMs >= 0 && !hooked;
-		if ( !spreads || spreadCameras.Count == 0 && SpreadCameraMade() is null ) ContinueSpreadCapture( double.MaxValue );
+		if ( spreads && spreadCameras.Count == 0 && SpreadCameraMade() is null )
+		{
+			setup.CubeCaptured?.Invoke( false );
+			return;
+		}
 
 		camera.OnPreRender( new Vector2( size, size ) );
 		var view = setup;
 
-		if ( !cubeCaptures.TryGetValue( size, out var capture ) ) cubeCaptures[size] = capture = new CubeCapture( device, size );
+		// An explicit immediate capture must not consume or overwrite the face targets of scheduled work.
+		var captures = !spreads && CaptureSpread ? immediateCubeCaptures : cubeCaptures;
+		if ( !captures.TryGetValue( size, out var capture ) ) captures[size] = new CubeCapture( device, size );
 		var quality = capture.CanFilter ? (int?)filter : null;
 
 		// The envmap scheduler's: faces while its time lasts, the rest in later frames, the cube keeping its last capture meanwhile.
@@ -71,15 +86,15 @@ internal sealed partial class SceneBridge
 			copy.World = camera.World;
 			copy.ExcludeTags.SetFrom( camera.ExcludeTags );
 			queuedSpreads.Enqueue( new SpreadCapture( copy, target, capture, view, quality, size, QuickCapture ) );
-			if ( !FacesInDrawing ) ContinueSpreadCapture( SpreadCaptureMs );
 			return;
 		}
 
 		// While a loaded scene waits behind its screen for these (BorealisGpuRenderBackend.Revealing), captures run back to back:
 		// their faces record on workers, as spread faces do once the screen has gone
 		var parallel = !hooked && BorealisGpuRenderBackend.Revealing is not null;
-		capture.Render( target, ( i, faceTarget ) => RenderCaptureFace( device, camera, view, size, i, faceTarget, parallel ), quality,
+		capture.Render( target, ( i, faceTarget ) => RenderCaptureFace( device, camera, view, size, i, faceTarget, target, parallel ), quality,
 			hooked ? ( i, faceTarget ) => RunCaptureFaceStages( camera, i, faceTarget ) : null );
+		setup.CubeCaptured?.Invoke( true );
 	}
 
 	// The engine's drawing on a capture face, for a camera's stages (RunCaptureFaceStages)
@@ -105,7 +120,7 @@ internal sealed partial class SceneBridge
 		view.PostProcessEnabled = false;
 		view.LayerType = SceneLayerType.Translucent;
 		view.RenderSceneObject = null;
-		view.SetCamera( face.Position, face.Rotation, face.FieldOfView, face.ZNear, face.ZFar, 1, face.Orthographic, face.OrthoSize );
+		view.SetCamera( face );
 		view.CubeFace = i;
 		// The face's plan: only AfterTransparent runs on a cube face
 		var plan = frame.Plan ??= new StagePlan();
@@ -241,6 +256,51 @@ internal sealed partial class SceneBridge
 
 	bool warnedDrawnCapture;
 
+	const int CaptureTimingSlots = 8;
+	Vk.TimestampQueries captureTimings;
+	readonly (Vk.SyncPoint Point, int Work)[] timedWork = new (Vk.SyncPoint, int)[CaptureTimingSlots];
+	int captureTimingCursor;
+	double gpuFaceMs, gpuFilterMs, filterMs;
+	ulong captureBudgetFrame = ulong.MaxValue;
+	double predictedGpuSpent;
+	bool spentProgressAllowance;
+
+	int BeginCaptureTiming()
+	{
+		if ( MirrorContent.Gpu?.Gpu is not { } device ) return -1;
+		int bits = device.TimestampValidBits( Vk.QueueType.Graphics );
+		if ( bits <= 0 ) return -1;
+		ulong mask = ulong.MaxValue >> (64 - bits);
+		captureTimings ??= device.CreateTimestamps( CaptureTimingSlots * 2 );
+		Span<ulong> ticks = stackalloc ulong[2];
+		for ( int i = 0; i < CaptureTimingSlots; i++ )
+		{
+			var (point, work) = timedWork[i];
+			if ( !point.IsValid || !device.IsComplete( point ) || !captureTimings.TryRead( i * 2, ticks ) ) continue;
+			var ms = ((ticks[1] - ticks[0]) & mask) * (double)device.Capabilities.TimestampPeriod / 1_000_000d;
+			if ( work < 0 ) gpuFilterMs = gpuFilterMs == 0 ? ms : gpuFilterMs + (ms - gpuFilterMs) * 0.2;
+			else if ( work > 0 ) gpuFaceMs = gpuFaceMs == 0 ? ms / work : gpuFaceMs + (ms / work - gpuFaceMs) * 0.2;
+			timedWork[i] = default;
+		}
+
+		int slot = captureTimingCursor;
+		if ( timedWork[slot].Point.IsValid ) return -1;
+		captureTimingCursor = (slot + 1) % CaptureTimingSlots;
+		var list = device.BeginCommandList( Vk.QueueType.Graphics, "Envmap timing start" );
+		list.ResetTimestamps( captureTimings, slot * 2, 2 );
+		list.WriteTimestamp( captureTimings, slot * 2 );
+		device.SubmitLater( list );
+		return slot;
+	}
+
+	void EndCaptureTiming( int slot, int work )
+	{
+		if ( slot < 0 || MirrorContent.Gpu?.Gpu is not { } device ) return;
+		var list = device.BeginCommandList( Vk.QueueType.Graphics, "Envmap timing end" );
+		list.WriteTimestamp( captureTimings, slot * 2 + 1 );
+		timedWork[slot] = (device.SubmitLater( list ), work);
+	}
+
 	/// <summary>
 	/// Render the spread captures' next faces for up to <paramref name="ms"/> milliseconds (at least one), in the order they
 	/// started; once one has all six, copy them into its cube and filter it, and go on to the next while time is left. Its
@@ -249,14 +309,22 @@ internal sealed partial class SceneBridge
 	internal double ContinueSpreadCapture( double ms )
 	{
 		if ( !CaptureSpread || MirrorContent.Gpu is null ) return 0;
+		if ( ms <= 0 ) return 0;
+		var frame = Application.FrameCount;
+		if ( captureBudgetFrame != frame )
+		{
+			captureBudgetFrame = frame;
+			predictedGpuSpent = 0;
+			spentProgressAllowance = false;
+		}
+		if ( spentProgressAllowance && predictedGpuSpent >= ms ) return 0;
 
 		var start = System.Diagnostics.Stopwatch.GetTimestamp();
 		Gpu?.FollowFrame();
 		renderSpreadFace ??= RenderSpreadFace;
-		var rendered = false;
 		try
 		{
-			ContinueSpreadCaptures( start, ms, ref rendered );
+			ContinueSpreadCaptures( start, ms );
 		}
 		finally
 		{
@@ -284,53 +352,93 @@ internal sealed partial class SceneBridge
 		face?.FinishLeft();
 	}
 
-	void ContinueSpreadCaptures( long start, double ms, ref bool rendered )
+	void ContinueSpreadCaptures( long start, double ms )
 	{
 		while ( spread is not null || queuedSpreads.TryDequeue( out spread ) )
 		{
 			var s = spread;
-			if ( !s.Target.IsValid || s.Camera.World is null )
+			if ( !s.Target.IsValid || !s.Camera.World.IsValid() )
 			{
 				EndSpreadCapture();
 				continue;
 			}
 
-			// At least one face whatever the time, then faces while one more fits, as long as the recent ones took
-			if ( rendered && System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds + FaceMs > ms ) break;
+			// Grant minimum progress once per app frame, including when several scenes call the scheduler.
+			var nextCpu = s.Next < 6 ? FaceMs : filterMs;
+			var nextGpu = s.Next < 6 ? gpuFaceMs : gpuFilterMs;
+			if ( spentProgressAllowance && (System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds + nextCpu > ms || predictedGpuSpent + nextGpu > ms) ) break;
 			s.Camera.OnPreRender( new Vector2( s.Size, s.Size ) );
+			int timing = s.Next < 6 ? BeginCaptureTiming() : -1;
+			int initialFace = s.Next;
 			while ( s.Next < 6 )
 			{
 				var faceStart = System.Diagnostics.Stopwatch.GetTimestamp();
 				s.Capture.RenderFace( s.Next, renderSpreadFace );
 				s.Next++;
-				rendered = true;
+				spentProgressAllowance = true;
+				predictedGpuSpent += gpuFaceMs;
 				FaceMs += (System.Diagnostics.Stopwatch.GetElapsedTime( faceStart ).TotalMilliseconds - FaceMs) * 0.1;
-				if ( System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds + FaceMs > ms ) break;
+				if ( System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds + FaceMs > ms || predictedGpuSpent + gpuFaceMs > ms ) break;
 			}
+			if ( timing >= 0 ) FinishLeftFace();
+			EndCaptureTiming( timing, s.Next - initialFace );
 
 			if ( s.Next < 6 ) break;
+			// Save an expensive filter for the next frame when the face consumed this frame's slack.
+			if ( initialFace != 6 && (System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds + filterMs > ms || predictedGpuSpent + gpuFilterMs > ms) ) break;
 			FinishLeftFace();
+			var filterStart = System.Diagnostics.Stopwatch.GetTimestamp();
+			var filterTiming = BeginCaptureTiming();
 			s.Capture.FinishFaces( s.Target, s.Filter );
-			EndSpreadCapture();
+			EndCaptureTiming( filterTiming, -1 );
+			var cost = System.Diagnostics.Stopwatch.GetElapsedTime( filterStart ).TotalMilliseconds;
+			filterMs = filterMs == 0 ? cost : filterMs + (cost - filterMs) * 0.2;
+			predictedGpuSpent += gpuFilterMs;
+			spentProgressAllowance = true;
+			EndSpreadCapture( complete: true );
 		}
 	}
 
 	void RenderSpreadFace( int i, ViewTarget faceTarget )
 	{
 		var s = spread;
-		RenderCaptureFace( MirrorContent.Gpu, s.Camera, s.View, s.Size, i, faceTarget, parallel: FacesInDrawing, quick: s.Quick );
+		RenderCaptureFace( MirrorContent.Gpu, s.Camera, s.View, s.Size, i, faceTarget, s.Target, parallel: FacesInDrawing, quick: s.Quick );
 	}
 
 	// The spread capture is done: its camera keeps no world alive meanwhile, and waits for the next
-	void EndSpreadCapture()
+	void EndSpreadCapture( bool complete = false )
 	{
 		spread.Camera.World = null;
 		spreadCameras.Push( spread.Camera );
+		var completion = spread.View.CubeCaptured;
 		spread = null;
+		completion?.Invoke( complete );
+	}
+
+	void CancelCaptures( SceneWorld world )
+	{
+		if ( captureWorld == world )
+		{
+			FinishLeftFace();
+			FreeCaptureFaces( null );
+		}
+
+		if ( spread?.Camera.World == world ) EndSpreadCapture();
+		for ( int i = queuedSpreads.Count; i > 0; i-- )
+		{
+			var capture = queuedSpreads.Dequeue();
+			if ( capture.Camera.World != world ) queuedSpreads.Enqueue( capture );
+			else
+			{
+				capture.Camera.World = null;
+				spreadCameras.Push( capture.Camera );
+				capture.View.CubeCaptured?.Invoke( false );
+			}
+		}
 	}
 
 	/// <summary>One face of a capture: the camera's view turned to it, 90 degrees, no UI, into <paramref name="faceTarget"/>.</summary>
-	void RenderCaptureFace( BackendDevice device, SceneCamera camera, ViewSetup view, int size, int i, ViewTarget faceTarget, bool parallel = false, bool quick = false )
+	void RenderCaptureFace( BackendDevice device, SceneCamera camera, ViewSetup view, int size, int i, ViewTarget faceTarget, GpuTexture destination, bool parallel = false, bool quick = false )
 	{
 		var face = view;
 		face.Transform = new Transform( camera.Position, camera.Rotation * SceneCamera.CubeRotations[i] );
@@ -367,6 +475,7 @@ internal sealed partial class SceneBridge
 			(render, prepared) = Prepare( camera, face, new Vector2( size, size ), state );
 		prepared.View.Capture = true;
 		prepared.View.HostCubeFace = i;
+		prepared.View.RefractionHistoryKey = destination;
 		prepared.View.ToneMapScalar = 1;
 		if ( quick ) prepared.View.SizeCullThreshold = QuickSizeCull;
 		prepared.System.Shadows = !quick;
@@ -424,6 +533,8 @@ internal sealed partial class SceneBridge
 		FreeCaptureFaces( null );
 		foreach ( var (_, capture) in cubeCaptures ) capture.Dispose();
 		cubeCaptures.Clear();
+		foreach ( var (_, capture) in immediateCubeCaptures ) capture.Dispose();
+		immediateCubeCaptures.Clear();
 		FreeCaptureStages();
 	}
 
@@ -448,6 +559,10 @@ internal sealed partial class SceneBridge
 		FreeCaptureFaces( null );
 		foreach ( var (_, capture) in cubeCaptures ) capture.Dispose();
 		cubeCaptures.Clear();
+		foreach ( var (_, capture) in immediateCubeCaptures ) capture.Dispose();
+		immediateCubeCaptures.Clear();
+		captureTimings?.Dispose();
+		captureTimings = null;
 		FreeCaptureStages();
 	}
 }

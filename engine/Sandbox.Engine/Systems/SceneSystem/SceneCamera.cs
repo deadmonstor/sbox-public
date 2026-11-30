@@ -128,7 +128,8 @@ public sealed partial class SceneCamera : IDisposable, IManagedCamera, Rendering
 	/// nothing would draw there (and what running it leaves done is done). A stage hook set without this one always runs.
 	/// For the stages drawn inside the scene's frame, whose hook is all that runs there.
 	/// </summary>
-	internal bool TrySkipStage( Rendering.Stage stage ) => OnRenderStageHook is null || (TrySkipStageHook?.Invoke( this, stage ) ?? false);
+	internal bool TrySkipStage( Rendering.Stage stage )
+		=> OnRenderStageHook is null || (!SharedStageHook && (TrySkipStageHook?.Invoke( this, stage ) ?? false));
 
 	/// <summary>Whether the camera component's stage hook may draw at a stage (no side effects).</summary>
 	internal Func<SceneCamera, Rendering.Stage, Rendering.StagePlan, bool> MayDrawAtHook;
@@ -282,6 +283,9 @@ public sealed partial class SceneCamera : IDisposable, IManagedCamera, Rendering
 
 	internal FogSetup? ResolveFogForSkybox( in ViewSetup setup, SceneSkybox3D skybox )
 		=> CanInheritFog( setup ) ? skybox?.ResolveFog( this ) ?? Fog : setup.Fog;
+
+	internal FogSetup? ResolvePreparedSkyboxFog( in ViewSetup setup, FogSetup? fog )
+		=> CanInheritFog( setup ) ? fog ?? Fog : setup.Fog;
 
 	// ViewSetup.EnablePostprocessing controls fullscreen effects only. The camera's switch
 	// disables inherited camera fog, and explicit legacy captures keep their own fog settings.

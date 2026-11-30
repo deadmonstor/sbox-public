@@ -1,3 +1,5 @@
+using ObjectFlags = Sandbox.Rendering.SceneObjectFlags;
+
 namespace Sandbox;
 
 /// <summary>
@@ -21,6 +23,26 @@ public partial class SceneObject
 	// Per draw, whether its mesh instance has draw data of its own (CMeshInstance_Imp::SetAndOwnDrawDataOverride: an override
 	// or a material group set on it), whose flags native works out from its materials. Others share the model's mesh's
 	bool[] _ownDrawData;
+	// -1 is the default, -2 is a sequence of overrides not represented by a single reusable group.
+	int _drawGroup = -1;
+	int _lastDrawGroup = -1;
+	int _drawDataRevision;
+
+	internal bool TryGetSharedDrawKey( out (ulong Body, int Group, bool Lightmap) key )
+	{
+		if ( !ResolvesDraws || _drawGroup == -2 || _flagsWithOverrides || _overrideList is { Count: > 0 } || _indexOverrides is { Count: > 0 } )
+		{
+			key = default;
+			return false;
+		}
+		if ( _drawGroup >= 0 && Model?.Revision != _drawDataRevision )
+		{
+			key = default;
+			return false;
+		}
+		key = (MeshGroupMask, _drawGroup, Lightmap is not null);
+		return true;
+	}
 
 	/// <summary>Which draws have draw data of their own (their flags worked out from their material), for checks.</summary>
 	internal bool[] OwnDrawData => _ownDrawData;
@@ -52,6 +74,7 @@ public partial class SceneObject
 		ResolvesDraws = model is not null;
 		_drawMaterials = null;
 		_ownDrawData = null;
+		_drawGroup = _lastDrawGroup = -1;
 		_flagsWithOverrides = false;
 	}
 
@@ -65,6 +88,11 @@ public partial class SceneObject
 		public readonly record struct Draw( int Mesh, int DrawCall, int SceneObject, int Index, ulong MeshGroupMask, Material Material );
 
 		public Draw[] Draws;
+		public Material[] DefaultMaterials;
+		public readonly Dictionary<int, (Material[] Materials, bool[] Owned)> GroupMaterials = new();
+		public readonly Dictionary<(int Group, bool Lightmap), (ObjectFlags Material, bool Overlay)> MaterialFlags = new();
+		public int MaterialFlagsReload;
+		public readonly Dictionary<int, TranslucencyType> GroupTranslucency = new();
 
 		// The model's material groups (group 0 is its defaults), and each default material's index in them
 		public Material[][] Groups;
@@ -138,6 +166,7 @@ public partial class SceneObject
 			return new ModelDraws
 			{
 				Draws = draws.ToArray(),
+				DefaultMaterials = draws.Select( static d => d.Material ).ToArray(),
 				Groups = groups,
 				DefaultIndex = defaults,
 				Translucency = (int)translucency == -1 ? TranslucencyType.Opaque : translucency,
@@ -163,13 +192,17 @@ public partial class SceneObject
 		}
 	}
 
-	Material[] DrawMaterials( ModelDraws model )
+	Material[] DrawMaterials( ModelDraws model ) => _drawDataRevision == model.Revision && _drawMaterials is { } materials && materials.Length == model.Draws.Length ? materials : model.DefaultMaterials;
+
+	void MakeDrawDataOwned( ModelDraws model )
 	{
-		if ( _drawMaterials is { } materials && materials.Length == model.Draws.Length ) return materials;
-		_ownDrawData = new bool[model.Draws.Length];
-		_drawMaterials = new Material[model.Draws.Length];
-		for ( int i = 0; i < _drawMaterials.Length; i++ ) _drawMaterials[i] = model.Draws[i].Material;
-		return _drawMaterials;
+		if ( _drawDataRevision != model.Revision || _drawGroup != -2 || _drawMaterials?.Length != model.Draws.Length )
+		{
+			_drawMaterials = (Material[])DrawMaterials( model ).Clone();
+			_ownDrawData = _drawDataRevision == model.Revision && _ownDrawData is { Length: var length } && length == model.Draws.Length ? (bool[])_ownDrawData.Clone() : new bool[model.Draws.Length];
+			_drawDataRevision = model.Revision;
+		}
+		_drawGroup = _lastDrawGroup = -2;
 	}
 
 	/// <summary>The mesh-instance override (<c>SetMaterialOverrideForMeshInstances</c>): every draw's material, or the model's again for null.</summary>
@@ -177,6 +210,7 @@ public partial class SceneObject
 	{
 		if ( !ResolvesDraws || Model is not { } model ) return;
 		var draws = ModelDraws.For( model );
+		MakeDrawDataOwned( draws );
 		var materials = DrawMaterials( draws );
 		for ( int i = 0; i < materials.Length; i++ ) materials[i] = material ?? draws.Draws[i].Material;
 
@@ -197,7 +231,37 @@ public partial class SceneObject
 		if ( !ResolvesDraws ) return true;
 
 		var draws = ModelDraws.For( model );
-		var materials = DrawMaterials( draws );
+		if ( _drawDataRevision != draws.Revision ) StartResolvingDraws( model );
+		if ( group == _lastDrawGroup ) return false;
+
+		if ( _drawGroup == -1 )
+		{
+			lock ( draws.GroupMaterials )
+			{
+				if ( !draws.GroupMaterials.TryGetValue( group, out var cached ) )
+				{
+					var groupMaterials = (Material[])draws.DefaultMaterials.Clone();
+					var owned = new bool[groupMaterials.Length];
+					ApplyGroupDrawData( draws, group, groupMaterials, owned );
+					draws.GroupMaterials[group] = cached = (groupMaterials, owned);
+				}
+				(_drawMaterials, _ownDrawData) = cached;
+			}
+			_drawGroup = _lastDrawGroup = group;
+			_drawDataRevision = draws.Revision;
+		}
+		else
+		{
+			MakeDrawDataOwned( draws );
+			ApplyGroupDrawData( draws, group, _drawMaterials, _ownDrawData );
+			_lastDrawGroup = group;
+		}
+
+		FlagsRecomputed();
+		return true;
+	}
+	static void ApplyGroupDrawData( ModelDraws draws, int group, Material[] materials, bool[] owned )
+	{
 
 		// Mesh instance by mesh instance (a scene object of a mesh): one whose draws any replacement changes takes draw data of
 		// its own with every replacement in it
@@ -214,15 +278,12 @@ public partial class SceneObject
 				for ( int i = first; i < end; i++ )
 				{
 					if ( Replacement( draws, group, i ) is { } replacement ) materials[i] = replacement;
-					_ownDrawData[i] = true;
+					owned[i] = true;
 				}
 			}
 
 			first = end;
 		}
-
-		FlagsRecomputed();
-		return true;
 	}
 
 	/// <summary>A draw's material in a material group (<c>CModel::GetMaterialReplacementForGroup</c>), or null.</summary>
@@ -311,7 +372,7 @@ public partial class SceneObject
 			var flags = model.native.GetDrawCallFlags( draw.Mesh, draw.SceneObject, draw.Index );
 			var translucent = (flags & AlphaBlendedFlag) != 0;
 			var fastPath = (flags & ShadowFastPathFlag) != 0;
-			if ( _ownDrawData[i] && material is not null )
+			if ( _ownDrawData is { } owned && i < owned.Length && owned[i] && material is not null )
 			{
 				translucent = material.native.GetIntAttributeOrDefault( TranslucentName, 0 ) != 0;
 				var alphaTest = material.native.GetIntAttributeOrDefault( AlphaTestName, 0 ) != 0;

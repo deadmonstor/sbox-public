@@ -35,6 +35,7 @@ public partial class SceneObject : IHandle
 
 			// Managed only: Borealis reads them, and nothing native does
 			_attributes = RenderAttributes.CreateManaged();
+			_attributes.Managed.ClassificationChanged = OnAttributeClassificationChanged;
 
 			NotifyChanged( Rendering.SceneObjectChange.Attributes );
 			return _attributes;
@@ -274,11 +275,9 @@ public partial class SceneObject : IHandle
 		set
 		{
 			ThrowIfDeleted( "SetBounds" );
+			var wasExplicit = HasExplicitBounds;
 			var kept = _bounds;
-			SetKeptBounds( value );
-
-			// Copies set the box they already have every frame; the render object holds it, and follows a moved or reposed object itself
-			if ( _bounds == kept ) return;
+			if ( !SetExplicitBounds( value ) || wasExplicit && _bounds == kept ) return;
 
 			NotifyChanged( Rendering.SceneObjectChange.Bounds );
 		}
@@ -420,9 +419,8 @@ public partial class SceneObject : IHandle
 			if ( ResolvesDraws ) StartResolvingDraws( model );
 			FlagsAtModelChange( model );
 			ModelChangedBounds();
-			NotifyChanged( Rendering.SceneObjectChange.Model );
-
 			OnModelChanged();
+			NotifyChanged( Rendering.SceneObjectChange.Model );
 		}
 	}
 
@@ -476,7 +474,9 @@ public partial class SceneObject : IHandle
 		set
 		{
 			ThrowIfDeleted( "ResetMeshGroups" );
+			if ( _meshGroupMask == value ) return;
 			_meshGroupMask = value;
+			RigidBodygroupsChanged();
 			NotifyChanged( Rendering.SceneObjectChange.Material );
 		}
 	}
@@ -508,20 +508,11 @@ public partial class SceneObject : IHandle
 		if ( _materialOverride == material )
 			return;
 
-		_materialOverride = material;
-		NotifyChanged( Rendering.SceneObjectChange.Material );
-
-		if ( material != null && material.native.IsValid )
-		{
-			ThrowIfDeleted( "SetMaterialOverrideForMeshInstances" );
-			OverrideMeshInstances( material );
-			FlagsAtMaterialChange();
-			return;
-		}
-
 		ThrowIfDeleted( "SetMaterialOverrideForMeshInstances" );
-		OverrideMeshInstances( null );
+		_materialOverride = material;
+		OverrideMeshInstances( material is { native.IsValid: true } ? material : null );
 		FlagsAtMaterialChange();
+		NotifyChanged( Rendering.SceneObjectChange.Material );
 	}
 
 	/// <summary>
@@ -582,7 +573,8 @@ public partial class SceneObject : IHandle
 	public void SetMaterialGroup( string name )
 	{
 		ThrowIfDeleted( "SetMaterialGroup" );
-		if ( ApplyMaterialGroup( name ) ) FlagsAtMaterialChange();
+		if ( !ApplyMaterialGroup( name ) ) return;
+		FlagsAtMaterialChange();
 		NotifyChanged( Rendering.SceneObjectChange.Material );
 	}
 

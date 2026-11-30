@@ -72,6 +72,7 @@ public partial class SceneObject
 	static readonly uint OverlayWithoutDepthMatch = new StringToken( "OverlayWithoutDepth" ).Value;
 	static readonly uint ToolOverlayMatch = new StringToken( "ToolOverlay" ).Value;
 	static readonly uint ToolScreenOverlayMatch = new StringToken( "ToolScreenOverlay" ).Value;
+	static readonly uint ViewModelMatch = new StringToken( "viewmodel" ).Value;
 
 	/// <summary>
 	/// A layer match (<c>CSceneObject::m_nLayerMatchID</c>) as Borealis knows it; its features decide membership.
@@ -84,6 +85,7 @@ public partial class SceneObject
 		if ( match == OverlayWithoutDepthMatch ) return Borealis.LayerMatch.OverlayWithoutDepth;
 		if ( match == ToolOverlayMatch ) return Borealis.LayerMatch.ToolOverlay;
 		if ( match == ToolScreenOverlayMatch ) return Borealis.LayerMatch.ToolScreenOverlay;
+		if ( match == ViewModelMatch ) return Borealis.LayerMatch.ViewModel;
 		return Borealis.LayerMatch.Unsupported;
 	}
 
@@ -132,6 +134,7 @@ public partial class SceneObject
 			custom.IsStatic = flags.IsStatic;
 			WriteLayerFlags( custom, flags );
 			custom.LayerMatch = LayerMatchFor( LayerMatchToken );
+			custom.Overlay |= custom.LayerMatch == Borealis.LayerMatch.ViewModel;
 		}
 
 		custom.RenderOrder = RenderOrder;

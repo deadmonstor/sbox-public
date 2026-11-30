@@ -95,30 +95,37 @@ internal static class RenderSync
 	/// <summary>The type of the last custom object that kept a frame on the main thread, for the stats.</summary>
 	internal static string LastGameDrawn { get; private set; }
 
-	// Every world drawn on Borealis (WorldRender registers itself), and a copy walked at the sync point, kept
-	static readonly List<ISceneWorldRender> worlds = new();
-	static ISceneWorldRender[] walking = [];
+	// Only membership changes publish a new array. After the frame boundary, preparation touches only dirty worlds.
+	static readonly Lock worldGate = new();
+	static ISceneWorldRender[] worlds = [];
+	static HashSet<ISceneWorldRender> pending = new(), flushing = new();
 
-	/// <summary>A world drawn on Borealis came (its renderer was made): the sync point writes it from now on.</summary>
 	internal static void Register( ISceneWorldRender world )
 	{
-		lock ( worlds ) worlds.Add( world );
+		lock ( worldGate )
+		{
+			Volatile.Write( ref worlds, [.. worlds, world] );
+			pending.Add( world );
+		}
 	}
 
-	/// <summary>A world's renderer went.</summary>
 	internal static void Unregister( ISceneWorldRender world )
 	{
-		lock ( worlds ) worlds.Remove( world );
+		lock ( worldGate )
+		{
+			Volatile.Write( ref worlds, Array.FindAll( worlds, candidate => !ReferenceEquals( candidate, world ) ) );
+			pending.Remove( world );
+		}
+	}
+
+	internal static void MarkPending( ISceneWorldRender world )
+	{
+		if ( world is null || !DeferWrites ) return;
+		lock ( worldGate ) pending.Add( world );
 	}
 
 	/// <summary>Worlds the sync point writes, for the tests.</summary>
-	internal static int Worlds
-	{
-		get
-		{
-			lock ( worlds ) return worlds.Count;
-		}
-	}
+	internal static int Worlds => Volatile.Read( ref worlds ).Length;
 
 	// Whether changes wait for the sync point for a render thread switched on outside the game window, and what was set before
 	static bool deferringForRenderThread, deferredBefore, overlappingBefore;
@@ -168,23 +175,38 @@ internal static class RenderSync
 		using var timing = SyncTiming.Scope();
 		using var zone = global::Borealis.Zones.SyncPoint.Start();
 		Syncs++;
+		if ( Overlapping ) SceneRenderer.Current.RegisterWorldsForHandover();
 
-		int count;
-		lock ( worlds )
+		ISceneWorldRender[] snapshot;
+		lock ( worldGate )
 		{
-			count = worlds.Count;
-			if ( walking.Length < count ) walking = new ISceneWorldRender[Math.Max( count, walking.Length * 2 )];
-			worlds.CopyTo( walking );
+			snapshot = worlds;
+			pending.Clear();
 		}
+		foreach ( var world in snapshot ) world.Sync();
+	}
 
+	/// <summary>Finish changes made after the frame-wide sync, including a scene's prepare callbacks and editor extraction.</summary>
+	internal static void RunPending()
+	{
+		if ( !DeferWrites ) return;
+		ThreadSafe.AssertIsMainThread();
+		using var timing = SyncTiming.Scope();
+		using var zone = global::Borealis.Zones.SyncPoint.Start();
+		if ( Overlapping ) SceneRenderer.Current.RegisterWorldsForHandover();
+
+		lock ( worldGate ) (pending, flushing) = (flushing, pending);
+		// Game code can write either legacy public field directly. Check only those fields, not full lighting.
+		if ( Overlapping )
+			foreach ( var world in Volatile.Read( ref worlds ) )
+				if ( world.LightingFieldsChanged ) flushing.Add( world );
 		try
 		{
-			for ( int i = 0; i < count; i++ ) walking[i].Sync();
+			foreach ( var world in flushing ) world.Sync();
 		}
 		finally
 		{
-			// Not held past the frame: a world that goes is let go of
-			Array.Clear( walking, 0, count );
+			flushing.Clear();
 		}
 	}
 

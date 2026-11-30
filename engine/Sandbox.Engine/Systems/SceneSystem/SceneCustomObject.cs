@@ -160,6 +160,9 @@ public class SceneCustomObject : SceneObject
 	/// </summary>
 	internal virtual bool BoundsExact => false;
 
+	/// <summary>Whether the prepared color draw samples the view's depth chain.</summary>
+	internal virtual bool ReadsSceneDepth => false;
+
 	internal override Borealis.RenderObject MakeRenderObject( Rendering.ISceneWorldRender render ) => new Rendering.BridgeCustomObject( this );
 
 	internal override void WriteRender( Borealis.RenderObject obj, Rendering.SceneObjectChange change, Rendering.ISceneWorldRender render )

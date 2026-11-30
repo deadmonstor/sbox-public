@@ -220,7 +220,7 @@ internal sealed partial class PackageLoader : IDisposable
 		return null;
 	}
 
-	private bool LoadAssemblyFromStream( string assmName, Stream stream, out LoadedAssembly assembly )
+	internal bool LoadAssemblyFromStream( string assmName, Stream stream, out LoadedAssembly assembly )
 	{
 		assembly = null;
 
@@ -786,6 +786,7 @@ internal sealed partial class PackageLoader : IDisposable
 					TriggerRegisterEvent( assembly );
 				}
 				registered = true;
+				foreach ( var enroller in Enrollers.ToArray() ) enroller.ReportUnresolvedPackages();
 			}
 
 			var hotload = HotloadManager.Hotload;

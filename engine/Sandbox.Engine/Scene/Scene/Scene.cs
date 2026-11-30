@@ -525,12 +525,9 @@ public partial class Scene : GameObject
 	/// <summary>Whether the scene has active envmap probes, without enumerating them (the index holds only active ones).</summary>
 	internal bool HasEnvmapProbes => GetIndexSet( typeof( EnvmapProbe ) ) is { Count: > 0 };
 
-	/// <summary>
-	/// The scene's active envmap probes as the index holds them, unfiltered (a destroyed one can be in it until it's removed),
-	/// or null for none: for a caller that looks at every probe each frame and checks its own condition first. Not to be kept,
-	/// or read while probes are added or removed.
-	/// </summary>
 	internal IReadOnlyList<object> EnvmapProbeList => GetIndexSet( typeof( EnvmapProbe ) )?.List;
+	// Quick refinement is private to the bridge; the probe owns its membership and clears it when disabled.
+	internal HashSet<EnvmapProbe> QuickEnvmaps { get; } = new();
 
 	/// <summary>
 	/// Cache all enabled and disabled cameras in the scene.
@@ -590,10 +587,8 @@ public partial class Scene : GameObject
 			SceneWorld.AmbientLightColor = ambientLight;
 		}
 
-		// What the stage changed (a game's viewmodel bounds, modulated lights) and the ambient light are for this frame, and
-		// the frame's sync point has run: write them now, or a frame handed to the render thread draws them a frame late,
-		// after the next update has changed them again
-		if ( onMainThread ) Rendering.RenderSync.Run();
+		// Changed game state belongs to this output. Close it at the handover, after camera and custom draw extraction.
+		if ( onMainThread ) Rendering.RenderSync.MarkPending( SceneWorld?.Render );
 	}
 
 	private VolumeSystem _volumeSystem;

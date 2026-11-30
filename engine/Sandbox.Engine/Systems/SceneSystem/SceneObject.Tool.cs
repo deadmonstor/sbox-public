@@ -25,7 +25,7 @@ public partial class SceneObject
 		var made = new SceneObject();
 		made._flags = (flags & ~InternalFlags) | Rendering.SceneObjectFlags.IsLoaded;
 		made.KeepFixedBounds( false );
-		made.SetKeptBounds( bounds );
+		made.SetExplicitBounds( bounds );
 		made.MakeManaged( world, null, made._flags.Value );
 		made.Transform = transform;
 		return made;

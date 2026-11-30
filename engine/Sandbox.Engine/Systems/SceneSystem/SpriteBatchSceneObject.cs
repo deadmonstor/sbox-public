@@ -206,6 +206,7 @@ internal sealed class SpriteBatchSceneObject : SceneCustomObject
 
 	bool _pendingHasText;
 	bool _pendingFacesVelocity;
+	bool _pendingSoftDepth;
 
 	/// <summary>
 	/// What a frame's draw of the batch reads (<see cref="RenderSceneObject"/>), written by <see cref="UploadOnHost"/>, with the
@@ -220,6 +221,7 @@ internal sealed class SpriteBatchSceneObject : SceneCustomObject
 		public bool HasText;
 		public ulong Frame; // the text buffers the sprites' placements point into
 		public bool IsSorted, Filtered, Additive, Opaque, Refraction;
+		public bool SoftDepth;
 
 		// Whether the compute's results depend on the view drawing them, and whether it would leave the sprites as uploaded
 		public bool PerView, Unprocessed;
@@ -232,10 +234,13 @@ internal sealed class SpriteBatchSceneObject : SceneCustomObject
 		{
 			(SpriteCount, InstanceCount, HasText, Frame) = (other.SpriteCount, other.InstanceCount, other.HasText, other.Frame);
 			(IsSorted, Filtered, Additive, Opaque, Refraction) = (other.IsSorted, other.Filtered, other.Additive, other.Opaque, other.Refraction);
+			SoftDepth = other.SoftDepth;
 			(PerView, Unprocessed, ExecutedFrame) = (other.PerView, other.Unprocessed, other.ExecutedFrame);
 			(Sprites, SpritesOut, Sorting) = (other.Sprites, other.SpritesOut, other.Sorting);
 		}
 	}
+
+	internal override bool ReadsSceneDepth => ForDrawing() is { SoftDepth: true, SpriteCount: > 0 };
 
 	DrawState _draw = new(), _drawHeld;
 	long _drawSplitEpoch = -1, _drawSplitPublished = -1;
@@ -652,17 +657,19 @@ internal sealed class SpriteBatchSceneObject : SceneCustomObject
 
 		_pendingHasText = false;
 		_pendingFacesVelocity = false;
+		_pendingSoftDepth = false;
 
 		foreach ( var spriteGroup in SpriteGroups.Values )
 		{
 			boundsMin = Vector3.Min( boundsMin, spriteGroup.Bounds.Mins );
 			boundsMax = Vector3.Max( boundsMax, spriteGroup.Bounds.Maxs );
 
-			// A group is one particle renderer, so its first sprite describes text and refraction for the whole group.
+			// A group is one particle renderer, so its first sprite describes these settings for the whole group.
 			_pendingHasText |= spriteGroup.Count > 0 && (spriteGroup.SharedSprites[spriteGroup.Offset].RenderFlags & (int)SpriteFlags.Text) != 0;
 			hasRefraction |= spriteGroup.Count > 0 && spriteGroup.SharedSprites[spriteGroup.Offset].NormalTextureHandle != 0;
 			hasLighting |= spriteGroup.Count > 0 && (spriteGroup.SharedSprites[spriteGroup.Offset].Lighting & 0xFF) != 0;
 			_pendingFacesVelocity |= spriteGroup.Count > 0 && spriteGroup.SharedSprites[spriteGroup.Offset].RotationOffset > -1;
+			_pendingSoftDepth |= spriteGroup.Count > 0 && spriteGroup.SharedSprites[spriteGroup.Offset].DepthFeather > 0;
 		}
 
 		HasLitSprites = hasLighting;
@@ -728,6 +735,7 @@ internal sealed class SpriteBatchSceneObject : SceneCustomObject
 		draw.Opaque = opaque;
 		draw.Refraction = Flags.WantsFrameBufferCopy;
 		draw.HasText = _pendingHasText;
+		draw.SoftDepth = _pendingSoftDepth;
 		draw.Frame = Application.FrameCount;
 		(draw.Sprites, draw.SpritesOut, draw.Sorting) = (SpriteBuffer, SpriteBufferOut, GPUSortingBuffer);
 

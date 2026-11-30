@@ -447,7 +447,7 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 		}
 
 		// Merge our global Scene attributes into the camera
-		Scene.RenderAttributes.MergeTo( camera.Attributes );
+		Scene.RenderAttributes.MergeTo( camera.Attributes, cameraGlobals: true );
 
 		camera.DebugMode = DebugMode;
 		camera.WireframeMode = WireframeMode;

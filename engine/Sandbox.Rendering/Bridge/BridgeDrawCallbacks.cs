@@ -14,6 +14,17 @@ internal sealed class BridgeDrawCallbacks : DrawCallbacks
 		Source = source;
 	}
 
+	CommandList beforeCommands, afterCommands;
+
+	public void Take( bool before, bool after )
+	{
+		var target = Source.CallbackTarget;
+		beforeCommands = before ? target?.ExecuteBefore : null;
+		afterCommands = after ? target?.ExecuteAfter : null;
+		Before = beforeCommands is not null;
+		After = afterCommands is not null;
+	}
+
 	internal override void Render( GpuContext context, ViewPass view, MeshLayer layer, bool after )
 	{
 		if ( !Source.IsValid() ) return;
@@ -36,7 +47,7 @@ internal sealed class BridgeDrawCallbacks : DrawCallbacks
 	/// </summary>
 	void RenderOnGpu( GpuContext context, SceneLayerType layerType, RenderView camera, bool after )
 	{
-		var run = after ? runAfter ??= () => Run( Source.ExecuteAfter ) : runBefore ??= () => Run( Source.ExecuteBefore );
+		var run = after ? runAfter ??= () => Run( afterCommands ) : runBefore ??= () => Run( beforeCommands );
 		var previous = running;
 		var previousView = CurrentView;
 		running = context;
@@ -53,17 +64,17 @@ internal sealed class BridgeDrawCallbacks : DrawCallbacks
 		}
 	}
 
-	static void Run( Action commands )
+	static void Run( CommandList commands )
 	{
 		var attributes = Graphics.Attributes.Managed;
 		if ( attributes is null )
 		{
-			commands();
+			commands.ExecuteOnRenderThread();
 			return;
 		}
 
 		var before = attributes.Version;
-		commands();
+		commands.ExecuteOnRenderThread();
 		if ( running is { } context ) MirrorContent.SetChanged( attributes, before, context.Attributes );
 	}
 }

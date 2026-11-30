@@ -70,6 +70,7 @@ internal sealed partial class PackageLoader : IDisposable
 			{
 				Add( assembly );
 			}
+			ReportUnresolvedPackages();
 		}
 
 		public bool LoadAssemblyFromStream( string name, Stream stream )
@@ -114,8 +115,7 @@ internal sealed partial class PackageLoader : IDisposable
 		{
 			Log.Trace( $"Enroller: OnRegisterEvent - {Name} {incoming.Assembly}" );
 
-			loaded.Add( incoming );
-			OnAssemblyAdded?.Invoke( incoming );
+			Add( incoming );
 		}
 
 		/// <summary>
@@ -126,6 +126,7 @@ internal sealed partial class PackageLoader : IDisposable
 			Log.Trace( $"Enroller: OnUnregisterEvent - {Name} {outgoing.Assembly}" );
 
 			waiting.Remove( outgoing );
+			warned.Remove( outgoing );
 
 			if ( !loaded.Remove( outgoing ) )
 			{
@@ -146,43 +147,87 @@ internal sealed partial class PackageLoader : IDisposable
 		/// </summary>
 		internal void Add( LoadedAssembly ev )
 		{
-			if ( loaded.Contains( ev ) || waiting.Contains( ev ) ) return;
+			if ( !loaded.Contains( ev ) && !waiting.Contains( ev ) && !enrolling.Contains( ev ) ) waiting.Add( ev );
+			if ( draining ) return;
 
-			// A game's editor assembly can reference a library's that is itself built against the game (nrp.editor ->
-			// narutoutils.editor -> nrp): no package order loads both first, and enrolling reads every type. Enrolled once
-			// the package assemblies it references are loaded
-			if ( MissingReference( ev ) is { } missing )
+			draining = true;
+			try
 			{
-				Log.Trace( $"Enroller: {Name} - {ev.Assembly} waits for {missing}" );
-				waiting.Add( ev );
-				return;
+				var madeProgress = true;
+				while ( madeProgress )
+				{
+					madeProgress = false;
+					foreach ( var candidate in waiting.ToArray() )
+					{
+						if ( !waiting.Contains( candidate ) ) continue;
+						if ( MissingReference( candidate ) is { } missing )
+						{
+							Log.Trace( $"Enroller: {Name} - {candidate.Assembly} waits for {missing}" );
+							continue;
+						}
+
+						enrolling.Add( candidate );
+						waiting.Remove( candidate );
+						warned.Remove( candidate );
+						try
+						{
+							Log.Trace( $"Enroller: {Name} - Adding {candidate.Assembly}" );
+							OnAssemblyAdded?.Invoke( candidate );
+							loaded.Add( candidate );
+							madeProgress = true;
+						}
+						finally
+						{
+							enrolling.Remove( candidate );
+						}
+					}
+				}
 			}
-
-			Log.Trace( $"Enroller: {Name} - Adding  {ev.Assembly}" );
-			loaded.Add( ev );
-
-			OnAssemblyAdded?.Invoke( ev );
-
-			foreach ( var ready in waiting.Where( x => MissingReference( x ) is null ).ToArray() )
+			finally
 			{
-				waiting.Remove( ready );
-				Add( ready );
+				draining = false;
 			}
 		}
 
 		readonly List<LoadedAssembly> waiting = new();
+		readonly Dictionary<LoadedAssembly, string> warned = new();
+		readonly HashSet<LoadedAssembly> enrolling = new();
+		bool draining;
+
+		// Package loading and a whole hotload batch have explicit completion boundaries. Streamed assemblies may
+		// still be arriving independently, so leave them waiting without treating the current batch as definitive.
+		internal void ReportUnresolvedPackages()
+		{
+			foreach ( var candidate in waiting )
+			{
+				if ( candidate.Package is null || MissingReference( candidate ) is not { } missing ) continue;
+				if ( warned.TryGetValue( candidate, out var reported ) && reported == missing ) continue;
+				warned[candidate] = missing;
+				Log.Warning( $"Enroller: {Name} did not enroll {candidate.Assembly}: unresolved package dependency {missing}" );
+			}
+		}
 
 		string MissingReference( LoadedAssembly ev )
 		{
+			// A library may already have an assembly loaded while a type it references still can't be read. Check
+			// the whole package reference graph, not the enroller's membership: distinct consumers enroll different
+			// subsets, and a fully loaded cycle of assembly references is valid.
 			if ( ev.Assembly is null ) return null;
+			HashSet<LoadedAssembly> seen = null;
+			return Visit( ev );
 
-			foreach ( var reference in ev.Assembly.GetReferencedAssemblies() )
+			string Visit( LoadedAssembly current )
 			{
-				if ( reference.Name?.StartsWith( "package.", StringComparison.OrdinalIgnoreCase ) != true ) continue;
-				if ( !packageLoader.Loaded.Any( x => string.Equals( x.Name, reference.Name, StringComparison.OrdinalIgnoreCase ) ) ) return reference.Name;
+				foreach ( var reference in current.Assembly.GetReferencedAssemblies() )
+				{
+					if ( reference.Name?.StartsWith( "package.", StringComparison.OrdinalIgnoreCase ) != true ) continue;
+					var dependency = packageLoader.Loaded.FirstOrDefault( x => x.Assembly is not null && string.Equals( x.Name, reference.Name, StringComparison.OrdinalIgnoreCase ) && x.Assembly.GetName().Version >= reference.Version );
+					if ( dependency is null ) return reference.FullName;
+					seen ??= [ev];
+					if ( seen.Add( dependency ) && Visit( dependency ) is { } missing ) return missing;
+				}
+				return null;
 			}
-
-			return null;
 		}
 
 		internal LoadedAssembly FindAssembly( Package package, string v )

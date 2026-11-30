@@ -33,9 +33,8 @@ internal sealed class SheetCache
 		{
 			if ( placed.TryGetValue( key, out var known ) ) return known;
 
-			var rows = sheet.CacheRows( Width, out var sequences );
+			if ( !sheet.TryCacheRows( Width, Sequences, out var rows, out var sequences ) ) return placed[key] = default;
 			var height = sequences * TextureSheet.RowsPerSequence;
-			if ( height > Height ) return placed[key] = default;
 
 			// Full: start over, as native does, and what was in it is placed again when next asked for
 			if ( row + height > Height )

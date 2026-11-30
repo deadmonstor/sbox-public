@@ -126,6 +126,50 @@ internal sealed partial class BorealisGpuWindow : IDisposable
 		}
 	}
 
+	// Probe the same SDL window when one exists; editor/panel hosts may not have made their first window yet.
+	internal static BorealisGpuRenderBackend WithPresentationProbe( nint startupWindow, Func<SurfaceSource, BorealisGpuRenderBackend> create )
+	{
+		SurfaceSource surface;
+		Borealis.Sdl.SdlWindow probe = null;
+		CocoaMetalLayer metal = null;
+		try
+		{
+			try
+			{
+				// Do not attach a Metal sublayer to the live software splash.
+				probe = startupWindow != 0 && !OperatingSystem.IsMacOS()
+					? Borealis.Sdl.SdlWindow.Wrap( startupWindow )
+					: new Borealis.Sdl.SdlWindow( new() { Hidden = true, Vulkan = false, Width = 1, Height = 1 } );
+				var native = probe.NativeWindow;
+				if ( native.Window == 0 ) throw new PlatformNotSupportedException( "SDL did not provide a presentation window" );
+				if ( native.Kind == Borealis.Sdl.SdlNativeWindow.Kinds.Cocoa )
+				{
+					metal = CocoaMetalLayer.ForWindow( native.Window );
+					surface = SurfaceSource.Metal( metal.Layer );
+				}
+				else surface = SurfaceOf( native );
+			}
+			catch ( Exception e ) when ( e is Borealis.Sdl.SdlException or PlatformNotSupportedException )
+			{
+				Log.Warning( $"Borealis.Gpu: no startup presentation probe ({e.Message})" );
+				return create( default );
+			}
+
+			try { return create( surface ); }
+			catch ( GpuException e ) when ( !e.IsDeviceLost && e.Stage is "adapter" or "presentation_probe" )
+			{
+				// Preserve startup on hosts with no presentable adapter or display (which draw offscreen until one returns).
+				Log.Warning( $"Borealis.Gpu: startup window cannot be presented to ({e.Message}); trying an offscreen-capable adapter" );
+				return create( default );
+			}
+		}
+		finally
+		{
+			metal?.Dispose();
+			probe?.Dispose();
+		}
+	}
+
 	/// <summary>
 	/// A window that isn't SDL's, by its window system handle: an editor widget's native window, which its owner keeps
 	/// owning. On Windows a Win32 <c>HWND</c>; on Linux an X11 window id, as Qt's xcb platform gives it (under a Wayland

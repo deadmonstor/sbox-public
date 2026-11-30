@@ -69,6 +69,11 @@ internal interface ISceneRenderer
 	{
 	}
 
+	/// <summary>Register worlds that the upcoming handed-over frame can first see in a camera or a child view.</summary>
+	void RegisterWorldsForHandover()
+	{
+	}
+
 	/// <summary>
 	/// Whether envmap probes wait to capture this frame (<see cref="Scene.RenderEnvmaps"/>): the renderer is still making a
 	/// just-loaded scene's models, so a capture would be slow and miss them.

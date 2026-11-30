@@ -89,6 +89,8 @@ internal sealed class ManagedRenderAttributes
 	static bool IsFloats( object value ) => value is not null && value.GetType() == typeof( float[] );
 	static bool IsBytes( object value ) => value is not null && value.GetType() == typeof( byte[] );
 
+	internal Action<uint?> ClassificationChanged;
+
 	/// <summary>A texture and the mip bound (-1 for all).</summary>
 	public readonly record struct TextureValue( Texture Texture, int Mip );
 
@@ -100,6 +102,9 @@ internal sealed class ManagedRenderAttributes
 		// Only scalar integer attributes carry exact bits. Value is still the float array used by existing shader lowering.
 		public uint? IntegerBits;
 		public int Refill;
+		internal bool CameraGlobal;
+		internal int HashedStamp;
+		internal uint EntryHash;
 	}
 
 	/// <summary>The values and combos, and what reuses their arrays.</summary>
@@ -114,8 +119,14 @@ internal sealed class ManagedRenderAttributes
 
 		// Constant buffer bytes set without a copy (SetShared): the caller's, never written or reused here
 		public readonly HashSet<uint> Borrowed = new();
+		public Dictionary<uint, (Entry<object> Entry, bool Borrowed)> DisplacedValues;
+		public Dictionary<uint, Entry<int>> DisplacedCombos;
 
 		public int Version, RemovedAt;
+		public long ValueFingerprint;
+		public int FingerprintVersion = int.MinValue;
+		public int MergeSource, MergeSourceVersion, MergeTargetVersion;
+		public bool MergeCameraGlobals;
 
 		// The refill under way (BeginRefill), how many values and combos it hasn't set again yet, and the keys a sweep found not
 		// set again, reused
@@ -141,13 +152,20 @@ internal sealed class ManagedRenderAttributes
 					if ( !other.Borrowed.Contains( k ) ) value = Copy( k, Unsafe.As<byte[]>( value ) );
 					else Borrowed.Add( k );
 				}
-				Values[k] = new Entry<object> { Value = value, Stamp = entry.Stamp, IntegerBits = entry.IntegerBits, Refill = entry.Refill };
+				Values[k] = entry with { Value = value };
 			}
 
 			Combos.Clear();
 			foreach ( var (k, entry) in other.Combos ) Combos[k] = entry;
+			DisplacedValues?.Clear();
+			if ( other.DisplacedValues is { Count: > 0 } locals )
+				foreach ( var (k, local) in locals ) (DisplacedValues ??= new()).Add( k, local );
+			DisplacedCombos?.Clear();
+			if ( other.DisplacedCombos is { Count: > 0 } combos )
+				foreach ( var (k, local) in combos ) (DisplacedCombos ??= new()).Add( k, local );
 			Version = other.Version;
 			RemovedAt = other.RemovedAt;
+			(MergeSource, MergeSourceVersion, MergeTargetVersion, MergeCameraGlobals) = (other.MergeSource, other.MergeSourceVersion, other.MergeTargetVersion, other.MergeCameraGlobals);
 			(Refill, Refilling, Untouched) = (other.Refill, other.Refilling, other.Untouched);
 		}
 
@@ -169,8 +187,9 @@ internal sealed class ManagedRenderAttributes
 			return length == 0 ? [] : new T[length];
 		}
 
-		public void Put( uint k, object value, int stamp, uint? integerBits = null )
+		public void Put( uint k, object value, int stamp, uint? integerBits = null, bool cameraGlobal = false )
 		{
+			if ( !cameraGlobal ) DisplacedValues?.Remove( k );
 			ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault( Values, k, out var existed );
 			if ( existed && !ReferenceEquals( entry.Value, value ) ) Keep( k, entry.Value );
 			if ( existed ) Touch( ref entry.Refill );
@@ -178,24 +197,32 @@ internal sealed class ManagedRenderAttributes
 			entry.Stamp = stamp;
 			entry.IntegerBits = integerBits;
 			entry.Refill = Refill;
+			entry.CameraGlobal = cameraGlobal;
 		}
 
-		public void PutCombo( uint k, int value, int stamp )
+		public void PutCombo( uint k, int value, int stamp, bool cameraGlobal = false )
 		{
+			if ( !cameraGlobal ) DisplacedCombos?.Remove( k );
 			ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault( Combos, k, out var existed );
 			if ( existed ) Touch( ref entry.Refill );
-			entry = new Entry<int> { Value = value, Stamp = stamp, Refill = Refill };
+			entry = new Entry<int> { Value = value, Stamp = stamp, Refill = Refill, CameraGlobal = cameraGlobal };
 		}
 
 		/// <summary>A value set again as it was: in a refill, it stays.</summary>
 		public void Again( uint k )
 		{
-			if ( Refilling ) Touch( ref CollectionsMarshal.GetValueRefOrNullRef( Values, k ).Refill );
+			ref var entry = ref CollectionsMarshal.GetValueRefOrNullRef( Values, k );
+			DisplacedValues?.Remove( k );
+			entry.CameraGlobal = false;
+			if ( Refilling ) Touch( ref entry.Refill );
 		}
 
 		public void ComboAgain( uint k )
 		{
-			if ( Refilling ) Touch( ref CollectionsMarshal.GetValueRefOrNullRef( Combos, k ).Refill );
+			ref var entry = ref CollectionsMarshal.GetValueRefOrNullRef( Combos, k );
+			DisplacedCombos?.Remove( k );
+			entry.CameraGlobal = false;
+			if ( Refilling ) Touch( ref entry.Refill );
 		}
 
 		// An entry the refill reached: one it hadn't yet is no longer waiting to be set again
@@ -218,6 +245,7 @@ internal sealed class ManagedRenderAttributes
 			var removed = unset.Count > 0;
 			foreach ( var k in unset )
 			{
+				DisplacedValues?.Remove( k );
 				Values.Remove( k, out var old );
 				Keep( k, old.Value );
 				Own( k );
@@ -230,7 +258,11 @@ internal sealed class ManagedRenderAttributes
 			}
 
 			removed |= unset.Count > 0;
-			foreach ( var k in unset ) Combos.Remove( k );
+			foreach ( var k in unset )
+			{
+				DisplacedCombos?.Remove( k );
+				Combos.Remove( k );
+			}
 			unset.Clear();
 			Untouched = 0;
 			if ( removed ) RemovedAt = ++Version;
@@ -248,11 +280,38 @@ internal sealed class ManagedRenderAttributes
 		{
 			if ( Borrowed.Count > 0 ) Borrowed.Remove( k );
 		}
+
+		public void SaveLocalValue( uint k, Entry<object> entry )
+		{
+			var value = entry.Value;
+			bool borrowed = Borrowed.Contains( k );
+			// Saved owned bytes are immutable; both render epochs can share them until restored into a writable array.
+			if ( IsFloats( value ) ) value = ((float[])value).Clone();
+			else if ( IsBytes( value ) && !borrowed )
+			{
+				var copy = (byte[])((byte[])value).Clone();
+				if ( Borealis.Backend.ShaderDrawer.CheckBindingsByDefault ) Borealis.Backend.BindingChecks.CopyDescription( (byte[])value, copy );
+				value = copy;
+			}
+			(DisplacedValues ??= new())[k] = (entry with { Value = value }, borrowed);
+		}
+
+		public void RestoreLocalValue( uint k )
+		{
+			if ( DisplacedValues?.Remove( k, out var saved ) != true ) return;
+			var value = saved.Entry.Value;
+			if ( IsFloats( value ) ) value = Copy( k, (float[])value );
+			else if ( IsBytes( value ) && !saved.Borrowed ) value = Copy( k, (byte[])value );
+			Put( k, value, ++Version, saved.Entry.IntegerBits );
+			if ( saved.Borrowed ) Borrowed.Add( k );
+		}
 	}
 
 	// What the main thread writes, and what the render thread's frame reads while the main thread writes the next one's (Writing)
 	Store current = new(), held;
 	long splitEpoch = -1;
+	static int mergeIdentity;
+	int mergeId;
 
 	/// <summary>
 	/// The store a read on this thread reads: on the render thread, the set as its frame was handed over (the held copy once the
@@ -341,6 +400,7 @@ internal sealed class ManagedRenderAttributes
 		value.CopyTo( array );
 		store.Put( k.Value, array, ++store.Version );
 		store.Own( k.Value );
+		ClassificationChanged?.Invoke( k.Value );
 	}
 
 	public void Set( StringToken k, in Matrix value ) => Set( k, MemoryMarshal.Cast<Matrix, float>( new ReadOnlySpan<Matrix>( in value ) ) );
@@ -361,6 +421,7 @@ internal sealed class ManagedRenderAttributes
 		array[0] = projection;
 		store.Put( k.Value, array, ++store.Version, bits );
 		store.Own( k.Value );
+		ClassificationChanged?.Invoke( k.Value );
 	}
 
 	/// <summary>A constant buffer's bytes, copied.</summary>
@@ -398,6 +459,7 @@ internal sealed class ManagedRenderAttributes
 		data.CopyTo( array );
 		store.Put( k.Value, array, ++store.Version );
 		store.Own( k.Value );
+		ClassificationChanged?.Invoke( k.Value );
 	}
 
 	/// <summary>A constant buffer's bytes without a copy: the caller keeps them unchanged while the set is drawn with.</summary>
@@ -406,6 +468,7 @@ internal sealed class ManagedRenderAttributes
 		var store = Writing();
 		store.Put( k.Value, data, ++store.Version );
 		store.Borrowed.Add( k.Value );
+		ClassificationChanged?.Invoke( k.Value );
 	}
 
 	/// <summary>A texture and mip; null clears it. The same texture and mip as before keeps the value boxed then.</summary>
@@ -429,6 +492,7 @@ internal sealed class ManagedRenderAttributes
 
 		store.Put( k.Value, boxed, ++store.Version );
 		store.Own( k.Value );
+		ClassificationChanged?.Invoke( k.Value );
 	}
 
 	// Each texture's whole-texture value boxed once and shared by every set (boxes aren't changed), so a set that is new or was
@@ -460,12 +524,14 @@ internal sealed class ManagedRenderAttributes
 		{
 			if ( store.Values.Remove( k.Value, out var old ) )
 			{
+				store.DisplacedValues?.Remove( k.Value );
 				store.Touch( ref old.Refill );
 				store.Keep( k.Value, old.Value );
 			}
 
 			store.Own( k.Value );
 			store.RemovedAt = ++store.Version;
+			ClassificationChanged?.Invoke( k.Value );
 			return;
 		}
 
@@ -474,6 +540,7 @@ internal sealed class ManagedRenderAttributes
 		// Bytes from outside stay the caller's
 		if ( IsBytes( value ) ) store.Borrowed.Add( k.Value );
 		else store.Own( k.Value );
+		ClassificationChanged?.Invoke( k.Value );
 	}
 
 	/// <summary>Whether nothing is set.</summary>
@@ -488,6 +555,48 @@ internal sealed class ManagedRenderAttributes
 
 	/// <summary>How many values are set.</summary>
 	public int ValueCount => Reading.Values.Count;
+
+	internal (object Store, int Version) ValueIdentity
+	{
+		get
+		{
+			var store = Reading;
+			return (store, store.Version);
+		}
+	}
+
+	// A borrowed constant buffer can change outside the store. Don't cache equality or a hash of its bytes.
+	internal bool BorrowedValues => Reading.Borrowed.Count != 0;
+
+	internal long Fingerprint()
+	{
+		var store = Reading;
+		if ( store.FingerprintVersion == store.Version ) return store.ValueFingerprint;
+		long hash = 0;
+		foreach ( var (name, entry) in store.Values )
+		{
+			ref var cached = ref CollectionsMarshal.GetValueRefOrNullRef( store.Values, name );
+			if ( cached.HashedStamp != entry.Stamp )
+			{
+				var value = new HashCode();
+				value.Add( name );
+				value.Add( entry.IntegerBits );
+				if ( IsFloats( entry.Value ) )
+				{
+					foreach ( var v in Unsafe.As<float[]>( entry.Value ) ) value.Add( v );
+				}
+				else if ( IsBytes( entry.Value ) ) value.AddBytes( Unsafe.As<byte[]>( entry.Value ) );
+				else value.Add( entry.Value );
+				cached.EntryHash = unchecked((uint)value.ToHashCode());
+				cached.HashedStamp = entry.Stamp;
+			}
+			hash += cached.EntryHash;
+		}
+		foreach ( var (name, entry) in store.Combos ) hash += (long)HashCode.Combine( name, entry.Value, true );
+		store.ValueFingerprint = hash;
+		store.FingerprintVersion = store.Version;
+		return hash;
+	}
 
 	/// <summary>
 	/// Whether <paramref name="other"/> holds the same values and combos, as <c>CRenderAttributes::AreEqual</c> compares two
@@ -536,7 +645,9 @@ internal sealed class ManagedRenderAttributes
 	public void RemoveCombo( StringToken k )
 	{
 		var store = Writing();
-		if ( store.Combos.Remove( k.Value ) ) store.RemovedAt = ++store.Version;
+		if ( !store.Combos.Remove( k.Value ) ) return;
+		store.DisplacedCombos?.Remove( k.Value );
+		store.RemovedAt = ++store.Version;
 	}
 
 	public int? GetCombo( StringToken k ) => Reading.Combos.TryGetValue( k.Value, out var entry ) ? entry.Value : null;
@@ -565,8 +676,11 @@ internal sealed class ManagedRenderAttributes
 		store.Values.Clear();
 		store.Combos.Clear();
 		store.Borrowed.Clear();
+		store.DisplacedValues?.Clear();
+		store.DisplacedCombos?.Clear();
 		store.Untouched = 0;
 		store.RemovedAt = ++store.Version;
+		ClassificationChanged?.Invoke( null );
 	}
 
 	/// <summary>
@@ -587,45 +701,111 @@ internal sealed class ManagedRenderAttributes
 	public void EndRefill()
 	{
 		var store = Writing();
+		var removedAt = store.RemovedAt;
 		if ( store.Untouched > 0 ) store.Sweep();
 		store.Refilling = false;
+		if ( store.RemovedAt != removedAt ) ClassificationChanged?.Invoke( null );
 	}
 
-	/// <summary>Copy every value and combo into <paramref name="other"/>, replacing those of the same token.</summary>
-	public void MergeTo( ManagedRenderAttributes other )
+	/// <summary>Merge changed values; camera globals also remove inherited entries no longer in the source.</summary>
+	public void MergeTo( ManagedRenderAttributes other, bool cameraGlobals = false )
 	{
 		if ( ReferenceEquals( other, this ) ) return;
 
 		var from = Reading;
-		var to = other.Writing();
-		var stamp = ++to.Version;
-		foreach ( var (k, entry) in from.Values )
+		if ( !cameraGlobals && from.Values.Count == 0 && from.Combos.Count == 0 ) return;
+		var sourceId = Volatile.Read( ref mergeId );
+		if ( sourceId == 0 )
 		{
-			// Arrays go into the other set's own, so setting them again here doesn't change them there
-			var value = entry.Value;
-			if ( IsFloats( value ) )
+			Interlocked.CompareExchange( ref mergeId, Interlocked.Increment( ref mergeIdentity ), 0 );
+			sourceId = Volatile.Read( ref mergeId );
+		}
+		var currentTarget = other.current;
+		bool sameSource = currentTarget.MergeSource == sourceId && currentTarget.MergeCameraGlobals == cameraGlobals;
+		if ( sameSource && !currentTarget.Refilling && currentTarget.MergeSourceVersion == from.Version && currentTarget.MergeTargetVersion == currentTarget.Version ) return;
+
+		var to = other.Writing();
+		var sourceVersion = sameSource && !to.Refilling ? to.MergeSourceVersion : int.MinValue;
+		var targetVersion = sameSource && !to.Refilling && to.RemovedAt <= to.MergeTargetVersion ? to.MergeTargetVersion : int.MinValue;
+		bool mayRemove = cameraGlobals && (!sameSource || from.RemovedAt > sourceVersion);
+		if ( mayRemove )
+		{
+			bool removed = false;
+			foreach ( var (k, entry) in to.Values )
+				if ( entry.CameraGlobal && !from.Values.ContainsKey( k ) ) to.Unset.Add( k );
+			foreach ( var k in to.Unset )
 			{
-				to.Put( k, to.Copy( k, Unsafe.As<float[]>( value ) ), stamp, entry.IntegerBits );
+				var entry = to.Values[k];
+				to.Values.Remove( k );
+				to.Keep( k, entry.Value );
 				to.Own( k );
+				var refill = entry.Refill;
+				to.Touch( ref refill );
+				to.RestoreLocalValue( k );
+				removed = true;
 			}
-			else if ( IsBytes( value ) && from.Borrowed.Contains( k ) )
+			to.Unset.Clear();
+			foreach ( var (k, entry) in to.Combos )
+				if ( entry.CameraGlobal && !from.Combos.ContainsKey( k ) ) to.Unset.Add( k );
+			foreach ( var k in to.Unset )
 			{
-				to.Put( k, value, stamp );
-				to.Borrowed.Add( k );
+				var entry = to.Combos[k];
+				to.Combos.Remove( k );
+				var refill = entry.Refill;
+				to.Touch( ref refill );
+				if ( to.DisplacedCombos?.Remove( k, out var local ) == true ) to.PutCombo( k, local.Value, ++to.Version );
+				removed = true;
 			}
-			else if ( IsBytes( value ) )
-			{
-				to.Put( k, to.Copy( k, Unsafe.As<byte[]>( value ) ), stamp );
-				to.Own( k );
-			}
-			else
-			{
-				to.Put( k, value, stamp );
-				to.Own( k );
-			}
+			to.Unset.Clear();
+			if ( removed ) to.RemovedAt = ++to.Version;
 		}
 
-		foreach ( var (k, entry) in from.Combos ) to.PutCombo( k, entry.Value, stamp );
+		int oldVersion = to.Version;
+		foreach ( var (k, entry) in from.Values )
+		{
+			bool exists = to.Values.TryGetValue( k, out var previous );
+			if ( exists && entry.Stamp <= sourceVersion && previous.Stamp <= targetVersion ) continue;
+			var value = entry.Value;
+			bool borrowed = from.Borrowed.Contains( k );
+			if ( exists && previous.IntegerBits == entry.IntegerBits && to.Borrowed.Contains( k ) == borrowed && MergeValuesEqual( value, previous.Value, borrowed ) )
+			{
+				ref var existing = ref CollectionsMarshal.GetValueRefOrNullRef( to.Values, k );
+				if ( !cameraGlobals ) to.Again( k );
+				to.Touch( ref existing.Refill );
+				continue;
+			}
+
+			if ( cameraGlobals && exists && !previous.CameraGlobal ) to.SaveLocalValue( k, previous );
+			if ( IsFloats( value ) ) value = to.Copy( k, Unsafe.As<float[]>( value ) );
+			else if ( IsBytes( value ) && !borrowed ) value = to.Copy( k, Unsafe.As<byte[]>( value ) );
+			to.Put( k, value, ++to.Version, entry.IntegerBits, cameraGlobals );
+			if ( borrowed ) to.Borrowed.Add( k );
+			else to.Own( k );
+		}
+
+		foreach ( var (k, entry) in from.Combos )
+		{
+			if ( to.Combos.TryGetValue( k, out var previous ) && previous.Value == entry.Value )
+			{
+				ref var existing = ref CollectionsMarshal.GetValueRefOrNullRef( to.Combos, k );
+				if ( !cameraGlobals ) to.ComboAgain( k );
+				to.Touch( ref existing.Refill );
+				continue;
+			}
+			if ( cameraGlobals && to.Combos.TryGetValue( k, out previous ) && !previous.CameraGlobal )
+				(to.DisplacedCombos ??= new())[k] = previous;
+			to.PutCombo( k, entry.Value, ++to.Version, cameraGlobals );
+		}
+		(to.MergeSource, to.MergeSourceVersion, to.MergeTargetVersion, to.MergeCameraGlobals) = (sourceId, from.Version, to.Version, cameraGlobals);
+		if ( to.Version != oldVersion || mayRemove ) other.ClassificationChanged?.Invoke( null );
+	}
+
+	static bool MergeValuesEqual( object value, object previous, bool borrowed )
+	{
+		if ( ReferenceEquals( value, previous ) ) return true;
+		if ( IsFloats( value ) ) return IsFloats( previous ) && Unsafe.As<float[]>( value ).AsSpan().SequenceEqual( Unsafe.As<float[]>( previous ) );
+		if ( IsBytes( value ) ) return !borrowed && IsBytes( previous ) && Unsafe.As<byte[]>( value ).AsSpan().SequenceEqual( Unsafe.As<byte[]>( previous ) );
+		return Equals( value, previous );
 	}
 
 	/// <summary>Values or combos by token, those set after a version, enumerated without allocating.</summary>
@@ -638,6 +818,8 @@ internal sealed class ManagedRenderAttributes
 			Dictionary<uint, Entry<T>>.Enumerator inner = inner;
 
 			public KeyValuePair<uint, T> Current => new( inner.Current.Key, inner.Current.Value.Value );
+
+			public uint? CurrentIntegerBits => inner.Current.Value.IntegerBits;
 
 			public bool MoveNext()
 			{

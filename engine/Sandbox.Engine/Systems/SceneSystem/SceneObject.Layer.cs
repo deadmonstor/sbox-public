@@ -109,6 +109,11 @@ public partial class SceneObject
 	static readonly StringToken LightGroupName = new( "LightGroup" );
 	static readonly StringToken RenderOrderName = new( "RenderOrder" );
 
+	void OnAttributeClassificationChanged( uint? token )
+	{
+		if ( token is null || token == LightGroupName.Value || token == RenderOrderName.Value )
+			NotifyChanged( Rendering.SceneObjectChange.Flags );
+	}
 
 	/// <summary>
 	/// The light group the object is lit by (its <c>LightGroup</c> attribute, as <c>CSceneObject::GetIntValue</c> reads it).
@@ -123,8 +128,7 @@ public partial class SceneObject
 	/// <summary>An integer attribute of the object's: the managed set's value, else 0.</summary>
 	int ObjectInt( StringToken name )
 	{
-		if ( _attributes?.Managed?.GetFloats( name ) is { Length: > 0 } value ) return (int)value[0];
-		return 0;
+		return _attributes?.Managed?.GetInt( name, 0 ) ?? 0;
 	}
 
 

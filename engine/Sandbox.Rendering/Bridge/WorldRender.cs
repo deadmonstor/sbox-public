@@ -86,6 +86,7 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		}
 
 		RenderSync.Register( this );
+		MirrorContent.MaterialReplaced += OnMaterialReplaced;
 	}
 
 	/// <summary>
@@ -94,7 +95,11 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	/// </summary>
 	public void Made( SceneObject sceneObject )
 	{
-		lock ( gate ) made.Add( sceneObject );
+		lock ( gate )
+		{
+			MarkFirstObjectWrite();
+			made.Add( sceneObject );
+		}
 	}
 
 	/// <summary>
@@ -103,7 +108,16 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	/// </summary>
 	public void Later( SceneObject sceneObject, SceneObjectChange change )
 	{
-		lock ( gate ) later[sceneObject] = later.GetValueOrDefault( sceneObject ) | change;
+		lock ( gate )
+		{
+			MarkFirstObjectWrite();
+			later[sceneObject] = later.GetValueOrDefault( sceneObject ) | change;
+		}
+	}
+
+	void MarkFirstObjectWrite()
+	{
+		if ( made.Count + gone.Count + later.Count == 0 ) RenderSync.MarkPending( this );
 	}
 
 	/// <summary>
@@ -126,7 +140,11 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	{
 		if ( !ThreadSafe.IsMainThread || World.InRender || RenderSync.DeferWrites )
 		{
-			lock ( gate ) gone.Add( sceneObject );
+			lock ( gate )
+			{
+				MarkFirstObjectWrite();
+				gone.Add( sceneObject );
+			}
 			return;
 		}
 
@@ -143,13 +161,32 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	public void Dispose()
 	{
 		RenderSync.Unregister( this );
+		MirrorContent.MaterialReplaced -= OnMaterialReplaced;
+		var remaining = new HashSet<SceneObject>();
 		lock ( source.InternalSceneObjects )
 		{
 			if ( source.Render == this ) source.Render = null;
+			remaining.UnionWith( source.InternalSceneObjects );
 		}
 
 		World.ExcludeEverywhere();
 		DisposeMaps();
+
+		// Deleted objects are no longer in InternalSceneObjects, but deferred removals still own their mirror links.
+		lock ( gate )
+		{
+			remaining.UnionWith( gone );
+			remaining.UnionWith( going );
+			remaining.UnionWith( lingering );
+			gone.Clear();
+			going.Clear();
+			made.Clear();
+			making.Clear();
+			later.Clear();
+			writing.Clear();
+			lingering.Clear();
+		}
+		foreach ( var obj in remaining ) Remove( obj );
 
 		foreach ( var (probe, texture) in uncaptured ) MirrorContent.StopWaitingForCube( texture, probe );
 		uncaptured.Clear();
@@ -164,8 +201,9 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 
 			lock ( heldTextures )
 			{
-				foreach ( var path in heldTextures ) held.ReleaseTexture( path );
+				held.ReleaseTextures( heldTextures.Keys );
 				heldTextures.Clear();
+				objectTexturePaths.Clear();
 			}
 		}
 		// The models this world held go a while after no world does (BackendDevice.ReleaseModel)
@@ -213,9 +251,8 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 
 		PrepareFrame();
 
-		// On the render thread the lighting the frame's sync point wrote is the frame's (Sync): the game changes the scene
-		// meanwhile. One the sync point didn't write (a tool's world, one it had nothing to prepare in) is written here
-		if ( ThreadSafe.IsRenderThread && lightingSync == RenderSync.Syncs ) return;
+		// A handed-over view consumes the snapshots prepared by the writer thread, even if another world synced later.
+		if ( RenderSync.OnRenderThread ) return;
 		using ( Borealis.Zones.WorldLighting.Start() ) UpdateLighting();
 	}
 
@@ -238,6 +275,7 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		using ( Borealis.Zones.WorldLoaded.Start() )
 		{
 			CheckReloads();
+			CheckChangedMaterials();
 			CheckLoaded();
 		}
 
@@ -286,16 +324,30 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	// The frame the sync point last wrote the world in (Sync)
 	ulong syncedFrame;
 
-	// The sync point that last wrote the world's lighting for a frame handed over (RenderSync.Syncs), or -1
-	long lightingSync = -1;
-
-	// Whether anything waits for the world's next frame: objects made, gone or changed since, lights deleted in an earlier frame
+	// Whether anything waits for the world's next frame: objects made, gone or changed, or a new set of compiled maps.
 	bool Waiting
 	{
 		get
 		{
-			if ( lingering.Count > 0 ) return true;
-			lock ( gate ) return made.Count + gone.Count + later.Count > 0;
+			if ( lingering.Count > 0 || mapsSeen != source.MapsVersion ) return true;
+			lock ( gate ) return made.Count + gone.Count + later.Count + changedMaterials.Count > 0;
+		}
+	}
+
+	GradientFogSetup syncedGradientFog;
+	public bool LightingFieldsChanged
+	{
+		get
+		{
+			if ( source.WrittenByItsViews || !ReferenceEquals( source.Render, this ) ) return false;
+			if ( source.AmbientLightColor != World.Lighting.AmbientColor ) return true;
+			ref var fog = ref source.GradientFog;
+			ref var previous = ref syncedGradientFog;
+			return fog.Enabled != previous.Enabled || (fog.Enabled &&
+				(fog.StartDistance != previous.StartDistance || fog.EndDistance != previous.EndDistance ||
+				fog.StartHeight != previous.StartHeight || fog.EndHeight != previous.EndHeight || fog.MaximumOpacity != previous.MaximumOpacity ||
+				fog.Color != previous.Color || fog.DistanceFalloffExponent != previous.DistanceFalloffExponent ||
+				fog.VerticalFalloffExponent != previous.VerticalFalloffExponent));
 		}
 	}
 
@@ -307,7 +359,7 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	public void Sync()
 	{
 		// A native tool's world is written by the views drawing it (SceneWorld.WrittenByItsViews)
-		if ( source.WrittenByItsViews ) return;
+		if ( source.WrittenByItsViews || !ReferenceEquals( source.Render, this ) ) return;
 
 		// With a render thread the frame's views don't prepare their worlds (they'd read the game's objects on it), so every
 		// world drawn is prepared here: its changes, and models and textures that finished loading
@@ -324,7 +376,6 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		if ( RenderSync.Overlapping )
 		{
 			using ( Borealis.Zones.WorldLighting.Start() ) UpdateLighting();
-			lightingSync = RenderSync.Syncs;
 		}
 	}
 
@@ -361,6 +412,7 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	/// <summary>A change to an object already made (<paramref name="obj"/> null for one that isn't drawn as an object).</summary>
 	void ApplyTo( SceneObject sceneObject, RenderObject obj, SceneObjectChange change )
 	{
+		skiesChanged |= sceneObject is SceneSkyBox;
 		// One that writes its own
 		if ( sceneObject.OwnsRenderObject )
 		{
@@ -391,8 +443,50 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		if ( uncaptured.Remove( probe, out var texture ) ) MirrorContent.StopWaitingForCube( texture, probe );
 	}
 
-	// The file textures this world's fog and objects drew with (WorldTexture, TextureFor), held while it lives
-	readonly HashSet<string> heldTextures = new( StringComparer.OrdinalIgnoreCase );
+	// File holds are shared across object slots; view-only users renew an idle grace period.
+	struct HeldTexture
+	{
+		public int Owners;
+		public ulong UsedFrame;
+	}
+	readonly Dictionary<string, HeldTexture> heldTextures = new( StringComparer.OrdinalIgnoreCase );
+	readonly Dictionary<SceneObject, string[]> objectTexturePaths = new();
+
+	void SetTextureSlot( SceneObject owner, int slot, string path )
+	{
+		if ( owner is null ) return;
+		objectTexturePaths.TryGetValue( owner, out var slots );
+		var previous = slots is not null && slot < slots.Length ? slots[slot] : null;
+		if ( StringComparer.OrdinalIgnoreCase.Equals( previous, path ) ) return;
+		if ( previous is not null ) ReleaseTextureSlot( previous );
+		if ( path is not null )
+		{
+			if ( slots is null || slot >= slots.Length )
+			{
+				Array.Resize( ref slots, slot + 1 );
+				objectTexturePaths[owner] = slots;
+			}
+			System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef( heldTextures, path ).Owners++;
+		}
+		slots[slot] = path;
+	}
+
+	void ReleaseTextureSlot( string path )
+	{
+		ref var entry = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef( heldTextures, path );
+		entry.Owners--;
+		entry.UsedFrame = Application.FrameCount;
+	}
+
+	void ReleaseObjectTextures( SceneObject owner )
+	{
+		lock ( heldTextures )
+		{
+			if ( !objectTexturePaths.Remove( owner, out var slots ) ) return;
+			foreach ( var path in slots )
+				if ( path is not null ) ReleaseTextureSlot( path );
+		}
+	}
 
 	/// <summary>
 	/// A file material the world holds on the device (BackendDevice.ModelMaterial): its sky's and fog's, asked
@@ -475,6 +569,15 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 				gpu.ReleaseModelMaterial( path );
 			}
 		}
+		lock ( heldTextures )
+		{
+			foreach ( var (path, entry) in heldTextures )
+			{
+				if ( entry.Owners > 0 || Application.FrameCount - entry.UsedFrame < IdleFrames ) continue;
+				heldTextures.Remove( path );
+				gpu.ReleaseTexture( path );
+			}
+		}
 	}
 
 	/// <summary><see cref="WorldMaterial"/>, made once, for what takes a material lookup (objects' draws).</summary>
@@ -493,10 +596,11 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	public GpuMaterial WorldMaterial( Material material )
 	{
 		if ( MirrorContent.Gpu is not { } gpu || material?.FilePath is not { Length: > 0 } path || material.ChangedInCode ) return MirrorContent.Material( material );
+		MirrorContent.ObserveMaterial( material );
 		lock ( heldMaterials ) return HoldMaterial( gpu, path );
 	}
 
-	GpuTexture ISceneWorldRender.Texture( Texture texture ) => WorldTexture( texture );
+	GpuTexture ISceneWorldRender.Texture( Texture texture, SceneObject owner, int slot ) => TextureFor( texture, owner, slot, SceneObjectChange.Settings, allowAsync: false );
 
 	void ISceneWorldRender.WriteMesh( SceneObject sceneObject, MeshObject mesh, SceneObjectChange change ) => ApplyMesh( sceneObject, mesh, change );
 
@@ -507,8 +611,6 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	void ISceneWorldRender.WriteAggregate( SceneObject sceneObject, AggregateObject aggregate, SceneObjectChange change ) => ApplyAggregate( sceneObject, aggregate, change );
 
 	bool ISceneWorldRender.OnDevice => MirrorContent.Gpu is not null;
-
-	GpuTexture ISceneWorldRender.TextureWhenRead( Texture texture, SceneObject waiting, SceneObjectChange change ) => TextureFor( texture, waiting, change );
 
 	/// <summary>A texture this world draws with (its fog's sky), as <see cref="MirrorContent.Texture"/> has it, but a file's held by the world.</summary>
 	public GpuTexture WorldTexture( Texture texture )
@@ -522,11 +624,12 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		}
 
 		if ( MirrorContent.Gpu is not { } gpu || texture is null || texture.IsRenderTarget || texture.MadeAtRunTime || MirrorContent.IsCaptureCube( texture ) || texture.ResourcePath is not { Length: > 0 } path ) return MirrorContent.Texture( texture );
-		lock ( heldTextures ) return heldTextures.Add( path ) ? gpu.HoldTexture( path ) : gpu.HeldTexture( path );
+		return FileTextureFor( gpu, path, null, 0, default, allowAsync: false );
 	}
 
-	// The lightmap attributes made for each bake (SceneObject.Lightmap), shared by every object lit from it; they go with it
-	readonly ConditionalWeakTable<LightmapTextures, ShaderParameters> bakedLightmaps = new();
+	// Lightmap constants contain bindless indices: reuse them only while the four images are still the same.
+	sealed record BakedLightmap( ShaderParameters Parameters, GpuTexture Indices, GpuTexture Strengths, GpuTexture Irradiance, GpuTexture Direction );
+	readonly ConditionalWeakTable<LightmapTextures, BakedLightmap> bakedLightmaps = new();
 
 	/// <summary>
 	/// The lightmap attributes of the bake <paramref name="sceneObject"/> is lit from (<see cref="SceneObject.SetLightmap"/>),
@@ -535,20 +638,24 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	/// </summary>
 	ShaderParameters BakedLightmapFor( SceneObject sceneObject )
 	{
-		if ( sceneObject.Lightmap is not { } lightmap || MirrorContent.Gpu is not { } gpu ) return null;
-		if ( bakedLightmaps.TryGetValue( lightmap, out var made ) ) return made;
+		if ( sceneObject.Lightmap is not { } lightmap || MirrorContent.Gpu is not { } gpu )
+		{
+			ReleaseObjectTextures( sceneObject );
+			return null;
+		}
 
 		const SceneObjectChange Waits = SceneObjectChange.Settings;
-		var indices = TextureFor( lightmap.Indices, sceneObject, Waits );
-		var strengths = TextureFor( lightmap.Strengths, sceneObject, Waits );
-		var irradiance = TextureFor( lightmap.Irradiance, sceneObject, Waits );
-		var direction = TextureFor( lightmap.Direction, sceneObject, Waits );
+		var indices = TextureFor( lightmap.Indices, sceneObject, 0, Waits );
+		var strengths = TextureFor( lightmap.Strengths, sceneObject, 1, Waits );
+		var irradiance = TextureFor( lightmap.Irradiance, sceneObject, 2, Waits );
+		var direction = TextureFor( lightmap.Direction, sceneObject, 3, Waits );
 		if ( indices is null || strengths is null || irradiance is null || direction is null || TexturesWaiting( sceneObject ) ) return null;
+		if ( bakedLightmaps.TryGetValue( lightmap, out var made ) && made.Indices == indices && made.Strengths == strengths && made.Irradiance == irradiance && made.Direction == direction ) return made.Parameters;
 
 		// Lightmap coordinates are in luxels
-		made = gpu.BakedLightmapParameters( [indices, strengths, irradiance, direction], new System.Numerics.Vector2( 1.0f / Math.Max( 1, lightmap.Irradiance.Width ), 1.0f / Math.Max( 1, lightmap.Irradiance.Height ) ) );
-		bakedLightmaps.AddOrUpdate( lightmap, made );
-		return made;
+		var parameters = gpu.BakedLightmapParameters( [indices, strengths, irradiance, direction], new System.Numerics.Vector2( 1.0f / Math.Max( 1, lightmap.Irradiance.Width ), 1.0f / Math.Max( 1, lightmap.Irradiance.Height ) ) );
+		bakedLightmaps.AddOrUpdate( lightmap, new( parameters, indices, strengths, irradiance, direction ) );
+		return parameters;
 	}
 
 	/// <summary>
@@ -572,11 +679,12 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		if ( MirrorContent.Gpu is not { } gpu ) return;
 
 		// Its constants made here, over its textures read by path, once they've loaded
-		var texture = TextureFor( probe.ProbeTexture, probe, SceneObjectChange.Settings );
-		var indices = TextureFor( probe.IndicesTexture, probe, SceneObjectChange.Settings );
-		var scalars = TextureFor( probe.ScalarsTexture, probe, SceneObjectChange.Settings );
+		var texture = TextureFor( probe.ProbeTexture, probe, 0, SceneObjectChange.Settings );
+		var indices = TextureFor( probe.IndicesTexture, probe, 1, SceneObjectChange.Settings );
+		var scalars = TextureFor( probe.ScalarsTexture, probe, 2, SceneObjectChange.Settings );
 		if ( !TexturesWaiting( probe ) ) volume.Attributes = gpu.LightProbeVolumeParameters( texture, indices, scalars, probe.Transform, volume.BoxMins, volume.BoxMaxs, probe.AtlasZScale, probe.AtlasZOffset );
 	}
+
 
 	/// <summary>
 	/// Create a supported render object, or null. Suns update world lighting separately.
@@ -618,6 +726,7 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	{
 		lock ( gate ) deletedFrames.Remove( sceneObject );
 		if ( !Added( sceneObject, out var obj ) ) return;
+		ReleaseObjectTextures( sceneObject );
 		added--;
 		undrawn.Remove( sceneObject );
 		if ( obj is not null ) sceneObject.RenderObject = null;
@@ -641,10 +750,14 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		}
 
 		if ( sceneObject is SceneCubemap cubemap ) StopWaitingForCube( cubemap );
-		if ( sceneObject is SceneLightProbe probe && lightProbes.Remove( probe, out var volume ) ) World.LightProbeVolumes.Remove( volume );
+		if ( sceneObject is SceneLightProbe probe && lightProbes.Remove( probe, out var volume ) )
+		{
+			World.LightProbeVolumes.Remove( volume );
+		}
 		else if ( obj is not null ) World.Remove( obj );
 		else if ( sceneObject is SceneDirectionalLight sun ) sunDirty |= suns.Remove( sun );
-		else if ( sceneObject is not SceneSkyBox && !sceneObject.OwnsRenderObject ) Count( sceneObject, -1 );
+		else if ( sceneObject is SceneSkyBox ) skiesChanged = true;
+		else if ( !sceneObject.OwnsRenderObject ) Count( sceneObject, -1 );
 	}
 
 	void Count( SceneObject sceneObject, int by )
@@ -668,9 +781,9 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 			var waiting = drawn is null && drawnModel is not null && sceneObject.RenderingEnabled;
 			if ( waiting ) WaitFor( drawnModel, sceneObject );
 
-			// A new model still being made keeps the mesh it replaces drawn until it's ready (CheckLoaded applies it then): a
-			// game rebuilding a voxel chunk's model every few frames left a hole where the chunk was in the meantime
-			if ( drawn != mesh.Mesh && !(waiting && mesh.Mesh is not null && loading.Contains( drawnModel )) )
+			// While the replacement loads a rigid mesh (e.g. a rebuilt voxel chunk) can stay visible. A skinned mesh would
+			// read the replacement's bones, flex weights and deformations instead of its own.
+			if ( drawn != mesh.Mesh && !(waiting && mesh.Mesh is { IsSkinned: false } && loading.Contains( drawnModel )) )
 			{
 				Release( mesh.Mesh );
 				Hold( drawn );
@@ -694,7 +807,6 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		{
 			// Static state controls shadow caching and world-tag filtering.
 			var flags = sceneObject.Flags;
-			mesh.CastShadows = sceneObject.CastsShadows;
 			mesh.ShadowTwoSided = flags.CastShadowsTwoSided;
 			mesh.IsStatic = flags.IsStatic;
 			mesh.IsWorld = mesh.IsStatic || flags.HasFlag( SceneObjectFlags.IsHammerGeometry );
@@ -703,8 +815,7 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 			if ( flags.WantsExecuteBefore || flags.WantsExecuteAfter )
 			{
 				var callbacks = mesh.Callbacks as BridgeDrawCallbacks ?? new BridgeDrawCallbacks( sceneObject );
-				callbacks.Before = flags.WantsExecuteBefore;
-				callbacks.After = flags.WantsExecuteAfter;
+				callbacks.Take( flags.WantsExecuteBefore, flags.WantsExecuteAfter );
 				mesh.Callbacks = callbacks;
 			}
 			else
@@ -713,12 +824,16 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 			}
 		}
 
+		if ( (change & (SceneObjectChange.Flags | Draws)) != 0 )
+			mesh.CastShadows = sceneObject.CastsShadows;
+
 		// Material changes recompute native blend flags.
 		if ( (change & (SceneObjectChange.Flags | Draws)) != 0 )
 			ApplyMeshLayers( sceneObject, mesh );
 
-		if ( (change & SceneObjectChange.Transform) != 0 )
-			mesh.Transform = sceneObject.Transform;
+		var moved = (change & SceneObjectChange.Transform) != 0;
+		var transform = moved ? sceneObject.Transform : mesh.Transform;
+		var localBounds = mesh.LocalBounds;
 
 		// Track mutable attributes, read when a view draws the object (Refresh)
 		if ( (change & SceneObjectChange.Attributes) != 0 )
@@ -758,8 +873,14 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 			var anchors = model.DeformationAnchors;
 			if ( !anchors.SequenceEqual( mesh.DeformationAnchors ) ) mesh.DeformationAnchors = anchors.ToArray();
 
-			mesh.LocalBounds = ToLocal( model.Bounds, mesh.Transform );
+			localBounds = model.HasPoseBounds ? model.AnimatedLocalBounds : ToLocal( model.Bounds, transform );
 		}
+
+		if ( sceneObject.HasExplicitBounds && (moved || meshChanged || (change & SceneObjectChange.Bounds) != 0) )
+			localBounds = ToLocal( sceneObject.WorldBounds, transform );
+
+		if ( moved || meshChanged || !localBounds.Equals( mesh.LocalBounds ) || (change & SceneObjectChange.Bounds) != 0 )
+			mesh.SetGeometry( transform, localBounds, !sceneObject.HasExplicitBounds && !meshChanged && mesh.Mesh is { IsSkinned: false } ? sceneObject.RigidCullingBounds : null );
 	}
 
 	/// <summary>An aggregate's model and fragments, or null; <paramref name="waiting"/> while its model is still loading.</summary>
@@ -861,12 +982,15 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		{
 			var flags = sceneObject.Flags;
 			SceneObject.WriteLayerFlags( instances, flags );
-			instances.CastShadows = sceneObject.CastsShadows;
 			instances.IsStatic = flags.IsStatic;
 			instances.IsWorld = instances.IsStatic || flags.HasFlag( SceneObjectFlags.IsHammerGeometry );
 			instances.LayerMatch = SceneObject.LayerMatchFor( sceneObject.LayerMatchToken );
+			instances.Overlay |= instances.LayerMatch == LayerMatch.ViewModel;
 			instances.OcclusionCulling = !flags.HasFlag( SceneObjectFlags.NoOcclusionCulling );
 		}
+
+		if ( (change & (SceneObjectChange.Flags | Draws)) != 0 )
+			instances.CastShadows = sceneObject.CastsShadows;
 
 		if ( (change & SceneObjectChange.Transform) != 0 )
 			instances.Transform = sceneObject.Transform;
@@ -926,6 +1050,7 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		mesh.LightGroup = (uint)sceneObject.LightGroup;
 
 		mesh.LayerMatch = SceneObject.LayerMatchFor( sceneObject.LayerMatchToken );
+		mesh.Overlay |= mesh.LayerMatch == LayerMatch.ViewModel;
 		mesh.RenderOrder = mesh.LayerMatch is LayerMatch.StaticOverlay or LayerMatch.ToolOverlay or LayerMatch.ToolScreenOverlay ? sceneObject.RenderOrder : 0;
 	}
 
@@ -962,12 +1087,13 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 
 		if ( MirrorContent.IsCaptureCube( texture ) )
 		{
+			ReleaseObjectTextures( cubemap );
 			var cube = MirrorContent.CaptureForProbe( texture, cubemap );
 			if ( cube is null ) uncaptured[cubemap] = texture;
 			else uncaptured.Remove( cubemap );
 			return cube;
 		}
-		return TextureFor( texture, cubemap, SceneObjectChange.Settings );
+		return TextureFor( texture, cubemap, 0, SceneObjectChange.Settings );
 	}
 
 	/// <summary>
@@ -991,7 +1117,8 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	}
 
 	// The attribute set each object draws with, someone's own whose values are the same as its own, and the sets lately shared
-	readonly Dictionary<MeshObject, RenderAttributes> sharing = new();
+	readonly record struct SharedSet( RenderAttributes Attributes, (object Store, int Version) Own, (object Store, int Version) Shared );
+	readonly Dictionary<MeshObject, SharedSet> sharing = new();
 	readonly List<RenderAttributes> shareable = new();
 
 	/// <summary>
@@ -1008,25 +1135,38 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	/// </summary>
 	RenderAttributes SharedAttributes( MeshObject mesh, RenderAttributes own, ManagedRenderAttributes values )
 	{
-		if ( sharing.TryGetValue( mesh, out var shared ) && SameValues( values, shared ) ) return shared;
+		if ( values.BorrowedValues ) return own;
+		var identity = values.ValueIdentity;
+		if ( sharing.TryGetValue( mesh, out var shared ) && shared.Attributes.ManagedValues is { BorrowedValues: false } sharedValues )
+		{
+			var version = sharedValues.ValueIdentity;
+			if ( identity == shared.Own && version == shared.Shared ) return shared.Attributes;
+			if ( values.Fingerprint() == sharedValues.Fingerprint() && values.SameValues( sharedValues ) )
+			{
+				sharing[mesh] = new( shared.Attributes, identity, version );
+				return shared.Attributes;
+			}
+		}
+
+		var hash = values.Fingerprint();
 
 		for ( int i = 0; i < shareable.Count; i++ )
 		{
 			var candidate = shareable[i];
-			if ( candidate.ManagedValues is not { IsEmpty: false } )
+			if ( candidate.ManagedValues is not { IsEmpty: false } candidateValues )
 			{
 				shareable.RemoveAt( i-- );
 				continue;
 			}
 
-			if ( !SameValues( values, candidate ) ) continue;
+			if ( candidateValues.BorrowedValues || hash != candidateValues.Fingerprint() || !values.SameValues( candidateValues ) ) continue;
 
-			sharing[mesh] = candidate;
+			sharing[mesh] = new( candidate, identity, candidateValues.ValueIdentity );
 			return candidate;
 		}
 
 		// Its own, for the next to share
-		sharing[mesh] = own;
+		sharing[mesh] = new( own, identity, identity );
 		shareable.Insert( 0, own );
 		if ( shareable.Count > MaxShareable ) shareable.RemoveAt( shareable.Count - 1 );
 		return own;
@@ -1078,8 +1218,6 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 			} );
 		}
 	}
-
-	static bool SameValues( ManagedRenderAttributes values, RenderAttributes other ) => other.ManagedValues is { } theirs && values.SameValues( theirs );
 
 	/// <summary>
 	/// Refresh dirty sun state and shared world lighting.
@@ -1140,17 +1278,26 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 			UpdateExtraSuns( lighting, sun );
 		}
 
-		// The world default is unfiltered: the 3D skybox's view does not inherit parent object tags.
-		var sky = source.GetSky();
-		lighting.SkyMaterial = WorldMaterial( sky?.Material );
-		lighting.SkyTint = sky?.SkyTint ?? Color.White;
-		lighting.SkyRotation = sky?.Transform.Rotation ?? Rotation.Identity;
-		lighting.SkyFog = SkyFogOf( sky );
+		if ( skiesChanged || skiesResourceVersion != Resource.Reloads )
+		{
+			SnapshotSkies();
+			var sky = skies.Count > 0 ? skies[^1] : default( ViewSky? );
+			lighting.SkyMaterial = sky?.Material;
+			lighting.SkyTint = sky?.Tint ?? Color.White;
+			lighting.SkyRotation = sky?.Rotation ?? Rotation.Identity;
+			lighting.SkyFog = sky?.Fog ?? default;
+		}
+		SnapshotSkybox();
 		lighting.AmbientColor = source.AmbientLightColor;
-		lighting.GradientFog = source.GradientFog.ToBorealis();
+		syncedGradientFog = source.GradientFog;
+		lighting.GradientFog = syncedGradientFog.ToBorealis();
 
-		// Per-view wind (SetWindParams).
-		SceneNative.ReadWorldWind( out var windStrength, out var windDirection );
+		var frame = Application.FrameCount;
+		if ( windFrame != frame )
+		{
+			SceneNative.ReadWorldWind( out windStrength, out windDirection );
+			windFrame = frame;
+		}
 		lighting.WindStrengthFreq = windStrength;
 		lighting.WindDirection = windDirection;
 
@@ -1161,14 +1308,101 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	static SkyFog SkyFogOf( SceneSkyBox sky ) => sky is null ? default : new SkyFog( (SkyFogType)sky.FogParams.FogType,
 		sky.FogParams.FogMinStart, sky.FogParams.FogMinEnd, sky.FogParams.FogMaxStart, sky.FogParams.FogMaxEnd );
 
+	readonly record struct ViewSky( GpuMaterial Material, Color Tint, Rotation Rotation, SkyFog Fog, uint[] Tags );
+	readonly List<ViewSky> skies = new();
+	bool skiesChanged = true;
+	int skiesResourceVersion = -1;
+	HashSet<string> skyMaterials = new( StringComparer.OrdinalIgnoreCase );
+	HashSet<string> lastSkyMaterials = new( StringComparer.OrdinalIgnoreCase );
+	static ulong windFrame = ulong.MaxValue;
+	static Vector4 windStrength, windDirection;
+
+	internal readonly record struct ViewSkybox( SceneWorld World, Vector3 Origin, float Scale, Rotation Rotation, FogSetup? Fog, FogSetup? FogWithoutSky );
+	internal ViewSkybox? Skybox { get; private set; }
+	static readonly TagSet NoFilter = new();
+
+	void SnapshotSkies()
+	{
+		skiesChanged = false;
+		skiesResourceVersion = Resource.Reloads;
+		(skyMaterials, lastSkyMaterials) = (lastSkyMaterials, skyMaterials);
+		int used = 0;
+		lock ( source.Skies )
+		{
+			foreach ( var sky in source.Skies )
+			{
+				if ( !sky.IsValid() || !sky.RenderingEnabled ) continue;
+				var tags = sky.TagTokens;
+				var tokens = used < skies.Count && skies[used].Tags.Length == tags.Count ? skies[used].Tags : tags.Count == 0 ? [] : new uint[tags.Count];
+				for ( int i = 0; i < tokens.Length; i++ ) tokens[i] = tags[i];
+				var sourceMaterial = sky.Material;
+				var material = WorldMaterial( sourceMaterial );
+				skiesChanged |= sourceMaterial is not null && material is null;
+				if ( material is not null && sourceMaterial is { ChangedInCode: false } && sourceMaterial.FilePath is { Length: > 0 } path )
+					skyMaterials.Add( path );
+				var prepared = new ViewSky( material, sky.SkyTint, sky.Transform.Rotation, SkyFogOf( sky ), tokens );
+				if ( used < skies.Count ) skies[used] = prepared;
+				else skies.Add( prepared );
+				used++;
+			}
+		}
+		if ( used < skies.Count ) skies.RemoveRange( used, skies.Count - used );
+		lock ( heldMaterials )
+		{
+			foreach ( var path in skyMaterials )
+				if ( !lastSkyMaterials.Contains( path ) && heldMaterials.TryGetValue( path, out var hold ) ) hold.Variants++;
+			foreach ( var path in lastSkyMaterials )
+				if ( !skyMaterials.Contains( path ) && heldMaterials.TryGetValue( path, out var hold ) )
+				{
+					hold.Variants--;
+					hold.AskedFrame = preparedFrames;
+				}
+		}
+		lastSkyMaterials.Clear();
+	}
+
+	void SnapshotSkybox()
+	{
+		Skybox = null;
+		if ( source.GetRenderingSkybox() is not { } box ) return;
+		var fog = box.FogOverride;
+		var validFog = fog.IsValid();
+		Skybox = new ViewSkybox( box.SkyboxWorld, box.Origin, box.Scale, box.Rotation,
+			validFog ? fog.GetSettings( source, NoFilter, NoFilter ) : null,
+			validFog ? fog.GetSettings( source, NoFilter, NoFilter, allowSceneSky: false ) : null );
+	}
+
+	ViewSky? SelectSky( ITagSet inclusion, ITagSet exclusion, ITagSet viewExclusion )
+	{
+		var include = inclusion?.GetTokens();
+		var exclude = exclusion?.GetTokens();
+		var viewExclude = viewExclusion?.GetTokens();
+		for ( int i = skies.Count - 1; i >= 0; i-- )
+		{
+			var sky = skies[i];
+			bool included = include is not { Count: > 0 }, excluded = false;
+			foreach ( var tag in sky.Tags )
+			{
+				if ( exclude?.Contains( tag ) == true || viewExclude?.Contains( tag ) == true )
+				{
+					excluded = true;
+					break;
+				}
+				included |= include?.Contains( tag ) == true;
+			}
+			if ( included && !excluded ) return sky;
+		}
+		return null;
+	}
+
 	internal void FillViewLighting( RenderView view, SceneCamera camera, in ViewSetup setup )
 	{
-		var sky = source.GetSky( setup.RenderTags ?? camera.RenderTags, camera.ExcludeTags, setup.ExcludeTags );
+		var sky = SelectSky( setup.RenderTags ?? camera.RenderTags, camera.ExcludeTags, setup.ExcludeTags );
 		view.OverridesSky = true;
-		view.SkyMaterial = WorldMaterial( sky?.Material );
-		view.SkyTint = sky?.SkyTint ?? Color.White;
-		view.SkyRotation = sky?.Transform.Rotation ?? Rotation.Identity;
-		view.SkyFog = SkyFogOf( sky );
+		view.SkyMaterial = sky?.Material;
+		view.SkyTint = sky?.Tint ?? Color.White;
+		view.SkyRotation = sky?.Rotation ?? Rotation.Identity;
+		view.SkyFog = sky?.Fog ?? default;
 
 		var from = camera.CubemapFog;
 		var to = view.CubemapFog ??= new CubemapFogSettings();

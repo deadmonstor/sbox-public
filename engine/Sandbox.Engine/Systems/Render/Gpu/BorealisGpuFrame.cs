@@ -416,7 +416,16 @@ internal sealed class BorealisGpuFrame : IDisposable
 	{
 		if ( stageConstants.Length != System.Runtime.CompilerServices.Unsafe.SizeOf<GpuViewConstants>() ) stageConstants = new byte[System.Runtime.CompilerServices.Unsafe.SizeOf<GpuViewConstants>()];
 		System.Runtime.InteropServices.MemoryMarshal.Write( stageConstants, in viewConstants );
-		RunInFrame( target, stageConstants, view, first, draw, cameraAttributes: cameraAttributes );
+		var previous = (view.PrepassDepthAvailable, view.VisibilityIdsResult);
+		(view.PrepassDepthAvailable, view.VisibilityIdsResult) = (target.PrepassDepthAvailable, target.VisibilityIdsResult);
+		try
+		{
+			RunInFrame( target, stageConstants, view, first, draw, cameraAttributes: cameraAttributes );
+		}
+		finally
+		{
+			(view.PrepassDepthAvailable, view.VisibilityIdsResult) = previous;
+		}
 	}
 
 	byte[] stageConstants = [];

@@ -41,20 +41,12 @@ internal interface ISceneWorldRender
 	/// </summary>
 	bool OnDevice { get; }
 
-	/// <summary>
-	/// A texture as the world's objects draw with it on the device, held by the world while it lives. Null without one.
-	/// </summary>
-	Borealis.GpuTexture Texture( Texture texture );
-
-	/// <summary>
-	/// A texture <paramref name="waiting"/> draws with, as <see cref="Texture"/> has it; null while the device is still reading
-	/// its file, and <paramref name="change"/> is written again once it has.
-	/// </summary>
-	Borealis.GpuTexture TextureWhenRead( Texture texture, SceneObject waiting, SceneObjectChange change );
+	/// <summary>A texture held as long as the owner references it in that slot. Null without a device.</summary>
+	Borealis.GpuTexture Texture( Texture texture, SceneObject owner, int slot = 0 );
 
 	/// <summary>
 	/// The cube an environment probe reflects: a realtime probe's capture once something has captured it (null until then, and
-	/// the probe's settings are written again when it has), or its texture's, as <see cref="TextureWhenRead"/>.
+	/// the probe's settings are written again when it has), or its file texture.
 	/// </summary>
 	Borealis.GpuTexture ProbeCube( SceneCubemap cubemap );
 
@@ -92,4 +84,7 @@ internal interface ISceneWorldRender
 	/// changed since), if anything does, so no view of the frame finds it unwritten. Nothing for a world with nothing waiting.
 	/// </summary>
 	void Sync() { }
+
+	/// <summary>Lighting assignments on public world fields are not observable as writes.</summary>
+	bool LightingFieldsChanged => false;
 }

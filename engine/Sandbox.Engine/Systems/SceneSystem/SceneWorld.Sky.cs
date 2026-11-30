@@ -10,7 +10,16 @@ public sealed partial class SceneWorld
 	/// <summary>
 	/// The 3D skybox made last for this world. Removing any skybox clears it.
 	/// </summary>
-	internal SceneSkybox3D ActiveSkybox { get; set; }
+	internal SceneSkybox3D ActiveSkybox
+	{
+		get;
+		set
+		{
+			if ( ReferenceEquals( field, value ) ) return;
+			field = value;
+			Rendering.RenderSync.MarkPending( Render );
+		}
+	}
 
 	/// <summary>
 	/// The active 3D skybox, gated by CCameraRenderer::CreateView and Add3DSkyboxLayers.

@@ -4,19 +4,21 @@
 internal sealed class SceneSkybox3D : IValid
 {
 	public SceneWorld ParentWorld { get; set; }
-	public SceneWorld SkyboxWorld { get; set; }
+	public SceneWorld SkyboxWorld { get; set { if ( field == value ) return; field = value; LightingChanged(); } }
 
-	public Vector3 Origin { get; set; }
+	public Vector3 Origin { get; set { if ( field == value ) return; field = value; LightingChanged(); } }
 	public Vector3 CameraOrigin { get; set; }
 	public Angles Angles { get; set; }
-	public float Scale { get; set; } = 16.0f;
+	public float Scale { get; set { if ( field == value ) return; field = value; LightingChanged(); } } = 16.0f;
 
 	/// <summary>
 	/// How the skybox is turned against the main world (Hammer's sky_reference angles): the skybox view sees the main view
 	/// turned and moved by its inverse. Identity for the game's skyboxes.
 	/// </summary>
-	public Rotation Rotation { get; set; } = Rotation.Identity;
-	public Fog FogOverride { get; set; }
+	public Rotation Rotation { get; set { if ( field == value ) return; field = value; LightingChanged(); } } = Rotation.Identity;
+	public Fog FogOverride { get; set { if ( field == value ) return; field = value; LightingChanged(); } }
+
+	void LightingChanged() => Rendering.RenderSync.MarkPending( ParentWorld?.Render );
 
 	internal Rendering.FogSetup? ResolveFog( SceneCamera camera ) =>
 		FogOverride.IsValid() ? FogOverride.GetSettings( camera.World, camera.RenderTags, camera.ExcludeTags ) : null;

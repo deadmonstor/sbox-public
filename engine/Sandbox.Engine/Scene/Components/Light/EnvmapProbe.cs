@@ -67,6 +67,10 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 
 	SceneCubemap _sceneObject;
 	Texture _dynamicTexture;
+	Texture _capturing;
+
+	internal Texture CaptureTarget => _dynamicTexture;
+	internal bool CapturePending => _capturing is not null && ReferenceEquals( _capturing, _dynamicTexture );
 	int _bouncesLeft;
 	int _queuedFrames;
 	float _queuedTime;
@@ -183,7 +187,16 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 	/// The texture that was baked for this envmap probe
 	/// </summary>
 	[Property, Hide]
-	public Texture BakedTexture { get; set; }
+	public Texture BakedTexture
+	{
+		get;
+		set
+		{
+			if ( field == value ) return;
+			field = value;
+			if ( Mode == EnvmapProbeMode.Baked && _sceneObject.IsValid() ) _sceneObject.Texture = value;
+		}
+	}
 
 	[Obsolete( "Use Mode to select the update mode" ), Hide]
 	public bool RenderDynamically
@@ -315,12 +328,14 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 		Transform.OnTransformChanged -= OnTransformChanged;
 
 		Dirty = false;
+		Scene?.QuickEnvmaps.Remove( this );
 
 		_sceneObject?.Delete();
 		_sceneObject = null;
 
 		_dynamicTexture?.Dispose();
 		_dynamicTexture = null;
+		_capturing = null;
 	}
 
 	protected override async Task OnLoad( LoadingContext context )
@@ -333,11 +348,11 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 			Dirty = true;
 		}
 
-		if ( Dirty )
+		if ( Dirty || CapturePending )
 		{
 			context.Title = "Rendering Envmap";
 
-			while ( Dirty )
+			while ( Dirty || CapturePending )
 			{
 				await Task.DelayRealtime( 10 );
 			}
@@ -444,6 +459,8 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 			return;
 		}
 
+		if ( CapturePending ) return;
+
 		// Update counters
 		_queuedFrames++;
 		_queuedTime += Time.Delta;
@@ -485,6 +502,7 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 
 		// Dispose old texture if it exists
 		_dynamicTexture?.Dispose();
+		Scene?.QuickEnvmaps.Remove( this );
 
 		_dynamicTexture = Texture.CreateCube( cubemapSize, cubemapSize )
 							.WithUAVBinding()
@@ -496,6 +514,30 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 	internal void RenderCubemap()
 	{
 		RenderCubemap( _dynamicTexture, CubemapRendering.GGXFilterType.Fast, RenderExcludeTags );
+	}
+
+	internal void StartScheduledCapture( Texture target, Rendering.ISceneRenderer renderer, Action<bool> completed )
+	{
+		_capturing = target;
+		Dirty = false;
+		_sceneObject?.RequiresUpdate = false;
+		CubemapRendering.Render( Scene.SceneWorld, target, WorldTransform.WithScale( 1 ), ZNear.Clamp( 1, ZFar ), ZFar.Clamp( ZNear, 1024 * 16 ), CubemapRendering.GGXFilterType.Fast, RenderExcludeTags, renderer, completed );
+	}
+
+	internal bool FinishScheduledCapture( Texture target, bool complete )
+	{
+		if ( !CapturePending || !ReferenceEquals( _capturing, target ) ) return false;
+		_capturing = null;
+		if ( !complete )
+		{
+			Dirty = true;
+			return false;
+		}
+
+		_queuedFrames = 0;
+		_queuedTime = 0;
+		if ( _bouncesLeft > 0 && UpdateStrategy == CubemapDynamicUpdate.OnEnabled ) _bouncesLeft--;
+		return true;
 	}
 
 	internal void RenderCubemap( Texture target, CubemapRendering.GGXFilterType filterType, TagSet excludeTags = null, Rendering.ISceneRenderer renderer = null )

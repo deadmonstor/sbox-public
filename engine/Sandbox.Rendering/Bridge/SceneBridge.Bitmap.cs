@@ -8,26 +8,27 @@ internal sealed partial class SceneBridge
 {
 	/// <summary>
 	/// A bitmap render on the device, as native's (<c>CCameraRenderer::RenderToBitmap</c>): the camera rendered as a texture
-	/// render (<see cref="RenderIntoTexture"/>) into an 8-bit target the bitmap's size, unflipped, then read back and written
+	/// render (<see cref="RenderIntoTexture"/>) into a target matching the bitmap's size and format, unflipped, then read back and written
 	/// into the bitmap, waiting for the GPU as native does. What it draws loads before it renders, as native's does, rather
 	/// than asynchronously as the game window's models do. Inside a render block it renders as a child view does, without the
 	/// camera's stages (<see cref="RenderBitmapInBlock"/>).
 	/// </summary>
-	public void RenderToBitmap( SceneCamera camera, Bitmap bitmap, in ViewSetup setup )
+	public unsafe void RenderToBitmap( SceneCamera camera, Bitmap bitmap, in ViewSetup setup )
 	{
 		if ( !bitmap.IsValid() || Gpu is not { } gpu ) return;
 
 		var size = bitmap.Size;
-		if ( size.x <= 1 || size.y <= 1 ) return;
+		if ( size.x < 1 || size.y < 1 || bitmap.BytesPerPixel is not (4 or 8) ) return;
 
 		if ( !Graphics.IsActive ) camera.OnPreRender( size );
 
 		var output = Output;
 		var bitmapTarget = output.BitmapTarget;
-		if ( bitmapTarget is null || bitmapTarget.Width != size.x || bitmapTarget.Height != size.y )
+		var format = bitmap.BytesPerPixel == 8 ? ImageFormat.RGBA16161616F : ImageFormat.RGBA8888;
+		if ( bitmapTarget is null || bitmapTarget.Width != size.x || bitmapTarget.Height != size.y || bitmapTarget.ImageFormat != format )
 		{
 			bitmapTarget?.Dispose();
-			output.BitmapTarget = bitmapTarget = Texture.CreateRenderTarget().WithSize( size.x, size.y ).WithFormat( ImageFormat.RGBA8888 ).Create( "Borealis.Gpu bitmap" );
+			output.BitmapTarget = bitmapTarget = Texture.CreateRenderTarget().WithSize( size.x, size.y ).WithFormat( format ).Create( "Borealis.Gpu bitmap" );
 		}
 
 		// A bitmap is never flipped (native's RenderPixels clears the flips)
@@ -54,31 +55,6 @@ internal sealed partial class SceneBridge
 			if ( device is not null ) device.AsyncModels = async;
 		}
 
-		Write( bitmap, gpu.ReadPixels( bitmapTarget ) );
-	}
-
-	/// <summary>RGBA8 pixels into a bitmap, as they are into an 8-bit one, as half floats into a float one.</summary>
-	static unsafe void Write( Bitmap bitmap, Color32[] pixels )
-	{
-		var count = bitmap.Width * bitmap.Height;
-		if ( pixels.Length < count ) return;
-
-		var destination = bitmap.GetPointer();
-		if ( bitmap.BytesPerPixel == 4 )
-		{
-			System.Runtime.InteropServices.MemoryMarshal.AsBytes( pixels.AsSpan( 0, count ) ).CopyTo( new Span<byte>( destination, count * 4 ) );
-			return;
-		}
-
-		if ( bitmap.BytesPerPixel != 8 ) return;
-		var halves = new Span<Half>( destination, count * 4 );
-		for ( int i = 0; i < count; i++ )
-		{
-			var p = pixels[i];
-			halves[i * 4 + 0] = (Half)(p.r / 255f);
-			halves[i * 4 + 1] = (Half)(p.g / 255f);
-			halves[i * 4 + 2] = (Half)(p.b / 255f);
-			halves[i * 4 + 3] = (Half)(p.a / 255f);
-		}
+		bitmapTarget.GetPixels( (0, 0, size.x, size.y), 0, 0, new Span<byte>( bitmap.GetPointer(), checked(size.x * size.y * bitmap.BytesPerPixel) ), format );
 	}
 }

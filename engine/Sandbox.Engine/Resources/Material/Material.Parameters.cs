@@ -87,6 +87,7 @@ public partial class Material
 			native.Set( "shader", ShaderSetInCode );
 			ShaderVersion++;
 			_shaderName = null;
+			NoteSetInCode();
 		}
 	}
 

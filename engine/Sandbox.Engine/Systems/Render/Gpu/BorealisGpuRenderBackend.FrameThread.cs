@@ -56,6 +56,7 @@ internal sealed partial class BorealisGpuRenderBackend
 	{
 		if ( !followsFrames || !BorealisGpuFrameThread.Draws || lendNext is not null || gpu.IsLost || list is not null ) return false;
 		JoinFrameThread();
+		Sandbox.Rendering.RenderSync.RunPending();
 
 		// What the next frame's start takes from this one, as at HandOverFrame; the uploads recorded since the last block go
 		// before the frame's blocks

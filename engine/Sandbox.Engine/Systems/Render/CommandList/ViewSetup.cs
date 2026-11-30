@@ -8,6 +8,9 @@
 [Expose]
 public struct ViewSetup
 {
+	// Scheduled envmaps finish on the drawing thread, after the last face and filter have been recorded.
+	internal Action<bool> CubeCaptured;
+
 	/// <summary>
 	/// Enables world-space light modulators for this view. Null uses the scene's normal lighting.
 	/// </summary>

@@ -71,7 +71,7 @@ internal partial class PostProcessLayers
 	/// Called for each stage during this camera's render, with the plan of the view being drawn (<paramref name="plan"/>: what
 	/// its output copy took, which the stage skips). This is called on the render thread.
 	/// </summary>
-	public void OnRenderStage( Stage stage, StagePlan plan = null )
+	public void OnRenderStage( Stage stage, StagePlan plan = null, bool prepassDepthAvailable = true )
 	{
 		if ( !Layers.TryGetValue( stage, out var list ) )
 			return;
@@ -86,6 +86,7 @@ internal partial class PostProcessLayers
 				entry.RanEarly = false;
 				continue;
 			}
+			if ( !prepassDepthAvailable && entry.EarlyQueue is not null ) continue;
 
 			// Drawn by the camera's output copy this frame (StagePlan.OutputTonemap, OutputRun)
 			if ( plan is not null && plan.TakenByOutput( entry ) ) continue;
@@ -125,6 +126,7 @@ internal partial class PostProcessLayers
 			if ( entry.CommandList is null || (plan is not null && plan.TakenByOutput( entry )) ) continue;
 			inputs |= entry.CommandList.Inputs;
 			if ( entry.ReadsMotion ) inputs |= StageInputs.Motion;
+			if ( (entry.UberRun & UberPostEffect.Bloom) != 0 ) inputs |= StageInputs.BloomObjects;
 		}
 
 		return inputs;

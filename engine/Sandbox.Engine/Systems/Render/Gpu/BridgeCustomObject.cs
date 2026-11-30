@@ -17,6 +17,8 @@ internal sealed class BridgeCustomObject : CustomObject
 		BoundsExact = source.BoundsExact;
 	}
 
+	internal override bool ReadsSceneDepth => Source.ReadsSceneDepth;
+
 	// The source's draw as a delegate, made once rather than every draw
 	Action render;
 

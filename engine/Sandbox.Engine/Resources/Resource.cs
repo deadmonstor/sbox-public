@@ -155,6 +155,7 @@ public abstract partial class Resource : IValid, IJsonConvert, BytePack.ISeriali
 	internal static void OnResourceReloaded( string resourceName, IntPtr nativePointer )
 	{
 		Log.Trace( $"Resource Reloaded: '{resourceName}'" );
+		MapGeometry.NoteResourceReload( resourceName );
 
 		if ( NativeResourceCache.TryGetValue( nativePointer.ToInt64(), out Resource resource ) )
 		{

@@ -4,22 +4,9 @@ public partial class SceneObject
 {
 	internal interface SceneObjectCallbacks : IValid
 	{
-		void OnBeforeObjectRender();
-		void OnAfterObjectRender();
+		Rendering.CommandList ExecuteBefore { get; }
+		Rendering.CommandList ExecuteAfter { get; }
 	}
 
 	internal SceneObjectCallbacks CallbackTarget;
-
-	internal void ExecuteBefore()
-	{
-		if ( !CallbackTarget.IsValid() ) return;
-		CallbackTarget.OnBeforeObjectRender();
-	}
-
-	internal void ExecuteAfter()
-	{
-		if ( !CallbackTarget.IsValid() ) return;
-
-		CallbackTarget.OnAfterObjectRender();
-	}
 }

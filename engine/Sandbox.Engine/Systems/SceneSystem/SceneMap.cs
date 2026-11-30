@@ -62,6 +62,7 @@ public sealed partial class SceneMap : IValid
 
 	// The name the map's VPK was mounted under for native resources, while the map holds it
 	string mountedVpk;
+	IDisposable deviceMount;
 
 	// The map's VPK, opened to read its world in a process without a Borealis.Gpu device (whose content keeps its own)
 	VpkFile package;
@@ -139,7 +140,15 @@ public sealed partial class SceneMap : IValid
 	private void CreateEntities( MapLoader loader )
 	{
 		loader ??= new SceneMapLoader( World, null );
-		loader.CreateEntities( entities ?? [] );
+		try
+		{
+			loader.CreateEntities( entities ?? [] );
+		}
+		catch
+		{
+			Delete();
+			throw;
+		}
 	}
 
 	/// <summary>
@@ -188,47 +197,45 @@ public sealed partial class SceneMap : IValid
 		var mountName = System.IO.Path.GetFileNameWithoutExtension( vpk );
 		using ( CpuMount.Start() ) EngineGlue.MountWorldVPK( mountName, vpk );
 
-		ContentFiles content;
-		Func<string, ModelFile> readModel;
-		if ( RenderBackend.Default is BorealisGpuRenderBackend gpu )
-		{
-			using ( CpuAddContent.Start() ) gpu.AddMapContent( fullVpk );
-			content = gpu.Services.Content;
-			readModel = path => gpu.Services.ReadModel( path ).GetAwaiter().GetResult();
-		}
-		else
-		{
-			// The map's package folder (<package>/maps/<map>.vpk) and VPK, then wherever the process has mounted files
-			var root = System.IO.Path.GetDirectoryName( System.IO.Path.GetDirectoryName( fullVpk ) );
-			var files = new ContentFiles( root ) { Resolve = BorealisGpuRenderBackend.MountedFile };
-			package = VpkFile.Open( fullVpk );
-			files.AddPackage( package );
-			content = files;
-			readModel = path => ModelFile.Load( files, path );
-		}
-
-		WorldFile world;
+		mountedVpk = mountName;
 		try
 		{
-			using var cpu = CpuReadWorld.Start();
-			world = WorldFile.Load( content, MapFolder + "/world.vwrld" );
-			entities = ReadEntities( content, world, "default_ents" );
+			ContentFiles content;
+			Func<string, ModelFile> readModel;
+			if ( RenderBackend.Default is BorealisGpuRenderBackend gpu )
+			{
+				using ( CpuAddContent.Start() ) deviceMount = gpu.AddMapContent( fullVpk );
+				content = gpu.Services.Content;
+				readModel = path => gpu.Services.ReadModel( path ).GetAwaiter().GetResult();
+			}
+			else
+			{
+				var root = System.IO.Path.GetDirectoryName( System.IO.Path.GetDirectoryName( fullVpk ) );
+				var files = new ContentFiles( root ) { Resolve = BorealisGpuRenderBackend.MountedFile };
+				package = VpkFile.Open( fullVpk );
+				files.AddPackage( package );
+				content = files;
+				readModel = path => ModelFile.Load( files, path );
+			}
+
+			WorldFile world;
+			using ( CpuReadWorld.Start() )
+			{
+				world = WorldFile.Load( content, MapFolder + "/world.vwrld" );
+				entities = ReadEntities( content, world, "default_ents" );
+			}
+			fullVpkPath = fullVpk;
+			using ( CpuGeometry.Start() ) Geometry = new MapGeometry( world, MapFolder, origin, readModel );
+			World = sceneWorld;
+			World.AddSceneMap( this );
+			return true;
 		}
 		catch ( Exception e )
 		{
-			EngineGlue.UnmountWorldVPK( mountName );
-			package?.Dispose();
-			package = null;
+			Delete();
 			Log.Warning( e, $"{this}: Unable to read the world of map {MapName}: {e.Message}" );
 			return false;
 		}
-
-		mountedVpk = mountName;
-		fullVpkPath = fullVpk;
-		using ( CpuGeometry.Start() ) Geometry = new MapGeometry( world, MapFolder, origin, readModel );
-		World = sceneWorld;
-		World.AddSceneMap( this );
-		return true;
 	}
 
 	/// <summary>
@@ -323,6 +330,9 @@ public sealed partial class SceneMap : IValid
 			EngineGlue.UnmountWorldVPK( mountedVpk );
 			mountedVpk = null;
 		}
+
+		deviceMount?.Dispose();
+		deviceMount = null;
 
 		package?.Dispose();
 		package = null;

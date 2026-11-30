@@ -114,7 +114,8 @@ internal static class MirrorContent
 				return gpu.ReadModelAsync( external => weak.TryGetTarget( out var alive ) && !alive.native.IsNull ? alive.ReadRenderModel( external ) : null,
 					SceneObject.ModelDraws.For( m ).Draws, static ( draws, mesh, draw ) => RuntimeDrawSource( draws, mesh, draw ) is not null );
 			} );
-			mesh = gpu.MakeModel( read, model, CreateRuntimeMesh, out pending );
+			mesh = gpu.MakeModel( read, SceneObject.ModelDraws.For( model ).Draws, RuntimeDrawMaterial,
+				ulong.MaxValue, drawFastPath: true, generateLevels: false, out pending );
 			if ( pending ) return null;
 			runtimeReads.Remove( model );
 			if ( mesh is null && read.Exception?.GetBaseException() is { } e ) Log.Warning( e, $"Couldn't read run-time model {model.Name}: {e.Message}" );
@@ -195,6 +196,7 @@ internal static class MirrorContent
 	static MirrorContent()
 	{
 		Sandbox.Material.Reloaded += Reloaded;
+		Sandbox.Material.SetInCodeChanged += Follow;
 	}
 
 	static void Reloaded( Sandbox.Material material )
@@ -219,6 +221,11 @@ internal static class MirrorContent
 		}
 	}
 
+	/// <summary>A used material must be resolved again instead of keeping its previous GPU material.</summary>
+	internal static event Action<Material> MaterialReplaced;
+
+	internal static void ObserveMaterial( Material material ) => setMaterials.GetOrCreateValue( material );
+
 	/// <summary>
 	/// A material as its compiled file (a copy's being its original's), or as its shader for one made in code
 	/// (<see cref="Sandbox.Material.MadeFromShader"/>, which needn't have a name), on the shader code gave it if it did
@@ -235,19 +242,15 @@ internal static class MirrorContent
 		var path = material.FilePath;
 		var madeFrom = material.MadeFromShader;
 		if ( string.IsNullOrEmpty( path ) && madeFrom is null ) return null;
+		var made = setMaterials.GetOrCreateValue( material );
 		if ( !material.ChangedInCode ) return gpu.LoadMaterial( path );
 
-		var made = setMaterials.GetOrCreateValue( material );
 		lock ( made )
 		{
 			if ( made.Material is null || made.ShaderVersion != material.ShaderVersion )
 			{
-				Sandbox.Material.SetInCodeChanged ??= Follow;
 				var (values, textures) = Lower( material.SetInCode );
 				var shader = material.ShaderSetInCode;
-
-				// The one made at the shader before was this material's alone: given back, freed at the next frame's start
-				var replaced = made.Owned;
 
 				// Made in code from a shader: the shader's defaults, its textures native's (their defaults, or the error texture),
 				// then what's set
@@ -271,10 +274,9 @@ internal static class MirrorContent
 					}
 				}
 
-				made.Took( material.SetInCode );
+				made.Took( material.SetInCode, textures );
 				made.Features = material.FeaturesSetInCode;
-				made.Owned = new OwnedMaterial( gpu, made.Material );
-				replaced?.Release();
+				if ( made.Material is not null ) ownedMaterials.Add( made.Material, new OwnedMaterial( gpu, made.Material ) );
 			}
 
 			return made.Material;
@@ -302,16 +304,22 @@ internal static class MirrorContent
 
 		lock ( made )
 		{
-			if ( made.Material is null || made.Version == material.SetInCodeVersion ) return;
+			if ( made.Version == material.SetInCodeVersion ) return;
+			if ( made.Material is null || made.ShaderVersion != material.ShaderVersion )
+			{
+				MaterialReplaced?.Invoke( material );
+				return;
+			}
 
 			var set = material.SetInCode;
+			bool rebuild = false;
 			if ( set is Dictionary<string, object> own )
 			{
-				foreach ( var (name, value) in own ) FollowOne( gpu, made, name, value );
+				foreach ( var (name, value) in own ) rebuild |= !FollowOne( gpu, made, name, value );
 			}
 			else if ( set is not null )
 			{
-				foreach ( var (name, value) in set ) FollowOne( gpu, made, name, value );
+				foreach ( var (name, value) in set ) rebuild |= !FollowOne( gpu, made, name, value );
 			}
 
 			// A texture code cleared (Material.Set( name, null )): the material's own back on this very material, which draws
@@ -327,10 +335,15 @@ internal static class MirrorContent
 				foreach ( var name in gone ?? [] )
 				{
 					made.Textures.Remove( name );
-					if ( !gpu.ResetTextureOnMaterial( made.Material, name ) ) made.Material = null;
+					if ( !gpu.ResetTextureOnMaterial( made.Material, name ) ) rebuild = true;
 				}
+			}
 
-				if ( made.Material is null ) return;
+			if ( rebuild )
+			{
+				made.Material = null;
+				MaterialReplaced?.Invoke( material );
+				return;
 			}
 
 			if ( !ReferenceEquals( made.Features, material.FeaturesSetInCode ) ) gpu.SetFeaturesOnMaterial( made.Material, material.FeaturesSetInCode );
@@ -341,25 +354,33 @@ internal static class MirrorContent
 	}
 
 	/// <summary>One value or texture set in code on a material's copy (<see cref="Follow"/>): a value only when it changed.</summary>
-	static void FollowOne( BackendDevice gpu, SetMaterial made, string name, object value )
+	static bool FollowOne( BackendDevice gpu, SetMaterial made, string name, object value )
 	{
 		if ( value is Vector4 v )
 		{
-			if ( made.Values.TryGetValue( name, out var old ) && old == v ) return;
+			if ( made.Values.TryGetValue( name, out var old ) && old == v ) return true;
 			gpu.SetValueOnMaterial( made.Material, name, [v.x, v.y, v.z, v.w] );
 			made.Values[name] = v;
 		}
 		else if ( value is int i )
 		{
-			if ( made.Ints.TryGetValue( name, out var was ) && was == i ) return;
+			if ( made.Ints.TryGetValue( name, out var was ) && was == i ) return true;
 			gpu.SetIntOnMaterial( made.Material, name, i );
 			made.Ints[name] = i;
 		}
-		else if ( value is Sandbox.Texture t && Texture( t ) is { } texture )
+		else if ( value is Sandbox.Texture t )
 		{
-			gpu.SetTextureOnMaterial( made.Material, name, texture );
-			made.Textures.Add( name );
+			if ( t.IsValid && Texture( t ) is { IsValid: true } texture )
+			{
+				gpu.SetTextureOnMaterial( made.Material, name, texture );
+				made.Textures.Add( name );
+			}
+			else if ( made.Textures.Remove( name ) )
+			{
+				return gpu.ResetTextureOnMaterial( made.Material, name );
+			}
 		}
+		return true;
 	}
 
 	/// <summary>Values set in code as shader variables: vectors, and textures Borealis.Gpu has.</summary>
@@ -371,7 +392,7 @@ internal static class MirrorContent
 		{
 			if ( value is Vector4 v ) values[name] = [v.x, v.y, v.z, v.w];
 			else if ( value is int i ) values[name] = [i, 0, 0, 0];
-			else if ( value is Sandbox.Texture t && Texture( t ) is { } texture ) textures[name] = texture;
+			else if ( value is Sandbox.Texture { IsValid: true } t && Texture( t ) is { IsValid: true } texture ) textures[name] = texture;
 		}
 
 		return (values, textures);
@@ -380,12 +401,6 @@ internal static class MirrorContent
 	sealed class SetMaterial
 	{
 		public GpuMaterial Material;
-
-		/// <summary>
-		/// <see cref="Material"/>, made for this material alone: given back when a shader set makes it again, or once the
-		/// material (and so this) is collected. What borrows it (the engine drawer's backing) leaves it to this.
-		/// </summary>
-		public OwnedMaterial Owned;
 
 		public int Version;
 
@@ -407,22 +422,24 @@ internal static class MirrorContent
 		/// <summary>The textures set in code it holds: one gone from the set is put back (<see cref="Follow"/>).</summary>
 		public readonly HashSet<string> Textures = new( StringComparer.OrdinalIgnoreCase );
 
-		public void Took( IReadOnlyDictionary<string, object> set )
+		public void Took( IReadOnlyDictionary<string, object> set, Dictionary<string, GpuTexture> textures )
 		{
 			Values.Clear();
 			Ints.Clear();
 			Textures.Clear();
+			Textures.UnionWith( textures.Keys );
 			if ( set is null ) return;
 			foreach ( var (name, value) in set )
 			{
 				if ( value is Vector4 v ) Values[name] = v;
 				else if ( value is int i ) Ints[name] = i;
-				else if ( value is Sandbox.Texture ) Textures.Add( name );
 			}
 		}
 	}
 
 	static readonly ConditionalWeakTable<Sandbox.Material, SetMaterial> setMaterials = new();
+	// Keep each private backing with the GPU material itself, including meshes that still use a superseded material.
+	static readonly ConditionalWeakTable<GpuMaterial, OwnedMaterial> ownedMaterials = new();
 
 	public static GpuTexture Texture( Texture texture )
 	{
@@ -439,9 +456,6 @@ internal static class MirrorContent
 		// layer) is the engine's copy on the device: its path is only its name
 		var engine = RenderBackend.Default as BorealisGpuRenderBackend;
 		if ( engine is not null && texture.IsValid && (texture.IsRenderTarget || texture.MadeAtRunTime) ) return engine.BorealisViewOf( texture );
-
-		var path = texture.ResourcePath;
-		if ( !string.IsNullOrEmpty( path ) ) return gpu.LoadTexture( path );
 
 		// A material's texture (a sky's cubemap for fog and sky lighting) is the material's, read by its path
 		if ( Sandbox.Texture.MaterialOrigins.TryGetValue( texture, out var origin ) && origin is Sandbox.Texture.MaterialOrigin o )
@@ -514,7 +528,7 @@ internal static class MirrorContent
 	}
 
 	/// <summary>Whether an engine texture is a cube made at run time for compute to write (a realtime probe's), which <see cref="CaptureCube"/> captures into.</summary>
-	public static bool IsCaptureCube( Texture texture ) => texture is not null && texture.Depth == 6 && texture.UAVAccess;
+	public static bool IsCaptureCube( Texture texture ) => texture is not null && texture.Desc.IsCube && texture.UAVAccess;
 
 	/// <summary>Read a realtime cube or subscribe the probe to this exact texture's first allocation.</summary>
 	public static GpuTexture CaptureForProbe( Texture texture, SceneCubemap probe )
@@ -631,8 +645,21 @@ internal static class MirrorContent
 	/// </summary>
 	public static void SetChanged( ManagedRenderAttributes attributes, int version, ShaderParameters into )
 	{
-		foreach ( var (token, value) in attributes.ValuesSince( version ) ) Set( into, new StringToken( token ), value );
+		SetValues( attributes, version, into );
 		foreach ( var (token, value) in attributes.CombosSince( version ) ) into.SetCombo( new StringToken( token ), value );
+	}
+
+	static void SetValues( ManagedRenderAttributes attributes, int version, ShaderParameters into )
+	{
+		var entries = attributes.ValuesSince( version ).GetEnumerator();
+		while ( entries.MoveNext() )
+		{
+			var (token, value) = entries.Current;
+			var name = new StringToken( token );
+			if ( entries.CurrentIntegerBits is not { } bits ) Set( into, name, value );
+			else if ( ((float[])value)[0] < 0 ) into.Set( name, unchecked((int)bits) );
+			else into.Set( name, bits );
+		}
 	}
 
 	/// <summary>
@@ -682,8 +709,16 @@ internal static class MirrorContent
 			case float[] { Length: 3 } f: parameters.Set( name, new Vector3( f[0], f[1], f[2] ) ); break;
 			case float[] { Length: 4 } f: parameters.Set( name, new Vector4( f[0], f[1], f[2], f[3] ) ); break;
 			case float[] { Length: 16 } f: parameters.Set( name, MemoryMarshal.Read<Matrix>( MemoryMarshal.AsBytes( f.AsSpan() ) ) ); break;
-			case ManagedRenderAttributes.TextureValue t when Texture( t.Texture ) is { } texture: parameters.Set( name, texture, t.Mip ); break;
-			case Sandbox.GpuBuffer b when Buffer( b ) is { } buffer: parameters.Set( name, buffer ); break;
+			case ManagedRenderAttributes.TextureValue { Texture: { IsRenderTarget: true } source, Mip: var mip }
+				when parameters is BackendParameters backend && !IsCaptureCube( source ):
+				{
+					backend.SetLiveTexture( name, () => source.IsValid
+						? ViewCapture( source ) ?? (RenderBackend.Default as BorealisGpuRenderBackend)?.BorealisViewOf( source )
+						: null, mip );
+					break;
+				}
+			case ManagedRenderAttributes.TextureValue t: parameters.Set( name, Texture( t.Texture ), t.Mip ); break;
+			case Sandbox.GpuBuffer b: parameters.Set( name, Buffer( b ) ); break;
 			// RenderAttributes.SetData: a constant buffer's bytes (a game's per-frame constants on Scene.RenderAttributes)
 			case byte[] data: parameters.SetData( name, data ); break;
 		}
@@ -724,13 +759,13 @@ internal static class MirrorContent
 		var shape = Shape( shadow );
 		if ( converted.Parameters is not null && shape == converted.Shape )
 		{
-			foreach ( var (token, value) in shadow.ValuesSince( converted.Version ) ) Set( converted.Parameters, new StringToken( token ), value );
+			SetValues( shadow, converted.Version, converted.Parameters );
 			converted.Version = shadow.Version;
 			return converted.Parameters;
 		}
 
 		var parameters = gpu.CreateParameters();
-		foreach ( var (token, value) in shadow.Values ) Set( parameters, new StringToken( token ), value );
+		SetValues( shadow, NeverCopied, parameters );
 
 		foreach ( var (token, value) in shadow.Combos ) parameters.SetCombo( new StringToken( token ), value );
 		converted.Parameters = parameters;

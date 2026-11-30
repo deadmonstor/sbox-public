@@ -210,19 +210,11 @@ internal sealed class BorealisGpuUpscaler : IDisposable
 	}
 
 	/// <summary>
-	/// Tells a camera cut from a camera's pose frame to frame: a jump of more than <see cref="TeleportDistance"/> or a turn of
-	/// more than <see cref="TeleportAngle"/> degrees in one frame (a teleport, a respawn), another world (a map or scene
-	/// change), or frames it didn't render in between (a switch to another camera and back, a loading screen). The first
-	/// frame is a cut. A camera rendered twice in a frame isn't.
+	/// Tells a camera cut from a camera's pose, another world, or frames it didn't render in between (a switch
+	/// to another camera and back, a loading screen). The first frame is a cut. A camera rendered twice in a frame isn't.
 	/// </summary>
 	internal struct CutDetector
 	{
-		/// <summary>The most a camera moves in a frame without cutting: 256 inches, about 6.5 metres.</summary>
-		public const float TeleportDistance = 256.0f;
-
-		/// <summary>The most a camera turns in a frame without cutting, in degrees.</summary>
-		public const float TeleportAngle = 45.0f;
-
 		Vector3 position;
 		Rotation rotation;
 		object world;
@@ -233,7 +225,7 @@ internal sealed class BorealisGpuUpscaler : IDisposable
 		public bool Cut( Vector3 position, Rotation rotation, object world, ulong frame )
 		{
 			var cut = !seen || frame > this.frame + 1 || !ReferenceEquals( world, this.world )
-				|| position.Distance( this.position ) > TeleportDistance || rotation.Distance( this.rotation ) > TeleportAngle;
+				|| Borealis.RenderView.PoseCutsHistory( this.position, this.rotation, position, rotation );
 			(this.position, this.rotation, this.world, this.frame, seen) = (position, rotation, world, frame, true);
 			return cut;
 		}
@@ -275,8 +267,6 @@ internal sealed class BorealisGpuUpscaler : IDisposable
 	{
 		if ( temporal is null ) return;
 
-		// What it recorded may still be on the GPU: a settings change, so a wait is fine
-		backend.WaitIdle();
 		temporal.Dispose();
 		temporal = null;
 	}
@@ -335,9 +325,12 @@ internal sealed class BorealisGpuUpscaler : IDisposable
 			motionMaterial ??= Material.FromShader( "shaders/motion_vectors.shader" );
 			reactiveMaterial ??= Material.FromShader( "shaders/reactive_mask_generate.shader" );
 			reactiveAttributes ??= RenderAttributes.CreateManaged();
+			motionAttributes ??= RenderAttributes.CreateManaged();
 			if ( debugReactiveMask ) reactiveDebugMaterial ??= Material.FromShader( "shaders/reactive_mask_debug.shader" );
 		}
 	}
+
+	RenderAttributes motionAttributes;
 
 	static Texture Target( Texture existing, Vector2Int size, ImageFormat format, string name )
 	{
@@ -384,11 +377,13 @@ internal sealed class BorealisGpuUpscaler : IDisposable
 			Graphics.RenderTarget = motionTarget;
 			Graphics.Viewport = renderViewport;
 			Graphics.Clear( Color.Transparent, true, false, false );
-			Graphics.Blit( motionMaterial );
+			var overlays = frame.ReactiveDepth;
+			motionAttributes.Set( "HasMotionOverlayDepth", overlays is not null );
+			motionAttributes.Set( "MotionOverlayDepth", overlays );
+			Graphics.Blit( motionMaterial, motionAttributes );
 
 			// The overlays drawn again depth only, translucent ones too, as native's mask has them; without any, the frame's depth
 			// in the overlays' range (custom objects' only)
-			var overlays = frame.ReactiveDepth;
 			reactiveAttributes.Set( ReactiveDepth, overlays ?? sceneDepth );
 			reactiveAttributes.Set( ReactiveDepthThreshold, overlays is not null ? NativeReactiveThreshold : 1.0f - Borealis.GameOverlayLayer.DepthRange - 0.0001f );
 			Graphics.RenderTarget = reactiveTarget;
@@ -420,7 +415,14 @@ internal sealed class BorealisGpuUpscaler : IDisposable
 
 			case Mode.Fsr3:
 			case Mode.Dlss:
-				if ( !temporalReady || !Temporal( color, zNear, verticalFov ) ) backend.StretchBlit( color, renderViewport, output, displayViewport );
+				if ( !temporalReady || !Temporal( color, zNear, verticalFov ) )
+				{
+					// The next dispatch cannot use history from before a frame we presented without the upscaler.
+					resetHistory = true;
+					jitterIndex = 0;
+					lastDispatch = -1;
+					backend.StretchBlit( color, renderViewport, output, displayViewport );
+				}
 				break;
 
 			default:
@@ -492,7 +494,6 @@ internal sealed class BorealisGpuUpscaler : IDisposable
 		// Wall-clock time between dispatches, clamped as native's (a hitch decays the history hard for one frame otherwise)
 		var now = RealTime.NowDouble;
 		var delta = lastDispatch < 0 ? 16.6f : Math.Clamp( (float)((now - lastDispatch) * 1000.0), 1.0f, 100.0f );
-		lastDispatch = now;
 
 		var settings = new TemporalUpscaler.Frame
 		{
@@ -505,8 +506,10 @@ internal sealed class BorealisGpuUpscaler : IDisposable
 			Reset = resetHistory,
 		};
 
+		if ( !backend.UpscaleTemporal( temporal, color, temporalDepth, motionVectors, reactiveMask, output, settings ) ) return false;
+		lastDispatch = now;
 		resetHistory = false;
-		return backend.UpscaleTemporal( temporal, color, temporalDepth, motionVectors, reactiveMask, output, settings );
+		return true;
 	}
 
 	public void Dispose()

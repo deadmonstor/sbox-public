@@ -12,8 +12,7 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 	// A registration as a frame draws it: the list and its flags when the frame was prepared
 	readonly record struct TakenCommandList( CommandList List, CommandList.Flag Flags );
 
-	// The registrations a prepared view runs, kept on its scene camera (SceneCamera.TakenCommandLists): this component's
-	// copy for that view. Its lists are reused from one preparation to the next.
+	// A published snapshot is immutable and can be used by every view prepared by this component.
 	sealed class TakenCommandLists( CameraComponent owner )
 	{
 		public readonly CameraComponent Owner = owner;
@@ -30,9 +29,8 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 	readonly Lock _commandListLock = new();
 	readonly Dictionary<Stage, List<CommandListEntry>> commandlists = new();
 
-	// This component's copy for each scene camera it prepared, reused when another component's copy (the editor's camera
-	// takes its own, then the main camera's) was put on the camera since
-	readonly System.Runtime.CompilerServices.ConditionalWeakTable<SceneCamera, TakenCommandLists> takenByCamera = new();
+	TakenCommandLists snapshot;
+	int flagsRevision;
 
 	/// <summary>
 	/// Add a command list to the render
@@ -56,6 +54,7 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 				index--;
 
 			list.Insert( index, new CommandListEntry( order, buffer ) );
+			snapshot = null;
 		}
 	}
 
@@ -69,7 +68,7 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 			if ( !commandlists.TryGetValue( stage, out var list ) )
 				return;
 
-			RemoveCommandListEntries( list, buffer );
+			if ( RemoveCommandListEntries( list, buffer ) ) snapshot = null;
 		}
 	}
 
@@ -82,7 +81,7 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 		{
 			foreach ( var list in commandlists.Values )
 			{
-				RemoveCommandListEntries( list, buffer );
+				if ( RemoveCommandListEntries( list, buffer ) ) snapshot = null;
 			}
 		}
 	}
@@ -90,13 +89,15 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 	/// <summary>
 	/// Remove matching registrations without allocating a capturing predicate. Caller holds the lock.
 	/// </summary>
-	private static void RemoveCommandListEntries( List<CommandListEntry> list, CommandList buffer )
+	private static bool RemoveCommandListEntries( List<CommandListEntry> list, CommandList buffer )
 	{
+		var count = list.Count;
 		for ( var i = list.Count - 1; i >= 0; i-- )
 		{
 			if ( list[i].List == buffer )
 				list.RemoveAt( i );
 		}
+		return list.Count != count;
 	}
 
 	/// <summary>
@@ -107,8 +108,11 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 		lock ( _commandListLock )
 		{
 			// Retain capacity for callers that clear and rebuild registrations every frame.
-			if ( commandlists.TryGetValue( stage, out var list ) )
+			if ( commandlists.TryGetValue( stage, out var list ) && list.Count != 0 )
+			{
 				list.Clear();
+				snapshot = null;
+			}
 		}
 	}
 
@@ -120,7 +124,11 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 		lock ( _commandListLock )
 		{
 			foreach ( var list in commandlists.Values )
+			{
+				if ( list.Count == 0 ) continue;
 				list.Clear();
+				snapshot = null;
+			}
 		}
 	}
 
@@ -150,33 +158,33 @@ public sealed partial class CameraComponent : Component, Component.ExecuteInEdit
 	{
 		if ( camera is null || !ThreadSafe.IsMainThread || ThreadSafe.IsRenderThread || Graphics.IsActive || RenderSync.RenderThreadDrawing ) return;
 
-		var taken = TakenFor( camera );
-		if ( taken is null )
-		{
-			if ( !takenByCamera.TryGetValue( camera, out taken ) )
-			{
-				taken = new TakenCommandLists( this );
-				takenByCamera.Add( camera, taken );
-			}
-
-			camera.TakenCommandLists = taken;
-		}
-
 		lock ( _commandListLock )
 		{
-			foreach ( var (stage, list) in commandlists )
+			var revision = CommandList.FlagsRevision;
+			if ( snapshot is null || flagsRevision != revision && !FlagsMatchSnapshot() )
 			{
-				if ( !taken.Stages.TryGetValue( stage, out var lists ) )
+				var taken = new TakenCommandLists( this );
+				foreach ( var (stage, list) in commandlists )
 				{
-					lists = new List<TakenCommandList>( list.Count );
-					taken.Stages[stage] = lists;
+					if ( list.Count == 0 ) continue;
+					var lists = new List<TakenCommandList>( list.Count );
+					foreach ( var entry in list )
+						lists.Add( new TakenCommandList( entry.List, entry.List.Flags ) );
+					taken.Stages.Add( stage, lists );
 				}
-
-				lists.Clear();
-				foreach ( var entry in list )
-					lists.Add( new TakenCommandList( entry.List, entry.List.Flags ) );
+				snapshot = taken;
 			}
+			flagsRevision = revision;
+			camera.TakenCommandLists = snapshot;
 		}
+	}
+
+	bool FlagsMatchSnapshot()
+	{
+		foreach ( var lists in snapshot.Stages.Values )
+			foreach ( var entry in lists )
+				if ( entry.Flags != entry.List.Flags ) return false;
+		return true;
 	}
 
 	/// <summary>

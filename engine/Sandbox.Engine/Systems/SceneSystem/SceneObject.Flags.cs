@@ -158,18 +158,36 @@ public partial class SceneObject
 		if ( translucency )
 		{
 			var draws = ModelDraws.For( model );
-			var materials = DrawMaterials( draws );
-			var translucent = 0;
-			foreach ( var material in materials )
+			TranslucencyType type;
+			if ( TryGetSharedDrawKey( out var shared ) )
 			{
-				if ( material is not null && material.native.GetIntAttributeOrDefault( TranslucentName, 0 ) != 0 ) translucent++;
+				lock ( draws.GroupMaterials )
+				{
+					if ( draws.MaterialFlagsReload != Resource.Reloads ) InvalidateDrawFlags( draws );
+					if ( !draws.GroupTranslucency.TryGetValue( shared.Group, out type ) )
+						draws.GroupTranslucency[shared.Group] = type = MaterialTranslucency( DrawMaterials( draws ) );
+				}
 			}
-
-			var type = translucent == 0 ? TranslucencyType.Opaque : translucent == materials.Length ? TranslucencyType.Full : TranslucencyType.Partial;
+			else type = MaterialTranslucency( DrawMaterials( draws ) );
 			flags = (flags & ~TranslucencyFlags) | (ComputeTranslucency( type, _instanceFlags ) & TranslucencyFlags & ~InternalFlags);
 		}
 
 		_flags = UpdateFlagsFromMaterials( flags );
+	}
+
+	static TranslucencyType MaterialTranslucency( Material[] materials )
+	{
+		var translucent = 0;
+		foreach ( var material in materials )
+			if ( material is not null && material.native.GetIntAttributeOrDefault( TranslucentName, 0 ) != 0 ) translucent++;
+		return translucent == 0 ? TranslucencyType.Opaque : translucent == materials.Length ? TranslucencyType.Full : TranslucencyType.Partial;
+	}
+
+	static void InvalidateDrawFlags( ModelDraws draws )
+	{
+		draws.MaterialFlagsReload = Resource.Reloads;
+		draws.MaterialFlags.Clear();
+		draws.GroupTranslucency.Clear();
 	}
 
 	/// <summary>
@@ -182,9 +200,29 @@ public partial class SceneObject
 		var model = Model;
 		if ( model is null || model.native.IsNull ) return flags;
 
+		LightProbeSetInCode = false;
+		var draws = ModelDraws.For( model );
+		(ObjectFlags Material, bool Overlay) resolved;
+		if ( RenderBackend.Default is BorealisGpuRenderBackend && TryGetSharedDrawKey( out var shared ) )
+		{
+			lock ( draws.GroupMaterials )
+			{
+				if ( draws.MaterialFlagsReload != Resource.Reloads ) InvalidateDrawFlags( draws );
+				var key = (shared.Group, shared.Lightmap);
+				if ( !draws.MaterialFlags.TryGetValue( key, out resolved ) )
+					draws.MaterialFlags[key] = resolved = ResolveMaterialFlags( model, draws );
+			}
+		}
+		else resolved = ResolveMaterialFlags( model, draws );
+
+		if ( resolved.Overlay ) _layerMatch = StaticOverlayLayerToken;
+		return (flags & ~MaterialFlags) | resolved.Material;
+	}
+
+	(ObjectFlags Material, bool Overlay) ResolveMaterialFlags( Model model, ModelDraws draws )
+	{
 		var controlled = ObjectFlags.MaterialSupportsShadows;
 		var overlay = false;
-		LightProbeSetInCode = false;
 		int count = 0, notCastingShadows = 0;
 
 		void Add( Material material, int drawFlags )
@@ -224,7 +262,6 @@ public partial class SceneObject
 		}
 		else
 		{
-			var draws = ModelDraws.For( model );
 			var materials = DrawMaterials( draws );
 			for ( int i = 0; i < materials.Length; i++ )
 			{
@@ -235,13 +272,6 @@ public partial class SceneObject
 		}
 
 		if ( count == notCastingShadows ) controlled &= ~ObjectFlags.MaterialSupportsShadows;
-		flags = (flags & ~MaterialFlags) | controlled;
-
-		if ( overlay ) _layerMatch = StaticOverlayLayerToken;
-
-		// The standard pipeline's updater, installed only with a Vulkan device: a translucent override list entry makes the
-		// object translucent
-
-		return flags;
+		return (controlled, overlay);
 	}
 }

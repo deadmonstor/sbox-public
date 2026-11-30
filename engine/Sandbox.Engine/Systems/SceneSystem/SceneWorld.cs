@@ -13,6 +13,8 @@ public sealed partial class SceneWorld : IHandle
 	[SkipHotload]
 	internal static HashSet<SceneWorld> All = new HashSet<SceneWorld>();
 
+	internal static ulong AddedVersion { get; private set; }
+
 	internal HashSet<SceneObject> InternalSceneObjects { get; set; } = new();
 
 	/// <summary>
@@ -52,6 +54,7 @@ public sealed partial class SceneWorld : IHandle
 	{
 		FogVolumes.Add( volume );
 		FogVolumesVersion++;
+		Rendering.RenderSync.MarkPending( Render );
 	}
 
 	internal void RemoveFogVolume( SceneFogVolume volume )
@@ -63,9 +66,14 @@ public sealed partial class SceneWorld : IHandle
 		FogVolumes[index] = FogVolumes[^1];
 		FogVolumes.RemoveAt( FogVolumes.Count - 1 );
 		FogVolumesVersion++;
+		Rendering.RenderSync.MarkPending( Render );
 	}
 
-	internal void FogVolumeChanged() => FogVolumesVersion++;
+	internal void FogVolumeChanged()
+	{
+		FogVolumesVersion++;
+		Rendering.RenderSync.MarkPending( Render );
+	}
 
 	/// <summary>
 	/// This world's culling boxes (<see cref="SceneCullingBox"/>), which hide its objects in every view of it.
@@ -82,14 +90,20 @@ public sealed partial class SceneWorld : IHandle
 	{
 		CullingBoxes.Add( box );
 		CullingBoxesVersion++;
+		Rendering.RenderSync.MarkPending( Render );
 	}
 
 	internal void RemoveCullingBox( SceneCullingBox box )
 	{
-		if ( CullingBoxes.Remove( box ) ) CullingBoxesVersion++;
+		if ( !CullingBoxes.Remove( box ) ) return;
+		CullingBoxChanged();
 	}
 
-	internal void CullingBoxChanged() => CullingBoxesVersion++;
+	internal void CullingBoxChanged()
+	{
+		CullingBoxesVersion++;
+		Rendering.RenderSync.MarkPending( Render );
+	}
 
 	internal HashSet<SceneMap> InternalSceneMaps { get; set; } = new();
 
@@ -159,6 +173,7 @@ public sealed partial class SceneWorld : IHandle
 		IsTransient = true;
 		_alive = true;
 		All.Add( this );
+		AddedVersion++;
 	}
 
 	/// <summary>
@@ -315,6 +330,7 @@ public sealed partial class SceneWorld : IHandle
 			// No PVS is set (owner, 2026-11-18): maps don't build one
 			MapsVersion++;
 		}
+		Rendering.RenderSync.MarkPending( Render );
 	}
 
 
@@ -329,5 +345,6 @@ public sealed partial class SceneWorld : IHandle
 
 			MapsVersion++;
 		}
+		Rendering.RenderSync.MarkPending( Render );
 	}
 }

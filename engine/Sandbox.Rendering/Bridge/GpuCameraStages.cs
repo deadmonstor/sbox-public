@@ -79,6 +79,38 @@ internal sealed class GpuCameraStages : IRenderStages, IDisposable
 	public bool MayDrawAt( RenderStage stage )
 		=> Camera is not null && Frame is not null && View is not null && (Plan?.DrawsInScene( (Stage)stage ) ?? Camera.MayDrawAt( (Stage)stage ));
 
+	public FrameResources ReadsAt( RenderStage stage )
+	{
+		if ( Camera is null || Frame is null || View is null || !RendersInsideFrame( stage ) ) return FrameResources.None;
+		if ( Plan is { } plan )
+		{
+			foreach ( ref readonly var step in plan.Steps )
+			{
+				if ( step.Kind == StageStepKind.Stage && step.Stage == (Stage)stage )
+					return step.Draws ? ReadsInputs( step.Inputs ) : FrameResources.None;
+			}
+		}
+
+		return Camera.MayDrawAt( (Stage)stage ) ? ReadsInputs( ((IStageContents)Camera).InputsAt( (Stage)stage, Plan ) ) : FrameResources.None;
+	}
+
+	static FrameResources ReadsInputs( StageInputs inputs )
+	{
+		var reads = FrameResources.Untracked;
+		if ( (inputs & StageInputs.Depth) != 0 ) reads |= FrameResources.Depth;
+		// A stage's scene normals may be reconstructed from depth. The optional ID-normal input is declared by the early effect.
+		if ( (inputs & StageInputs.Normals) != 0 ) reads |= FrameResources.DepthChain;
+		if ( (inputs & StageInputs.SunShadows) != 0 ) reads |= FrameResources.ShadowMaps;
+		if ( (inputs & StageInputs.BloomObjects) != 0 ) reads |= FrameResources.BloomObjects;
+		if ( (inputs & StageInputs.Shading) != 0 )
+			reads |= FrameResources.DepthChain | FrameResources.AmbientOcclusion | FrameResources.Reflections | FrameResources.ContactShadows;
+		return reads;
+	}
+
+	public FrameResources Exports => View is { PostProcessEnabled: true } && Camera is IStageContents contents
+		&& (contents.InputsAt( Stage.BeforePostProcess, Plan ) & StageInputs.BloomObjects) != 0
+		? FrameResources.BloomObjects : FrameResources.None;
+
 	/// <summary>The plan of the view being drawn, its scene stages resolved (<see cref="StagePlan.ResolveScene"/>).</summary>
 	public StagePlan Plan { get; set; }
 

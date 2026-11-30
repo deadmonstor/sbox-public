@@ -471,9 +471,9 @@ internal sealed class DevToolsRenderingTab : DevToolsTab
 		var triangles = isManaged ? m.Triangles : f.TrianglesRendered;
 
 		c.Set( "Draws", $"{drawCalls:N0}", drawCalls >= 5000 ? DevTools.Severity.Bad : drawCalls >= 3000 ? DevTools.Severity.Warning : null,
-			isManaged ? $"{m.Draws:N0} forward ({m.TranslucentDraws:N0} translucent), {m.DepthDraws:N0} depth, {m.ShadowDraws:N0} shadow, {m.CustomDraws:N0} custom"
+			isManaged ? $"Current CPU: {m.Draws:N0} forward ({m.TranslucentDraws:N0} translucent), {m.DepthDraws:N0} depth, {m.ShadowDraws:N0} shadow, {m.CustomDraws:N0} custom\nDelayed GPU: {m.GpuCulling}"
 				: $"{f.RenderBatchDraws:N0} batches, {f.AggregateObjectDraws:N0} aggregated\n{f.ConstantBufferUpdates:N0} constant buffer updates, {DevToolsFormat.Bytes( f.ConstantBufferBytes )}\n{f.PrimaryContexts + f.SecondaryContexts:N0} contexts, {f.DisplayLists:N0} display lists" );
-		c.Set( "Triangles", DevToolsFormat.Count( triangles ), tooltip: drawCalls > 0 ? $"{triangles / drawCalls:N0} a draw{(isManaged ? ", forward only" : "")}" : null );
+		c.Set( "Triangles", DevToolsFormat.Count( triangles ), tooltip: drawCalls > 0 ? $"{triangles / drawCalls:N0} a draw{(isManaged ? ", current CPU forward only" : "")}" : null );
 
 		if ( isManaged )
 		{

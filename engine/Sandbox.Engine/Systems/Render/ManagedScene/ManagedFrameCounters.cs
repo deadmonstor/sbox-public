@@ -21,6 +21,9 @@ internal struct ManagedFrameCounters
 	/// <summary>Triangles the forward passes drew.</summary>
 	public long Triangles;
 
+	/// <summary>Delayed surviving GPU counters, separate from the current frame's CPU submission.</summary>
+	public global::Borealis.GpuCullSample GpuCulling;
+
 	/// <summary>Lights binned for the main views, and shadow views rendered.</summary>
 	public int Lights, ShadowViews;
 
@@ -48,6 +51,7 @@ internal struct ManagedFrameCounters
 		CustomDraws = stats.CustomDraws,
 		Instances = stats.Instances,
 		Triangles = stats.Triangles,
+		GpuCulling = stats.GpuCulling,
 		Lights = stats.Lights,
 		ShadowViews = stats.ShadowViews,
 		CollectMs = stats.CollectMs,
@@ -73,6 +77,7 @@ internal struct ManagedFrameCounters
 		CustomDraws += other.CustomDraws;
 		Instances += other.Instances;
 		Triangles += other.Triangles;
+		GpuCulling.Add( other.GpuCulling );
 		Lights += other.Lights;
 		ShadowViews += other.ShadowViews;
 		SyncMs += other.SyncMs;

@@ -179,6 +179,32 @@ internal sealed partial class SceneBridge : ISceneRenderer
 	{
 		if ( world is null ) return;
 
+		// Inline scene callbacks, including a child view, can delete a world the parent still draws from.
+		if ( rendering is not null || WorldIsInUse( world ) )
+		{
+			forgottenWorlds.Add( world );
+			return;
+		}
+
+		ForgetWorld( world );
+	}
+
+	bool WorldIsInUse( SceneWorld world )
+	{
+		if ( renders.TryGetValue( world, out var render ) && render.World.InRender ) return true;
+		foreach ( var (key, _) in extras )
+		{
+			if ( key.Source == world && key.Host.World.InRender ) return true;
+		}
+		return false;
+	}
+
+	readonly List<SceneWorld> forgottenWorlds = new();
+
+	void ForgetWorld( SceneWorld world )
+	{
+		CancelCaptures( world );
+
 		renders.Remove( world, out var render );
 		foreach ( var (key, _) in extras )
 		{
@@ -187,6 +213,17 @@ internal sealed partial class SceneBridge : ISceneRenderer
 
 		FreeExtras();
 		render?.Dispose();
+	}
+
+	void ForgetCompletedWorlds()
+	{
+		for ( int i = forgottenWorlds.Count - 1; i >= 0; i-- )
+		{
+			var world = forgottenWorlds[i];
+			if ( WorldIsInUse( world ) ) continue;
+			forgottenWorlds.RemoveAt( i );
+			ForgetWorld( world );
+		}
 	}
 
 	/// <summary>Whether a render of <paramref name="world"/> is kept, as a main world or an extra one, for the tests.</summary>
@@ -247,13 +284,17 @@ internal sealed partial class SceneBridge : ISceneRenderer
 
 	void FreeExtras()
 	{
-		foreach ( var key in invalidExtras )
+		for ( int i = invalidExtras.Count - 1; i >= 0; i-- )
 		{
-			if ( !extras.Remove( key, out var extra ) ) continue;
-			key.Host.World.Exclude( extra.Render.World );
+			var key = invalidExtras[i];
+			if ( extras.TryGetValue( key, out var extra ) )
+			{
+				if ( key.Host.World.InRender || extra.Render.World.InRender ) continue;
+				key.Host.World.Exclude( extra.Render.World );
+				extras.Remove( key );
+			}
+			invalidExtras.RemoveAt( i );
 		}
-
-		invalidExtras.Clear();
 	}
 
 	static ulong SubWorldBit( int subWorld ) => 1UL << (subWorld - 1);
@@ -313,7 +354,7 @@ internal sealed partial class SceneBridge : ISceneRenderer
 
 		foreach ( var (key, extra) in extras )
 		{
-			if ( !key.Source.IsValid() || frame - extra.LastFrame > ExtraWorldIdleFrames ) invalidExtras.Add( key );
+			if ( !key.Host.World.InRender && (!key.Source.IsValid() || frame - extra.LastFrame > ExtraWorldIdleFrames) ) invalidExtras.Add( key );
 		}
 
 		FreeExtras();
@@ -329,6 +370,8 @@ internal sealed partial class SceneBridge : ISceneRenderer
 		views.Clear();
 
 		extras.Clear();
+		invalidExtras.Clear();
+		forgottenWorlds.Clear();
 
 		ShutdownCaptures();
 		mainOutput?.Dispose();
@@ -421,6 +464,8 @@ internal sealed partial class SceneBridge : ISceneRenderer
 	/// <inheritdoc/>
 	public void BeginFrame()
 	{
+		if ( RenderHost.Current is SboxRenderHost host ) host.NextFrame();
+		if ( rendering is null ) ForgetCompletedWorlds();
 		if ( rendering is null && MirrorContent.HasCollected && Gpu is { } collector )
 		{
 			collector.FollowFrame();
@@ -562,6 +607,20 @@ internal sealed partial class SceneBridge : ISceneRenderer
 		return render;
 	}
 
+	ulong registeredWorldsVersion;
+
+	/// <summary>Prepare registration on the main thread even when a world is first referenced by a render callback.</summary>
+	public void RegisterWorldsForHandover()
+	{
+		var version = SceneWorld.AddedVersion;
+		if ( registeredWorldsVersion == version ) return;
+		foreach ( var world in SceneWorld.All )
+		{
+			if ( !world.WrittenByItsViews && world.IsValid() ) RenderFor( world );
+		}
+		registeredWorldsVersion = version;
+	}
+
 	ViewStates StatesFor( SceneCamera camera, int hash, bool directCapture = false )
 	{
 		var key = new ViewKey( camera._cameraId, hash, directCapture );
@@ -643,6 +702,7 @@ internal sealed partial class SceneBridge : ISceneRenderer
 			// A top-level view, on the main thread (a scene panel before the window acquires, a cube capture first in the frame):
 			// the engine frame's device frame starts now if it hasn't, not in the middle of this view's recording
 			Gpu?.FollowFrame();
+			ForgetCompletedWorlds();
 			if ( freedFrame != state.LastFrame ) FreeInvalid();
 		}
 
@@ -831,8 +891,16 @@ internal sealed partial class SceneBridge : ISceneRenderer
 		var key = new ExtraKey( world, host );
 		if ( !extras.TryGetValue( key, out var extra ) )
 		{
-			// A new extra world adds to the world its parent's frame is drawing: a child view goes without it
-			if ( rendering is not null ) return 0;
+			// This include changes the host, not the parent camera's world when the child renders a separate scene.
+			if ( host.World.InRender )
+			{
+				if ( !warnedActiveExtraWorld )
+				{
+					warnedActiveExtraWorld = true;
+					Log.Warning( "Borealis: a child view cannot add an extra world to its active parent world; prepare the include in a top-level view first" );
+				}
+				return 0;
+			}
 
 			var render = RenderFor( world );
 			var subWorld = host.World.Include( render.World );
@@ -859,31 +927,33 @@ internal sealed partial class SceneBridge : ISceneRenderer
 	}
 
 	bool warnedSubWorlds;
+	bool warnedActiveExtraWorld;
 
 	/// <summary>
 	/// The world's <c>MapSkybox3D</c>, origin and scale.
 	/// </summary>
 	void PrepareSkybox( WorldRender render, SceneCamera camera, in ViewSetup setup, RenderView view )
 	{
-		var source = camera.World.GetRenderingSkybox();
-		view.SkyboxFog = camera.ResolveFogForSkybox( setup, source ).ToBorealis( render.TextureResolver );
+		var source = render.Skybox;
+		var hasSky = (camera.RenderTags.GetTokens().Count == 0 || camera.RenderTags.Has( "skybox" )) && !camera.ExcludeTags.Has( "skybox" );
+		view.SkyboxFog = camera.ResolvePreparedSkyboxFog( setup, hasSky ? source?.Fog : source?.FogWithoutSky ).ToBorealis( render.TextureResolver );
 		// The shared descriptor is geometry only. A child of this world uses what the parent prepared.
 		if ( rendering is not null && render.World.InRender ) return;
 
-		if ( source is null )
+		if ( source is not { } sky )
 		{
 			render.World.Skybox3D = null;
 			return;
 		}
 
-		var skyRender = RenderFor( source.SkyboxWorld );
+		var skyRender = RenderFor( sky.World );
 		if ( rendering is null || !skyRender.HasPrepared ) skyRender.Prepare();
 
 		var skybox = render.World.Skybox3D;
 		if ( skybox?.World != skyRender.World ) skybox = render.World.Skybox3D = new Borealis.Skybox3D( skyRender.World );
-		skybox.Origin = source.Origin;
-		skybox.Scale = source.Scale;
-		skybox.Rotation = source.Rotation;
+		skybox.Origin = sky.Origin;
+		skybox.Scale = sky.Scale;
+		skybox.Rotation = sky.Rotation;
 	}
 
 	/// <summary>A camera's debug view: <c>mat_toolsvis</c> over its own mode, as <c>CameraRenderer.Configure</c> takes them.</summary>
@@ -945,7 +1015,8 @@ internal sealed partial class SceneBridge : ISceneRenderer
 		// The view's own ambient light, from the world's and the camera's, as CameraRenderer.Configure works it out: the world's
 		// lighting is shared by every view of it
 		var ambient = camera.AmbientLightColor;
-		if ( camera.World is { } world ) ambient += world.AmbientLightColor;
+		if ( render is not null ) ambient += render.World.Lighting.AmbientColor;
+		else if ( camera.World is { } world ) ambient += world.AmbientLightColor;
 		if ( setup.AmbientLightTint is Color tint ) ambient *= tint;
 		if ( setup.AmbientLightAdd is Color add ) ambient += add;
 		ambient.a = ambient.a.Clamp( 0.0f, 1.0f );
@@ -1044,11 +1115,11 @@ internal sealed partial class SceneBridge : ISceneRenderer
 		if ( target is null || !target.IsValid || !camera.World.IsValid() || Gpu is not { } gpu ) return false;
 		if ( depthTarget is not null && !depthTarget.IsValid ) return false;
 
-		if ( !Graphics.IsActive && depthTarget is null )
-			return RenderIntoTexture( gpu, camera, target, size ?? target.Size, setup, out viewData );
-
-		if ( !Graphics.IsActive || rendering is not null )
+		if ( rendering is not null )
 			return RenderAliasedCapture( camera, setup, target, depthTarget, out viewData );
+
+		if ( !Graphics.IsActive )
+			return RenderIntoTexture( gpu, camera, target, size ?? target.Size, setup, out viewData, depthDestination: depthTarget );
 
 		return RenderInBlock( gpu, camera, setup, target, depthTarget, out viewData );
 	}

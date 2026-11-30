@@ -35,7 +35,8 @@ internal static class CubemapRendering
 	/// <param name="filterType">The quality level for GGX filtering.</param>
 	/// <param name="excludeTags">Objects with any of these tags will be excluded from the render.</param>
 	/// <param name="renderer">The renderer to capture with, rather than the frame's (<see cref="SceneRenderer.Current"/>): for tools that compare them.</param>
-	public static void Render( SceneWorld world, Texture cubemapTexture, Transform cubemapTransform, float znear, float zfar, GGXFilterType filterType, ITagSet excludeTags = null, ISceneRenderer renderer = null )
+	/// <param name="completed">Notified when a scheduled capture publishes or is dropped; may run on the drawing thread.</param>
+	public static void Render( SceneWorld world, Texture cubemapTexture, Transform cubemapTransform, float znear, float zfar, GGXFilterType filterType, ITagSet excludeTags = null, ISceneRenderer renderer = null, Action<bool> completed = null )
 	{
 		if ( !Graphics.IsAvailable )
 			throw new Exception( "Tried to call CubemapRendering.Render from a dedicated server" );
@@ -61,6 +62,6 @@ internal static class CubemapRendering
 		if ( !cubemapTexture.Width.IsPowerOfTwo() ) throw new Exception( "Cubemap texture must be power of two" );
 		if ( cubemapTexture.Mips != 7 ) throw new Exception( $"Cubemap texture must have 7 mip levels (this has {cubemapTexture.Mips})" );
 
-		(renderer ?? SceneRenderer.Current).RenderToCube( camera, cubemapTexture, default, filterType );
+		(renderer ?? SceneRenderer.Current).RenderToCube( camera, cubemapTexture, new ViewSetup { CubeCaptured = completed }, filterType );
 	}
 }

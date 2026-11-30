@@ -453,18 +453,18 @@ public partial class RenderAttributes
 		attributes.SetVMatrixValue( k, value );
 	}
 
-	internal void MergeTo( RenderAttributes renderAttributes )
+	internal void MergeTo( RenderAttributes renderAttributes, bool cameraGlobals = false )
 	{
 		if ( renderAttributes is null ) throw new ArgumentNullException( nameof( renderAttributes ) );
 		if ( (Managed ?? Shadow) is { } source && renderAttributes.Managed is not null )
 		{
-			source.MergeTo( renderAttributes.Managed );
+			source.MergeTo( renderAttributes.Managed, cameraGlobals );
 			return;
 		}
 
 		// A native set that keeps a managed copy takes the values into the copy too, so a backend reading the copy sees what
 		// was merged (the scene's render attributes merged into a camera's, which Borealis.Gpu draws its view with)
-		if ( (Managed ?? Shadow) is { } values && renderAttributes.Shadow is { } copy ) values.MergeTo( copy );
+		if ( (Managed ?? Shadow) is { } values && renderAttributes.Shadow is { } copy ) values.MergeTo( copy, cameraGlobals );
 
 		if ( !attributes.IsValid || !renderAttributes.attributes.IsValid ) return;
 

@@ -96,6 +96,29 @@ internal sealed class MapGeometry
 	/// <summary>The map's objects in one render world.</summary>
 	public Instance Instantiate( BackendDevice gpu, RenderWorld world, int subWorld ) => new( this, gpu, world, subWorld );
 
+	static readonly System.Threading.Lock reloadGate = new();
+	static readonly Dictionary<string, long> modelReloads = new( StringComparer.OrdinalIgnoreCase );
+	static readonly Dictionary<string, long> materialReloads = new( StringComparer.OrdinalIgnoreCase );
+	static long reloadVersion;
+
+	internal static void NoteResourceReload( string path )
+	{
+		if ( string.IsNullOrEmpty( path ) ) return;
+		path = path.Replace( '\\', '/' );
+		if ( path.EndsWith( "_c", StringComparison.OrdinalIgnoreCase ) ) path = path[..^2];
+		var table = path.EndsWith( ".vmdl", StringComparison.OrdinalIgnoreCase ) ? modelReloads
+			: path.EndsWith( ".vmat", StringComparison.OrdinalIgnoreCase ) ? materialReloads : null;
+		if ( table is null ) return;
+		lock ( reloadGate ) table[path] = ++reloadVersion;
+	}
+
+	sealed class DeviceReloads
+	{
+		public long Version;
+	}
+
+	static readonly System.Runtime.CompilerServices.ConditionalWeakTable<BackendDevice, DeviceReloads> deviceReloads = new();
+
 	/// <summary>
 	/// A map's objects in one render world. Objects whose models are still loading are made once they have loaded
 	/// (<see cref="Update"/>, once a frame); <see cref="Dispose"/> takes them out and lets go of the models, materials and
@@ -108,6 +131,7 @@ internal sealed class MapGeometry
 		readonly RenderWorld world;
 		readonly int subWorld;
 		int version;
+		long reloadsSeen;
 
 		// What's still to make, by model: (node, object) for scene objects, (node, -1 - aggregate) for aggregates
 		readonly Dictionary<string, List<(int Node, int Item)>> waiting = new( StringComparer.OrdinalIgnoreCase );
@@ -119,6 +143,7 @@ internal sealed class MapGeometry
 		readonly Dictionary<(string Path, ulong Groups, int Skin), BorealisMesh> variants = new();
 		readonly List<string> heldMaterials = new();
 		bool lightmapsHeld;
+		ShaderParameters lightmaps;
 
 		/// <summary>Objects made so far.</summary>
 		public int Objects => made.Count;
@@ -132,6 +157,7 @@ internal sealed class MapGeometry
 			this.gpu = gpu;
 			this.world = world;
 			this.subWorld = subWorld;
+			lock ( reloadGate ) reloadsSeen = reloadVersion;
 			Queue();
 		}
 
@@ -154,16 +180,46 @@ internal sealed class MapGeometry
 			list.Add( (node, item) );
 		}
 
-		/// <summary>Make what's waiting whose model has loaded; make everything again when the map has moved.</summary>
+		bool Reloaded()
+		{
+			lock ( reloadGate )
+			{
+				var seen = deviceReloads.GetOrCreateValue( gpu );
+				if ( seen.Version != reloadVersion )
+				{
+					foreach ( var (path, revision) in modelReloads )
+						if ( revision > seen.Version ) gpu.InvalidateModel( path );
+					foreach ( var (path, revision) in materialReloads )
+						if ( revision > seen.Version ) gpu.ReloadMaterial( path );
+					seen.Version = reloadVersion;
+				}
+				if ( reloadsSeen == reloadVersion ) return false;
+				var previous = reloadsSeen;
+				reloadsSeen = reloadVersion;
+				foreach ( var (path, mesh) in meshes )
+				{
+					if ( modelReloads.GetValueOrDefault( path ) > previous || mesh?.MaterialsChanged == true ) return true;
+				}
+				foreach ( var (_, mesh) in variants )
+					if ( mesh.MaterialsChanged ) return true;
+				return false;
+			}
+		}
+
+		/// <summary>Make what's waiting whose model has loaded; remake affected geometry after movement or resource reload.</summary>
 		public void Update()
 		{
-			if ( version != map.Version )
+			var reloaded = Reloaded();
+			if ( version != map.Version || reloaded )
 			{
 				Clear();
+				if ( reloaded ) ReleaseGeometry();
 				Queue();
 			}
 
 			if ( waiting.Count == 0 ) return;
+
+			var lightmapsPending = PrepareLightmaps();
 
 			List<string> done = null;
 			foreach ( var (path, items) in waiting )
@@ -178,6 +234,8 @@ internal sealed class MapGeometry
 				var file = mesh is null ? null : gpu.ReadModel( path );
 				if ( file is { IsCompleted: false } ) continue;
 
+				// Read models and lightmaps together, but don't publish geometry before its lightmaps can be bound.
+				if ( lightmapsPending ) continue;
 				(done ??= new()).Add( path );
 				if ( file is not { IsCompletedSuccessfully: true, Result: { } model } ) continue;
 
@@ -273,7 +331,7 @@ internal sealed class MapGeometry
 
 			ApplyMaterialFlags( obj, drawn, file, source.OverlayRenderOrder );
 
-			if ( drawn.HasLightmappedDraws ) obj.LightmapAttributes = Lightmaps();
+			if ( drawn.HasLightmappedDraws ) obj.LightmapAttributes = lightmaps;
 			return obj;
 		}
 
@@ -359,7 +417,7 @@ internal sealed class MapGeometry
 					IsWorld = true,
 				};
 
-				if ( lightmapped ) aggregate.LightmapAttributes = Lightmaps();
+				if ( lightmapped ) aggregate.LightmapAttributes = lightmaps;
 				Add( aggregate );
 			}
 		}
@@ -509,16 +567,17 @@ internal sealed class MapGeometry
 			return made;
 		}
 
-		ShaderParameters Lightmaps()
+		bool PrepareLightmaps()
 		{
-			if ( map.World.Lightmaps.Count == 0 ) return null;
+			if ( lightmaps is not null || map.World.Lightmaps.Count == 0 ) return false;
 			if ( !lightmapsHeld )
 			{
 				gpu.HoldMapLightmaps( map.Folder );
 				lightmapsHeld = true;
 			}
 
-			return gpu.MapLightmapParameters( map.Folder );
+			lightmaps = gpu.MapLightmapParametersAsync( map.Folder, map.World.Lightmaps, map.World.LightmapUvScale, out var pending );
+			return pending;
 		}
 
 		void Clear()
@@ -528,16 +587,22 @@ internal sealed class MapGeometry
 			waiting.Clear();
 		}
 
-		public void Dispose()
+		void ReleaseGeometry()
 		{
-			Clear();
 			foreach ( var (_, mesh) in meshes ) gpu.ReleaseModel( mesh );
 			meshes.Clear();
 			variants.Clear();
 			foreach ( var path in heldMaterials ) gpu.ReleaseModelMaterial( path );
 			heldMaterials.Clear();
+		}
+
+		public void Dispose()
+		{
+			Clear();
+			ReleaseGeometry();
 			if ( lightmapsHeld ) gpu.ReleaseMapLightmaps( map.Folder );
 			lightmapsHeld = false;
+			lightmaps = null;
 		}
 	}
 }
