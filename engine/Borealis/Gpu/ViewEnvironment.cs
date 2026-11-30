@@ -96,6 +96,9 @@ internal sealed class ViewEnvironment : IDisposable
 		/// <summary>The height in the view's world that the main world's zero is at.</summary>
 		public float OffsetZ { get; init; }
 
+		/// <summary>Rotation from the skybox's space to the inherited fog's world.</summary>
+		public Rotation? Rotation { get; init; }
+
 		/// <summary>
 		/// Main-world fog and projection override; null uses the view's own fog (<c>Add3DSkyboxLayers</c>).
 		/// </summary>
@@ -118,8 +121,9 @@ internal sealed class ViewEnvironment : IDisposable
 	/// </summary>
 	static Matrix SkyboxToWorld( in ViewSpace space )
 	{
-		var translation = space.Origin * -space.Scale;
-		return Matrix.CreateScale( space.Scale ) * Matrix.CreateTranslation( translation );
+		var rotation = space.Rotation ?? Rotation.Identity;
+		var translation = (rotation * space.Origin) * -space.Scale;
+		return Matrix.FromTransform( new Transform( translation, rotation, space.Scale ) );
 	}
 
 	/// <summary>
@@ -130,6 +134,11 @@ internal sealed class ViewEnvironment : IDisposable
 		var attributes = context.Attributes;
 		var viewLighting = space.Lighting ?? lighting;
 		var scale = space.Lighting is null ? 1.0f : space.Scale;
+		var rotation = space.Rotation ?? Rotation.Identity;
+		var turned = rotation != Rotation.Identity;
+		var intoSky = turned ? rotation.Inverse : rotation;
+		var up = turned ? intoSky * Vector3.Up : Vector3.Up;
+		var heightOffset = turned ? Vector3.Dot( space.Origin, up ) : space.OffsetZ;
 
 		var vr = new ViewConstantsVRData();
 
@@ -140,14 +149,26 @@ internal sealed class ViewEnvironment : IDisposable
 		vr.WindDirection = viewLighting.WindDirection;
 		vr.WindStrengthFreqMulHighStrength = viewLighting.WindStrengthFreq;
 		// A view's own gradient fog and ambient light (ViewSetup.GradientFog, AmbientLightTint/Add) replace the world's
-		SetupGradientFog( ref vr, view?.GradientFog ?? viewLighting.GradientFog, scale, space.OffsetZ );
+		SetupGradientFog( ref vr, view?.GradientFog ?? viewLighting.GradientFog, scale, heightOffset );
 		var cubemapFog = view?.CubemapFog ?? viewLighting.CubemapFog;
-		var fogCube = SetupCubemapFog( ref vr, cubemapFog, scale, space.OffsetZ );
+		var fogCube = SetupCubemapFog( ref vr, cubemapFog, scale, heightOffset );
 		// Match CameraRenderer.Configure and native Add3DSkyboxLayers without mutating world lighting.
-		context.SetConstants( FogConstants.BufferName, (view?.Fog ?? default( FogSettings )).ToConstants( scale, space.OffsetZ, view?.Rotation.Forward ?? Vector3.Forward ) );
+		var forward = view?.Rotation.Forward ?? Vector3.Forward;
+		var analytic = (view?.Fog ?? default( FogSettings )).ToConstants( scale, heightOffset, turned ? rotation * forward : forward );
+		if ( turned )
+		{
+			// The shader receives skybox-local rays. Compose skybox-to-world before each world-space sky lookup.
+			var toWorld = Matrix.CreateRotation( rotation ).Transpose();
+			vr.CubeFogSkyWsToOs *= toWorld;
+			analytic.SkyTransform *= toWorld;
+			analytic.HeightSkyTransform *= toWorld;
+		}
+		context.SetConstants( FogConstants.BufferName, analytic );
+		attributes.Set( FogWorldUp, up );
 		var fogSun = space.Lighting is null ? sun : space.FogSun;
 		attributes.Set( FogSunColor, fogSun.Enabled ? (Vector3)fogSun.Color : Vector3.Zero );
-		attributes.Set( FogSunDirection, -(Vector3)fogSun.Direction );
+		var toSun = -(Vector3)fogSun.Direction;
+		attributes.Set( FogSunDirection, turned ? intoSky * toSun : toSun );
 
 		// Bind fog or opaque black. Skybox positions map into the main world's fog volume.
 		var skyboxFog = space.Fog is not null;
@@ -213,6 +234,7 @@ internal sealed class ViewEnvironment : IDisposable
 	}
 
 	GpuTexture blackCube;
+	static readonly StringToken FogWorldUp = new( "FogWorldUp" );
 	static readonly StringToken FogVolume = new( "FogVolume" );
 	static readonly StringToken VolumetricFogCombo = new( "D_ENABLE_VOLUMETRIC_FOG" );
 	static readonly StringToken QuarterResBloomInput = new( "QuarterResEffectsBloomInputTexture" );
@@ -235,12 +257,23 @@ internal sealed class ViewEnvironment : IDisposable
 		var color = fog.Color;
 
 		vr.GradientFogEnabled = 1;
-		vr.GradientFogBiasAndScale = new( -start / (end - start), -endHeight / (startHeight - endHeight), 1.0f / (end - start), 1.0f / (startHeight - endHeight) );
+		var distance = LegacyFogRamp( start, end );
+		var height = LegacyFogRamp( endHeight, startHeight );
+		vr.GradientFogBiasAndScale = new( distance.x, height.x, distance.y, height.y );
 		vr.GradientFogExponent = new( fog.DistanceFalloffExponent, fog.VerticalFalloffExponent, 0, 0 );
 		vr.GradientFogCullingParams = new( start * start, endHeight, 0, 0 );
 
 		// The color's alpha scales it, as GradientFogSetup.Apply writes it
 		vr.GradientFogColorOpacity = new( color.r * color.a, color.g * color.a, color.b * color.a, fog.MaximumOpacity );
+	}
+
+	// A zero scale encodes a step at the negated bias, without infinities on either side.
+	static Vector2 LegacyFogRamp( float start, float end )
+	{
+		var width = end - start;
+		if ( width == 0 ) return new( -start, 0 );
+		var scale = 1.0f / width;
+		return new( -start * scale, scale );
 	}
 
 	/// <summary>
@@ -260,7 +293,8 @@ internal sealed class ViewEnvironment : IDisposable
 
 		// Native reads the transform back as a VMatrix and transposes it into the buffer
 		vr.CubeFogSkyWsToOs = Matrix.FromTransform( fog.Transform ).Transpose();
-		vr.CubeFogOffsetScaleBiasExponent = new( -start / (end - start), 1.0f / (end - start), fog.LodBias, fog.FalloffExponent );
+		var distance = LegacyFogRamp( start, end );
+		vr.CubeFogOffsetScaleBiasExponent = new( distance.x, distance.y, fog.LodBias, fog.FalloffExponent );
 		vr.CubeFogCullingParams = new( start * start, float.PositiveInfinity, 0, 0 );
 
 		// Height fog, when it has a width to fade over

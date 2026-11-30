@@ -87,12 +87,12 @@ internal static class SharedPasses
 		if ( quarter )
 		{
 			parameters.Set( DepthResolveSourceSize, new Vector2( width, height ) );
-			context.Dispatch( DepthResolveCompute, parameters, width, height, 1 );
+			RequireDepthDispatch( context, DepthResolveCompute, parameters, width, height );
 		}
 		else
 		{
 			// Four texels a thread.
-			context.Dispatch( DepthResolveCompute, parameters, (width + 1) / 2, (height + 1) / 2, 1 );
+			RequireDepthDispatch( context, DepthResolveCompute, parameters, (width + 1) / 2, (height + 1) / 2 );
 		}
 	}
 
@@ -104,7 +104,7 @@ internal static class SharedPasses
 	internal static (int Width, int Height, int Count) SpdBatch( int width, int height, int source, int lastMip )
 		=> (width >> source, height >> source, Math.Min( lastMip - source, MipsPerSpdBatch ));
 
-	internal static (int X, int Y) SpdDispatch( int width, int height ) => ((width + 63) / 64 * 256, (height + 63) / 64);
+	internal static (int X, int Y) SpdDispatch( int width, int height ) => ((width + 63) / 64 * 128, (height + 63) / 64);
 
 	/// <summary>
 	/// Downsample a depth chain with <c>downsample_spd</c>, up to six mips a dispatch. Fused,
@@ -138,12 +138,18 @@ internal static class SharedPasses
 			parameters.Set( MipCount, mipCount );
 
 			var (x, y) = SpdDispatch( width, height );
-			context.Dispatch( material, parameters, x, y, 1 );
+			RequireDepthDispatch( context, material, parameters, x, y );
 			StorageBarrier( context, texture );
 
 			source += mipCount;
 			fuseDepth = false;
 		}
+	}
+
+	static void RequireDepthDispatch( GpuContext context, GpuMaterial material, ShaderParameters parameters, int x, int y )
+	{
+		if ( !context.TryDispatch( material, parameters, x, y, 1 ) )
+			throw new InvalidOperationException( "Could not record the depth chain: its compute shader is not available." );
 	}
 
 	/// <summary>

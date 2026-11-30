@@ -1,8 +1,7 @@
 namespace Borealis;
 
 /// <summary>
-/// Named values and combos shaders read: per frame, per pass, per object. Made by the <see cref="GpuDevice"/>; equal sets
-/// are the same object, so identity works as a cache and batching key.
+/// Named values and combos shaders read: per frame, per pass, per object. Made by the <see cref="GpuDevice"/>.
 /// </summary>
 public abstract class ShaderParameters
 {
@@ -59,6 +58,16 @@ public abstract class ShaderParameters
 
 	/// <summary>Remove every value.</summary>
 	public abstract void Clear();
+
+	/// <summary>A stable, equivalent binding state for batching, or this instance when the backend cannot snapshot it.</summary>
+	internal virtual ShaderParameters CanonicalForBatching() => this;
+
+	static int residentBindingRevision;
+	internal static int ResidentBindingRevision => System.Threading.Volatile.Read( ref residentBindingRevision );
+	internal static void ResidentBindingsChanged() => System.Threading.Interlocked.Increment( ref residentBindingRevision );
+
+	/// <summary>Whether this set needs object-specific bindings. Backends accepting empty sets must report in-place changes.</summary>
+	internal virtual bool WatchResidentBindings() => true;
 
 	/// <summary>
 	/// Remove every value from a set nothing reads any more (<see cref="ParameterPool"/>'s), keeping what held them to hold

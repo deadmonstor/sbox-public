@@ -22,6 +22,9 @@ public abstract class CustomObject : RenderObject
 	/// </summary>
 	public bool WantsFrameBufferCopy { get; set; }
 
+	/// <summary>Reads the viewport-local depth chain, for example to fade soft particles.</summary>
+	internal virtual bool ReadsSceneDepth => false;
+
 	/// <summary>
 	/// Whether what it draws needs a stencil in the view's depth (<see cref="GpuMaterial.NeedsStencil"/>), as far as its
 	/// owner knows before it records. A view drawing it gets a depth target with stencil.

@@ -141,7 +141,8 @@ public sealed class EnvMapObject : RenderObject
 
 	void UpdateBounds()
 	{
-		var feather = MathF.Max( feathering, 0 );
+		// Match EnvMapEdgePad in the cluster producer and the probe's per-pixel coverage.
+		var feather = MathF.Max( feathering, 0 ) + 0.5f;
 		LocalBounds = new BBox( projectionBounds.Mins - feather, projectionBounds.Maxs + feather );
 	}
 }

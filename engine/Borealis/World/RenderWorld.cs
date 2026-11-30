@@ -1,3 +1,6 @@
+using System.Runtime.InteropServices;
+using System.Threading;
+
 namespace Borealis;
 
 /// <summary>
@@ -33,7 +36,7 @@ public sealed class RenderWorld
 	/// Dynamic-only spatial index for baked-light shadows and cached lights' dynamic passes. Static objects that animate
 	/// vertices (<see cref="RenderObject.AnimatesVertices"/>) are in it too: lights draw them live.
 	/// </summary>
-	internal SpatialTree DynamicTree { get; } = new();
+	internal SpatialTree DynamicTree { get; } = new( tracksCasters: true );
 
 	/// <summary>
 	/// Objects whose materials don't yet say whether they animate vertices (<see cref="RenderObject.AnimationPending"/>, a
@@ -44,6 +47,25 @@ public sealed class RenderWorld
 	// What ResolveAnimation asks, as it was before it asked: asking takes an object out of the set
 	readonly List<RenderObject> resolving = new();
 
+	/// <summary>Reuse pending mesh classifications across the worlds collected by one owner pass.</summary>
+	internal static AnimationResolve BeginAnimationResolve() => new( RenderMesh.ResolvingAnimation );
+
+	internal readonly ref struct AnimationResolve
+	{
+		readonly bool nested;
+
+		internal AnimationResolve( bool nested )
+		{
+			this.nested = nested;
+			RenderMesh.ResolvingAnimation = true;
+		}
+
+		public void Dispose()
+		{
+			if ( !nested ) RenderMesh.EndAnimationResolve();
+		}
+	}
+
 	/// <summary>
 	/// Ask the objects in <see cref="PendingAnimation"/> again; one whose answer is known now updates the lights' static caches
 	/// through <see cref="RenderObject.UpdateAnimation"/>.
@@ -53,12 +75,16 @@ public sealed class RenderWorld
 		if ( PendingAnimation.Count == 0 ) return;
 		resolving.Clear();
 		resolving.AddRange( PendingAnimation );
-		foreach ( var obj in resolving )
+		using var pass = BeginAnimationResolve();
+		try
 		{
-			if ( PendingAnimation.Contains( obj ) ) obj.UpdateAnimation();
+			foreach ( var obj in resolving )
+				if ( PendingAnimation.Contains( obj ) ) obj.UpdateAnimation();
 		}
-
-		resolving.Clear();
+		finally
+		{
+			resolving.Clear();
+		}
 	}
 
 	// Each object's leaf in DynamicTree, or NotAdded
@@ -91,9 +117,41 @@ public sealed class RenderWorld
 	/// </summary>
 	readonly List<int> _unculledCandidates = [];
 	readonly List<int> _unculledShadowCandidates = [];
+	(int Main, int Shadow)[] _unculledPositions;
+	bool _unculledDirty;
 
 	/// <summary>Shadow views need only the unculled objects that could cast; keep the main view's order in both lists.</summary>
-	internal ReadOnlySpan<int> UnculledCandidates( bool shadow ) => System.Runtime.InteropServices.CollectionsMarshal.AsSpan( shadow ? _unculledShadowCandidates : _unculledCandidates );
+	internal ReadOnlySpan<int> UnculledCandidates( bool shadow )
+	{
+		if ( Volatile.Read( ref _unculledDirty ) )
+		{
+			lock ( _unculledCandidates )
+			{
+				if ( _unculledDirty )
+				{
+					CompactUnculled( _unculledCandidates, false );
+					CompactUnculled( _unculledShadowCandidates, true );
+					Volatile.Write( ref _unculledDirty, false );
+				}
+			}
+		}
+		return CollectionsMarshal.AsSpan( shadow ? _unculledShadowCandidates : _unculledCandidates );
+	}
+
+	void CompactUnculled( List<int> candidates, bool shadow )
+	{
+		var entries = CollectionsMarshal.AsSpan( candidates );
+		var next = 0;
+		foreach ( var entry in entries )
+		{
+			if ( entry < 0 ) continue;
+			ref var position = ref _unculledPositions[entry >> 1];
+			if ( shadow ) position.Shadow = next;
+			else position.Main = next;
+			entries[next++] = entry;
+		}
+		candidates.RemoveRange( next, candidates.Count - next );
+	}
 
 	readonly List<Type> _objectTypes = [];
 
@@ -135,12 +193,11 @@ public sealed class RenderWorld
 	/// drawing them, as native's binner takes the volumes of every world a view renders. Brought up to date by
 	/// <see cref="RefreshDrawnVolumes"/> before a render.
 	/// </summary>
-	internal List<LightProbeVolume> DrawnLightProbeVolumes => drawnVolumes ?? LightProbeVolumes;
+	internal List<LightProbeVolume> DrawnLightProbeVolumes => drawnVolumes is { Count: > 0 } ? drawnVolumes : LightProbeVolumes;
 
-	// The volumes drawn when an included world has some (else null), and for each stand-in the volume it stands for
 	List<LightProbeVolume> drawnVolumes;
-	readonly List<LightProbeVolume> drawnSources = [];
-	readonly Dictionary<LightProbeVolume, (LightProbeVolume StandIn, int Version)> standIns = new( ReferenceEqualityComparer.Instance );
+	readonly Dictionary<(RenderWorld World, LightProbeVolume Volume), (LightProbeVolume StandIn, int Version, uint Seen)> standIns = [];
+	uint volumeRefresh;
 
 	/// <summary>
 	/// Bring <see cref="DrawnLightProbeVolumes"/> up to date with this world's volumes and its included worlds': stand-ins made
@@ -149,75 +206,54 @@ public sealed class RenderWorld
 	/// </summary>
 	internal void RefreshDrawnVolumes()
 	{
-		var included = 0;
-		for ( int i = 0; i < this.included.Length; i++ )
+		var seen = ++volumeRefresh;
+		var live = 0;
+		var count = 0;
+		for ( int i = 0; i < included.Length; i++ )
 		{
-			if ( this.included[i] is { } other ) included += other.LightProbeVolumes.Count;
-		}
+			if ( included[i] is not { } other || other.LightProbeVolumes.Count == 0 ) continue;
+			if ( drawnVolumes is null ) drawnVolumes = [];
+			if ( count == 0 )
+			{
+				foreach ( var own in LightProbeVolumes ) KeepVolume( count++, own );
+			}
 
-		if ( included == 0 )
-		{
-			drawnVolumes = null;
-			standIns.Clear();
-			drawnSources.Clear();
-			return;
-		}
-
-		// The same volumes in the same order and sub-worlds keep the list; each stand-in is copied again only when its volume changed
-		var same = drawnSources.Count == LightProbeVolumes.Count + included;
-		var n = 0;
-		foreach ( var own in LightProbeVolumes ) same &= n < drawnSources.Count && ReferenceEquals( drawnSources[n++], own );
-		for ( int i = 0; i < this.included.Length; i++ )
-		{
-			if ( this.included[i] is not { } other ) continue;
 			foreach ( var volume in other.LightProbeVolumes )
 			{
-				same &= n < drawnSources.Count && ReferenceEquals( drawnSources[n], volume ) && drawnVolumes[n].SubWorld == i + 1;
-				n++;
-			}
-		}
-
-		if ( !same )
-		{
-			drawnVolumes ??= [];
-			drawnVolumes.Clear();
-			drawnSources.Clear();
-			drawnSources.AddRange( LightProbeVolumes );
-			drawnVolumes.AddRange( LightProbeVolumes );
-			for ( int i = 0; i < this.included.Length; i++ )
-			{
-				if ( this.included[i] is not { } other ) continue;
-				foreach ( var volume in other.LightProbeVolumes )
+				ref var held = ref CollectionsMarshal.GetValueRefOrAddDefault( standIns, (other, volume), out var exists );
+				if ( !exists )
 				{
-					if ( !standIns.TryGetValue( volume, out var standIn ) ) standIns[volume] = standIn = (new LightProbeVolume(), int.MinValue);
-					if ( standIn.StandIn.SubWorld != i + 1 ) standIn.StandIn.SubWorld = i + 1;
-					standIns[volume] = standIn;
-					drawnSources.Add( volume );
-					drawnVolumes.Add( standIn.StandIn );
+					held.StandIn = new LightProbeVolume { SourceWorld = other, SubWorld = i + 1 };
 				}
-			}
-
-			// Stand-ins for volumes that went
-			if ( standIns.Count > drawnSources.Count - LightProbeVolumes.Count )
-			{
-				var gone = new List<LightProbeVolume>();
-				foreach ( var (volume, _) in standIns )
+				else if ( held.StandIn.SubWorld != i + 1 )
 				{
-					if ( !drawnSources.Contains( volume ) ) gone.Add( volume );
+					held.StandIn.SubWorld = i + 1;
 				}
 
-				foreach ( var volume in gone ) standIns.Remove( volume );
+				if ( !exists || held.Version != volume.Version )
+				{
+					held.StandIn.CopyFrom( volume );
+					held.Version = volume.Version;
+				}
+				if ( !exists || held.Seen != seen ) live++;
+				held.Seen = seen;
+				KeepVolume( count++, held.StandIn );
 			}
 		}
 
-		for ( int k = LightProbeVolumes.Count; k < drawnSources.Count; k++ )
+		if ( drawnVolumes is { } merged && merged.Count > count ) merged.RemoveRange( count, merged.Count - count );
+		if ( live == 0 ) standIns.Clear();
+		else if ( standIns.Count > live )
 		{
-			var volume = drawnSources[k];
-			var standIn = standIns[volume];
-			if ( standIn.Version == volume.Version ) continue;
-			standIn.StandIn.CopyFrom( volume );
-			standIns[volume] = (standIn.StandIn, volume.Version);
+			foreach ( var (key, held) in standIns )
+				if ( held.Seen != seen ) standIns.Remove( key );
 		}
+	}
+
+	void KeepVolume( int index, LightProbeVolume volume )
+	{
+		if ( index == drawnVolumes.Count ) drawnVolumes.Add( volume );
+		else if ( !ReferenceEquals( drawnVolumes[index], volume ) ) drawnVolumes[index] = volume;
 	}
 
 	/// <summary>
@@ -231,6 +267,25 @@ public sealed class RenderWorld
 	/// </summary>
 	public List<CullingBox> CullingBoxes { get; } = [];
 
+	CullingBox[] previousCullingBoxes = [];
+	int previousCullingBoxCount;
+	internal int CullingBoxesRevision { get; private set; }
+
+	/// <summary>Detect changes to the host's mutable culling box list before selecting cached shadows.</summary>
+	internal void UpdateCullingBoxesRevision()
+	{
+		var boxes = CollectionsMarshal.AsSpan( CullingBoxes );
+		var same = boxes.Length == previousCullingBoxCount;
+		for ( int i = 0; same && i < boxes.Length; i++ )
+			same = boxes[i].SameBounds( previousCullingBoxes[i] );
+		if ( same ) return;
+
+		if ( previousCullingBoxes.Length < boxes.Length ) Array.Resize( ref previousCullingBoxes, Math.Max( boxes.Length, previousCullingBoxes.Length * 2 ) );
+		boxes.CopyTo( previousCullingBoxes );
+		previousCullingBoxCount = boxes.Length;
+		CullingBoxesRevision++;
+	}
+
 	/// <summary>
 	/// Number of objects in the world.
 	/// </summary>
@@ -240,7 +295,11 @@ public sealed class RenderWorld
 	/// How many renders of this world are under way (<see cref="RenderSystem.Render(RenderWorld, RenderView, ViewTarget)"/>):
 	/// while any is, its objects mustn't change, so a host applies changes before or after.
 	/// </summary>
-	public int Rendering { get; internal set; }
+	public int Rendering
+	{
+		get => Volatile.Read( ref field );
+		internal set => Volatile.Write( ref field, value );
+	}
 
 	/// <summary>
 	/// Whether this world is being rendered, as itself or as a sub-world of another (<see cref="Include"/>): its lighting
@@ -258,6 +317,11 @@ public sealed class RenderWorld
 
 			return false;
 		}
+	}
+
+	void RequireIdleWorld()
+	{
+		if ( InRender ) throw new InvalidOperationException( "Cannot change world membership while it is being rendered." );
 	}
 
 	internal ReadOnlySpan<RenderObject> Objects => _objects.AsSpan( 0, Count );
@@ -306,7 +370,59 @@ public sealed class RenderWorld
 	/// </summary>
 	internal ReadOnlySpan<long> ChangedAt => _changedAt.AsSpan( 0, Count );
 
-	void Changed( int index ) => _changedAt[index] = ++Changes;
+	const int ResidentChangeCapacity = 1024;
+	int[] residentChanges;
+
+	/// <summary>The number of resident-relevant changes written to this world's bounded journal.</summary>
+	internal long ResidentChanges { get; private set; }
+
+	/// <summary>Get changes since a cursor, as two chronological spans when wrapping, or false if no longer retained.</summary>
+	internal bool TryGetResidentChanges( long after, out ReadOnlySpan<int> first, out ReadOnlySpan<int> second )
+	{
+		first = second = default;
+		var count = ResidentChanges - after;
+		if ( (ulong)count > ResidentChangeCapacity ) return false;
+		if ( count == 0 ) return true;
+		var start = (int)(after & (ResidentChangeCapacity - 1));
+		var split = Math.Min( (int)count, ResidentChangeCapacity - start );
+		first = residentChanges.AsSpan( start, split );
+		second = residentChanges.AsSpan( 0, (int)count - split );
+		return true;
+	}
+
+	// Only tagged shadow views need every changed dense slot, including ones that cannot become resident.
+	int[] shadowChangedSlots;
+
+	internal bool TryGetShadowChangedSlots( long after, out ReadOnlySpan<int> first, out ReadOnlySpan<int> second )
+	{
+		first = second = default;
+		if ( shadowChangedSlots is null )
+		{
+			shadowChangedSlots = new int[ResidentChangeCapacity];
+			return false;
+		}
+
+		var count = Changes - after;
+		if ( (ulong)count > ResidentChangeCapacity ) return false;
+		var start = (int)(after & (ResidentChangeCapacity - 1));
+		var split = Math.Min( (int)count, ResidentChangeCapacity - start );
+		first = shadowChangedSlots.AsSpan( start, split );
+		second = shadowChangedSlots.AsSpan( 0, (int)count - split );
+		return true;
+	}
+
+	internal StaticCasterChanges LocalCasterChanges { get; } = new();
+
+	void Changed( int index, bool noteCaster = true )
+	{
+		if ( shadowChangedSlots is not null ) shadowChangedSlots[(int)(Changes & (ResidentChangeCapacity - 1))] = index;
+		if ( noteCaster && _treeLeaves[index] != NotAdded && CastsShadows( _objects[index] ) )
+			LocalCasterChanges.Add( _boundsCenters[index], _boundsExtents[index] );
+		_changedAt[index] = ++Changes;
+		if ( !_objects[index].MayBeResident ) return;
+		residentChanges ??= new int[ResidentChangeCapacity];
+		residentChanges[(int)(ResidentChanges++ & (ResidentChangeCapacity - 1))] = index;
+	}
 
 	/// <summary>
 	/// Note a change to an object that moves neither of its versions: an aggregate's lightmap or fragments.
@@ -352,6 +468,30 @@ public sealed class RenderWorld
 	/// </summary>
 	internal int Structure { get; private set; }
 
+	const int RemovedSlotCapacity = 1024;
+	int[] removedSlots;
+	internal long RemovedSlotChanges { get; private set; }
+
+	/// <summary>Indices invalidated by removal or the last object moving into a removed object's slot.</summary>
+	internal bool TryGetRemovedSlots( long after, out ReadOnlySpan<int> first, out ReadOnlySpan<int> second )
+	{
+		first = second = default;
+		var count = RemovedSlotChanges - after;
+		if ( (ulong)count > RemovedSlotCapacity ) return false;
+		if ( count == 0 ) return true;
+		var start = (int)(after & (RemovedSlotCapacity - 1));
+		var split = Math.Min( (int)count, RemovedSlotCapacity - start );
+		first = removedSlots.AsSpan( start, split );
+		second = removedSlots.AsSpan( 0, (int)count - split );
+		return true;
+	}
+
+	void RecordRemovedSlot( int index )
+	{
+		removedSlots ??= new int[RemovedSlotCapacity];
+		removedSlots[(int)(RemovedSlotChanges++ & (RemovedSlotCapacity - 1))] = index;
+	}
+
 	/// <summary>
 	/// Counts up whenever an object resident lists may hold by index (<see cref="RenderObject.MayBeResident"/>) is added or
 	/// removed, or moves to another index (another object's remove moved it): what keeps a list of the world's aggregates and
@@ -380,6 +520,7 @@ public sealed class RenderWorld
 	{
 		ArgumentNullException.ThrowIfNull( obj );
 		if ( obj.World is not null ) throw new InvalidOperationException( "Render object is already in a world" );
+		RequireIdleWorld();
 
 		obj.World = this;
 		Insert( obj, obj.SubWorld );
@@ -416,6 +557,7 @@ public sealed class RenderWorld
 			Array.Resize( ref _dynamicTreeLeaves, capacity );
 			Array.Resize( ref _movedStamps, capacity );
 			Array.Resize( ref _settleMoves, capacity );
+			if ( _unculledPositions is not null ) Array.Resize( ref _unculledPositions, capacity );
 		}
 
 		var index = Count++;
@@ -446,11 +588,13 @@ public sealed class RenderWorld
 	{
 		ArgumentNullException.ThrowIfNull( obj );
 		if ( obj.World != this ) return;
+		RequireIdleWorld();
 
 		for ( int i = obj.HostCount - 1; i >= 0; i-- ) obj.HostAt( i ).Delete( obj );
 		Delete( obj );
 		obj.World = null;
 		obj.Index = -1;
+		if ( obj is AggregateObject aggregate ) aggregate.NotifyRemoved();
 	}
 
 	/// <summary>
@@ -462,6 +606,8 @@ public sealed class RenderWorld
 		if ( index < 0 ) return;
 
 		var last = --Count;
+		RecordRemovedSlot( last );
+		if ( index != last ) RecordRemovedSlot( index );
 		Structure++;
 		if ( obj.MayBeResident || (index != last && _objects[last].MayBeResident) ) MeshStructure++;
 
@@ -471,8 +617,10 @@ public sealed class RenderWorld
 		if ( _treeLeaves[index] >= 0 ) Tree.Remove( _treeLeaves[index] );
 		else
 		{
-			_unculledCandidates.Remove( index << 1 );
-			if ( CastsShadows( obj ) ) _unculledShadowCandidates.Remove( index << 1 );
+			var position = _unculledPositions[index];
+			_unculledCandidates[position.Main] = -1;
+			if ( position.Shadow >= 0 ) _unculledShadowCandidates[position.Shadow] = -1;
+			Volatile.Write( ref _unculledDirty, true );
 		}
 		if ( _dynamicTreeLeaves[index] >= 0 ) DynamicTree.Remove( _dynamicTreeLeaves[index] );
 		PendingAnimation.Remove( obj );
@@ -491,15 +639,17 @@ public sealed class RenderWorld
 			_movedStamps[index] = _movedStamps[last];
 			_settleMoves[index] = _settleMoves[last];
 			_drawVersions[index] = NextDrawVersion();
-			_entryVersions[index] = _entryVersions[last] + 1;
+			_entryVersions[index]++;
 			Changed( index );
 			moved.SetIndexIn( this, index );
 
 			if ( _treeLeaves[index] >= 0 ) Tree.SetItem( _treeLeaves[index], index );
 			else
 			{
-				_unculledCandidates[_unculledCandidates.IndexOf( last << 1 )] = index << 1;
-				if ( CastsShadows( moved ) ) _unculledShadowCandidates[_unculledShadowCandidates.IndexOf( last << 1 )] = index << 1;
+				var position = _unculledPositions[last];
+				_unculledPositions[index] = position;
+				_unculledCandidates[position.Main] = index << 1;
+				if ( position.Shadow >= 0 ) _unculledShadowCandidates[position.Shadow] = index << 1;
 			}
 			if ( _dynamicTreeLeaves[index] >= 0 ) DynamicTree.SetItem( _dynamicTreeLeaves[index], index );
 		}
@@ -508,6 +658,15 @@ public sealed class RenderWorld
 		if ( obj is MeshObject { AttributesFrom: not null } ) AttributeSources--;
 		if ( obj is InstancedMeshObject ) InstancedObjects--;
 		if ( !ReferenceEquals( obj.World, this ) ) obj.RemoveHost( this );
+	}
+
+	/// <summary>Whether these worlds can hold the same object references through direct inclusion.</summary>
+	internal bool SharesObjectsWith( RenderWorld other )
+	{
+		if ( this == other || SubWorldOf( other ) != 0 || other.SubWorldOf( this ) != 0 ) return true;
+		foreach ( var source in included )
+			if ( source is not null && other.SubWorldOf( source ) != 0 ) return true;
+		return false;
 	}
 
 	/// <summary>
@@ -541,6 +700,8 @@ public sealed class RenderWorld
 		}
 
 		if ( free < 0 ) return 0;
+		RequireIdleWorld();
+		other.RequireIdleWorld();
 		included[free] = other;
 		var subWorld = free + 1;
 		other.drawnIn.Add( (this, subWorld) );
@@ -570,6 +731,8 @@ public sealed class RenderWorld
 	{
 		var i = other is null ? -1 : Array.IndexOf( included, other );
 		if ( i < 0 ) return;
+		RequireIdleWorld();
+		other.RequireIdleWorld();
 
 		included[i] = null;
 		other.drawnIn.Remove( (this, i + 1) );
@@ -584,6 +747,8 @@ public sealed class RenderWorld
 	/// </summary>
 	public void ExcludeEverywhere()
 	{
+		RequireIdleWorld();
+		foreach ( var other in included ) other?.RequireIdleWorld();
 		for ( int i = drawnIn.Count - 1; i >= 0; i-- ) drawnIn[i].Host.Exclude( this );
 		foreach ( var other in included )
 		{
@@ -596,11 +761,14 @@ public sealed class RenderWorld
 	/// </summary>
 	internal void Sync( RenderObject obj )
 	{
+		obj.GetWorldGeometry( out var matrix, out var center, out var extents );
+		Sync( obj, matrix, center, extents );
+	}
+
+	internal void Sync( RenderObject obj, in Matrix matrix, in Vector3 center, in Vector3 extents )
+	{
 		var index = obj.IndexIn( this );
 		if ( index < 0 ) return;
-
-		var matrix = ToMatrix( obj.Transform );
-		TransformBounds( matrix, obj.LocalBounds, out var center, out var extents );
 
 		// Set again where it already is (a skinned renderer writes its transform every frame): nothing moved, so no static
 		// shadow cache is redrawn for it and a caster that isn't static keeps settling
@@ -618,12 +786,13 @@ public sealed class RenderWorld
 
 		_localToWorld[index] = matrix;
 		_entryVersions[index]++;
-		Changed( index );
+		Changed( index, noteCaster: false );
 
 		_boundsCenters[index] = center;
 		_boundsExtents[index] = extents;
-		if ( logged ) StaticChanges.Add( center, extents );
-		if ( settled ) SettledChanges.Add( center, extents );
+		if ( CastsShadows( obj ) ) LocalCasterChanges.Add( center, extents );
+		if ( logged ) StaticChanges.Add( center, extents, removes: false );
+		if ( settled ) SettledChanges.Add( center, extents, removes: false );
 
 		var leaf = _treeLeaves[index];
 		if ( leaf >= 0 ) Tree.Move( leaf, center - extents, center + extents );
@@ -631,11 +800,14 @@ public sealed class RenderWorld
 		else if ( leaf == NotAdded )
 		{
 			_treeLeaves[index] = NotInTree;
+			_unculledPositions ??= new (int, int)[_objects.Length];
+			var caster = CastsShadows( obj );
+			_unculledPositions[index] = (_unculledCandidates.Count, caster ? _unculledShadowCandidates.Count : -1);
 			_unculledCandidates.Add( index << 1 );
-			if ( CastsShadows( obj ) ) _unculledShadowCandidates.Add( index << 1 );
+			if ( caster ) _unculledShadowCandidates.Add( index << 1 );
 		}
 
-		SyncDynamic( obj );
+		SyncDynamic( obj, noteCaster: false );
 	}
 
 	/// <summary>Transform an AABB without transforming its eight corners.</summary>
@@ -652,11 +824,12 @@ public sealed class RenderWorld
 	/// <summary>
 	/// Keep an object in <see cref="DynamicTree"/> while it's in <see cref="Tree"/> and not static, at its current bounds.
 	/// </summary>
-	internal void SyncDynamic( RenderObject obj )
+	internal void SyncDynamic( RenderObject obj, bool noteCaster = true )
 	{
 		MovedVersion++;
 		var index = obj.IndexIn( this );
 		if ( index < 0 ) return;
+		if ( noteCaster && CastsShadows( obj ) ) LocalCasterChanges.Add( _boundsCenters[index], _boundsExtents[index] );
 		var leaf = _dynamicTreeLeaves[index];
 		// A set: a load adds many objects sharing a surface still compiling, and they all resolve together
 		if ( obj.AnimationPending ) PendingAnimation.Add( obj );
@@ -674,7 +847,8 @@ public sealed class RenderWorld
 		var center = _boundsCenters[index];
 		var extents = _boundsExtents[index];
 		if ( leaf >= 0 ) DynamicTree.Move( leaf, center - extents, center + extents );
-		else _dynamicTreeLeaves[index] = DynamicTree.Add( center - extents, center + extents, index );
+		else _dynamicTreeLeaves[index] = leaf = DynamicTree.Add( center - extents, center + extents, index );
+		UpdateCasterState( index, leaf );
 	}
 
 	/// <summary>
@@ -719,7 +893,16 @@ public sealed class RenderWorld
 		if ( wasSettled && _settleMoves[index] < byte.MaxValue ) _settleMoves[index]++;
 		var restless = _settleMoves[index] >= Shadows.SettledCasters.MaxSettles ? Shadows.SettledCasters.Restless : 0;
 		_movedStamps[index] = Shadows.SettledCasters.Now | restless;
+		if ( _dynamicTreeLeaves[index] >= 0 ) UpdateCasterState( index, _dynamicTreeLeaves[index] );
 		Changed( index );
+	}
+
+	void UpdateCasterState( int index, int leaf )
+	{
+		var obj = _objects[index];
+		var caster = CastsShadows( obj );
+		var alwaysLive = obj.AnimatesVertices || (obj is CustomObject && !obj.IsStatic);
+		DynamicTree.SetCasterState( leaf, caster ? _movedStamps[index] : 0, caster && alwaysLive );
 	}
 
 	/// <summary>

@@ -5,13 +5,12 @@ namespace Borealis.Gpu;
 /// </summary>
 internal sealed class UploadRing<T> : IDisposable where T : unmanaged
 {
-	const int FramesInFlight = 3;
-
-	readonly GpuBuffer<T>[] buffers = new GpuBuffer<T>[FramesInFlight];
+	GpuBuffer<T>[] buffers;
 	(int Length, int Version)[] prefixes;
 	readonly string name;
 	readonly GpuBuffer.UsageFlags usage;
 	int frame;
+	bool prefixPending;
 
 	/// <summary>
 	/// Create a buffer ring with the requested usage.
@@ -41,11 +40,12 @@ internal sealed class UploadRing<T> : IDisposable where T : unmanaged
 	/// <summary>
 	/// Upload the whole span on a new or stale buffer, otherwise only the part after the versioned prefix.
 	/// </summary>
-	public GpuBuffer<T> UploadWithPrefix( GpuContext context, ReadOnlySpan<T> data, int prefixLength, int prefixVersion, out bool uploaded )
+	public GpuBuffer<T> UploadWithPrefix( GpuContext context, ReadOnlySpan<T> data, int prefixLength, int prefixVersion, out bool uploaded, int minimumCapacity = 1 )
 	{
-		var buffer = Advance( Math.Max( data.Length, 1 ) );
-		prefixes ??= new (int, int)[FramesInFlight];
+		var buffer = Advance( Math.Max( data.Length, minimumCapacity ) );
+		prefixes ??= new (int, int)[buffers.Length];
 		var prefix = (prefixLength, prefixVersion);
+		prefixPending = true;
 		var start = prefixes[frame] == prefix ? prefixLength : 0;
 		uploaded = start < data.Length;
 		if ( uploaded ) context.UploadBuffer( buffer, data[start..], start * System.Runtime.CompilerServices.Unsafe.SizeOf<T>() );
@@ -53,9 +53,18 @@ internal sealed class UploadRing<T> : IDisposable where T : unmanaged
 		return buffer;
 	}
 
-	GpuBuffer<T> Advance( int needed )
+	/// <summary>Discard prefix validity if its recorded upload never reached the GPU.</summary>
+	internal void EndUpload( bool submitted )
 	{
-		frame = (frame + 1) % FramesInFlight;
+		if ( prefixPending && !submitted ) prefixes[frame] = default;
+		prefixPending = false;
+	}
+
+	/// <summary>Rotate to the next buffer without recording a transfer, for callers that need extra synchronization.</summary>
+	internal GpuBuffer<T> Advance( int needed )
+	{
+		buffers ??= new GpuBuffer<T>[RenderHost.Current.Device.FrameSlots];
+		frame = (frame + 1) % buffers.Length;
 
 		ref var buffer = ref buffers[frame];
 		if ( buffer is null || buffer.ElementCount < needed )
@@ -71,6 +80,7 @@ internal sealed class UploadRing<T> : IDisposable where T : unmanaged
 
 	public void Dispose()
 	{
+		if ( buffers is null ) return;
 		for ( int i = 0; i < buffers.Length; i++ )
 		{
 			buffers[i]?.Dispose();
@@ -78,6 +88,7 @@ internal sealed class UploadRing<T> : IDisposable where T : unmanaged
 		}
 
 		prefixes = null;
+		prefixPending = false;
 		Current = null;
 	}
 }

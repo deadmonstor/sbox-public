@@ -13,6 +13,7 @@ internal enum TransientTextureRole
 	OcclusionChain,
 	ReactiveDepth,
 	RefractionStencil,
+	ResolvedOverlayDepth,
 }
 
 /// <summary>
@@ -24,7 +25,7 @@ internal sealed class TransientTextures : IDisposable
 {
 	const int IdleRendersBeforeRelease = 8;
 
-	static readonly string[] labels = ["Bloom", "Bloom Depth", "Contact Shadow Mask", "Depth Chain", "Ids Normals", "Ids Object Motion", "Ids View", "Occlusion Chain", "Reactive Depth", "Refraction Stencil"];
+	static readonly string[] labels = ["Bloom", "Bloom Depth", "Contact Shadow Mask", "Depth Chain", "Ids Normals", "Ids Object Motion", "Ids View", "Occlusion Chain", "Reactive Depth", "Refraction Stencil", "Resolved Overlay Depth"];
 
 	readonly record struct Shape( int Width, int Height, int Depth, TextureFormat Format, int Samples, int Mips,
 		bool RenderTarget, bool Cube, bool Storage, bool GenerateMips, bool SampledMultisampled )
@@ -96,6 +97,17 @@ internal sealed class TransientTextures : IDisposable
 			if ( ++entry.Idle < IdleRendersBeforeRelease ) continue;
 
 			entry.Texture.Dispose();
+			entries.RemoveAt( i );
+		}
+	}
+
+	/// <summary>Release unborrowed textures when the owning render system has been idle.</summary>
+	internal void TrimIdle()
+	{
+		for ( int i = entries.Count - 1; i >= 0; i-- )
+		{
+			if ( entries[i].Loaned ) continue;
+			entries[i].Texture.Dispose();
 			entries.RemoveAt( i );
 		}
 	}

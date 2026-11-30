@@ -110,7 +110,6 @@ public abstract class RenderObject
 	/// <summary>What changed, for every world holding the object (<see cref="Changed"/>).</summary>
 	private protected enum WorldNote : byte
 	{
-		Sync,
 		SyncDynamic,
 		StaticCaster,
 		Caster,
@@ -145,7 +144,6 @@ public abstract class RenderObject
 	{
 		switch ( note )
 		{
-			case WorldNote.Sync: world.Sync( this ); break;
 			case WorldNote.SyncDynamic: world.SyncDynamic( this ); break;
 			case WorldNote.StaticCaster: world.StaticCasterChanged( this ); break;
 			case WorldNote.Caster: world.CasterChanged( this ); break;
@@ -157,6 +155,7 @@ public abstract class RenderObject
 
 	Transform transform = Transform.Zero;
 	BBox localBounds;
+	BBox? worldBoundsOverride;
 
 	/// <summary>
 	/// World transform. Changes update bounds and invalidate cached shadow transforms.
@@ -164,12 +163,45 @@ public abstract class RenderObject
 	public Transform Transform
 	{
 		get => transform;
-		set
+		set => SetGeometry( value, localBounds );
+	}
+
+	/// <summary>Publish matching transform and bounds in one update to every world holding this object.</summary>
+	internal void SetGeometry( in Transform transform, in BBox bounds, BBox? worldBounds = null )
+	{
+		var transformed = !this.transform.Equals( transform );
+		if ( !transformed && localBounds.Equals( bounds ) && Nullable.Equals( worldBoundsOverride, worldBounds ) ) return;
+		this.transform = transform;
+		localBounds = bounds;
+		worldBoundsOverride = worldBounds;
+		if ( transformed ) TransformVersion++;
+		SyncGeometry();
+	}
+
+	internal void GetWorldGeometry( out Matrix matrix, out Vector3 center, out Vector3 extents )
+	{
+		matrix = RenderWorld.ToMatrix( transform );
+		WorldBounds( matrix, out center, out extents );
+	}
+
+	/// <summary>Compute culling bounds in world space; some objects use different bounds and draw transforms.</summary>
+	internal virtual void WorldBounds( in Matrix matrix, out Vector3 center, out Vector3 extents )
+	{
+		if ( worldBoundsOverride is { } bounds )
 		{
-			transform = value;
-			TransformVersion++;
-			Changed( WorldNote.Sync );
+			center = bounds.Center;
+			extents = bounds.Size * 0.5f;
+			return;
 		}
+		RenderWorld.TransformBounds( matrix, localBounds, out center, out extents );
+	}
+
+	private protected void SyncGeometry()
+	{
+		if ( World is not { } world ) return;
+		GetWorldGeometry( out var matrix, out var center, out var extents );
+		world.Sync( this, matrix, center, extents );
+		for ( int i = 0; i < hostCount; i++ ) hosts[i].World.Sync( this, matrix, center, extents );
 	}
 
 	/// <summary>
@@ -275,20 +307,25 @@ public abstract class RenderObject
 		for ( int i = 0; i < hostCount; i++ ) hosts[i].World.AttributeSources += by;
 	}
 
+	uint[] tagData = [];
+
+	/// <summary>Owned tag storage for filtering and resident keys. Callers must never mutate it.</summary>
+	internal uint[] TagData => tagData;
+
 	/// <summary>
-	/// String-token tags used by view include/exclude filters.
+	/// String-token tags used by view include/exclude filters. Read and assigned as snapshots.
 	/// </summary>
 	public uint[] Tags
 	{
-		get;
+		get => tagData.AsSpan().ToArray();
 		set
 		{
-			if ( field.AsSpan().SequenceEqual( value ) ) return;
-			field = value;
+			if ( tagData.AsSpan().SequenceEqual( value ) ) return;
+			tagData = value.AsSpan().ToArray();
 			ShadowChanged();
 			DrawChanged();
 		}
-	} = [];
+	}
 
 	/// <summary>
 	/// Treat as tagged <c>world</c> for view filtering (<c>CSceneSystem</c> world flags).
@@ -422,11 +459,7 @@ public abstract class RenderObject
 	public BBox LocalBounds
 	{
 		get => localBounds;
-		set
-		{
-			localBounds = value;
-			Changed( WorldNote.Sync );
-		}
+		set => SetGeometry( transform, value );
 	}
 }
 
@@ -465,4 +498,7 @@ public enum LayerMatch : byte
 
 	/// <summary>Ordered screen-space tool geometry after post processing.</summary>
 	ToolScreenOverlay,
+
+	/// <summary>Draw only in the game's viewmodel layers, not in the world or shadow maps.</summary>
+	ViewModel,
 }

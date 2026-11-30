@@ -72,7 +72,9 @@ public sealed class RenderMesh
 	/// <summary>
 	/// LOD 0's draws.
 	/// </summary>
-	public IReadOnlyList<Draw> Draws => lods[0];
+	public IReadOnlyList<Draw> Draws => firstDraws;
+
+	readonly IReadOnlyList<Draw> firstDraws;
 
 	/// <summary>
 	/// How many LODs the model has - at least one.
@@ -196,9 +198,8 @@ public sealed class RenderMesh
 	/// <summary>
 	/// A mesh drawing <paramref name="geometry"/>: its LODs' draws, from LOD 0, and the screen sizes they switch at.
 	/// </summary>
-	public RenderMesh( GpuMesh geometry, BBox bounds, Draw[][] lods, float[] switchDistances = null ) : this( bounds, lods, switchDistances )
+	public RenderMesh( GpuMesh geometry, BBox bounds, Draw[][] lods, float[] switchDistances = null ) : this( bounds, switchDistances.AsSpan().ToArray(), CopyDraws( lods ), geometry )
 	{
-		Geometry = geometry;
 	}
 
 	/// <summary>
@@ -213,42 +214,47 @@ public sealed class RenderMesh
 	/// </summary>
 	internal RenderMesh WithDraws( ReadOnlySpan<DrawState> states )
 	{
+		if ( states.IsEmpty ) return this;
 		var byDraw = new Dictionary<(int, int), DrawState>( states.Length );
 		foreach ( var state in states ) byDraw[(state.Mesh, state.DrawCall)] = state;
 
-		var changed = false;
-		var variantLods = new Draw[lods.Length][];
+		Draw[][] variantLods = null;
 		for ( int lod = 0; lod < lods.Length; lod++ )
 		{
-			var draws = new List<Draw>( lods[lod].Length );
-			foreach ( var draw in lods[lod] )
+			var source = lods[lod];
+			Draw[] replacement = null;
+			var next = 0;
+			for ( int i = 0; i < source.Length; i++ )
 			{
-				if ( !byDraw.TryGetValue( (draw.Mesh, draw.DrawCall), out var state ) )
+				var draw = source[i];
+				var visible = true;
+				var drawn = draw;
+				if ( byDraw.TryGetValue( (draw.Mesh, draw.DrawCall), out var state ) )
 				{
-					draws.Add( draw );
-					continue;
+					visible = state.Visible;
+					var material = state.Material ?? draw.Material;
+					drawn = draw with { Material = material, Translucent = state.Translucent, AlphaTest = IsAlphaTest( material ), ShadowFastPath = state.ShadowFastPath, Lightmapped = state.Lightmapped };
 				}
 
-				if ( !state.Visible )
+				if ( replacement is null )
 				{
-					changed = true;
-					continue;
+					if ( visible && drawn == draw ) continue;
+					variantLods ??= (Draw[][])lods.Clone();
+					replacement = new Draw[source.Length];
+					source.AsSpan( 0, i ).CopyTo( replacement );
+					next = i;
 				}
-
-				// A draw state without a material (one the device can't load) keeps the draw's own
-				var material = state.Material ?? draw.Material;
-				var alphaTest = IsAlphaTest( material );
-				var drawn = draw with { Material = material, Translucent = state.Translucent, AlphaTest = alphaTest, ShadowFastPath = state.ShadowFastPath, Lightmapped = state.Lightmapped };
-				changed |= drawn != draw;
-				draws.Add( drawn );
+				if ( visible ) replacement[next++] = drawn;
 			}
 
-			variantLods[lod] = draws.ToArray();
+			if ( replacement is null ) continue;
+			if ( next != replacement.Length ) Array.Resize( ref replacement, next );
+			variantLods[lod] = replacement;
 		}
 
-		if ( !changed ) return this;
+		if ( variantLods is null ) return this;
 
-		var variant = new RenderMesh( Geometry, Bounds, variantLods, switchDistances );
+		var variant = new RenderMesh( Bounds, switchDistances, variantLods, Geometry );
 		variant.SetSkinning( skins, BindPose );
 		return variant;
 	}
@@ -299,7 +305,7 @@ public sealed class RenderMesh
 			}
 		}
 
-		var mesh = new RenderMesh( Geometry, Bounds, made, switchDistances );
+		var mesh = new RenderMesh( Bounds, switchDistances, made, Geometry );
 		mesh.SetSkinning( skins, BindPose );
 		return mesh;
 	}
@@ -335,7 +341,16 @@ public sealed class RenderMesh
 	/// </summary>
 	internal bool NeedsStencil => needsStencil ??= lods.Any( lod => lod.Any( draw => draw.Material is { NeedsStencil: true } ) );
 
-	LodAnimation? animation;
+	LodAnimation animation;
+	bool animationKnown;
+	[ThreadStatic] internal static bool ResolvingAnimation;
+	[ThreadStatic] static Dictionary<RenderMesh, LodAnimation> pendingClassifications;
+
+	internal static void EndAnimationResolve()
+	{
+		pendingClassifications?.Clear();
+		ResolvingAnimation = false;
+	}
 
 	/// <summary>
 	/// Which LODs draw with a material that animates vertices (<see cref="GpuMaterial.AnimatesVertices"/>). Kept once every
@@ -346,30 +361,45 @@ public sealed class RenderMesh
 	{
 		get
 		{
-			if ( animation is { } known ) return known;
-
-			ulong animating = 0, all = 0;
-			var pending = false;
-			for ( int lod = 0; lod < lods.Length; lod++ )
+			if ( Volatile.Read( ref animationKnown ) ) return animation;
+			if ( ResolvingAnimation && pendingClassifications is { } cached && cached.TryGetValue( this, out var known ) ) return known;
+			lock ( levelsLock )
 			{
-				var bit = LodAnimation.Bit( lod );
-				all |= bit;
-				foreach ( var draw in lods[lod] )
+				if ( animationKnown ) return animation;
+				ulong animating = 0, all = 0;
+				var pending = false;
+				for ( int lod = 0; lod < lods.Length; lod++ )
 				{
-					var draws = draw.Material?.AnimatesVertices;
-					if ( draws == true )
+					var bit = LodAnimation.Bit( lod );
+					all |= bit;
+					var lodPending = false;
+					foreach ( var draw in lods[lod] )
 					{
-						animating |= bit;
-						break;
+						if ( draw.Material is not { } material ) continue;
+						var animates = material.AnimatesVertices;
+						if ( animates == true )
+						{
+							animating |= bit;
+							lodPending = false;
+							break;
+						}
+						lodPending |= animates is null;
 					}
-
-					if ( draws is null ) pending = true;
+					pending |= lodPending;
 				}
-			}
 
-			var made = new LodAnimation( animating, all, pending );
-			if ( !pending ) animation = made;
-			return made;
+				var result = new LodAnimation( animating, all, pending );
+				if ( !pending )
+				{
+					animation = result;
+					Volatile.Write( ref animationKnown, true );
+				}
+				else if ( ResolvingAnimation )
+				{
+					(pendingClassifications ??= new( ReferenceEqualityComparer.Instance )).Add( this, result );
+				}
+				return result;
+			}
 		}
 	}
 
@@ -397,43 +427,73 @@ public sealed class RenderMesh
 	/// <summary>
 	/// Model-free mesh for sorting and culling tests; cannot render.
 	/// </summary>
-	internal RenderMesh( BBox bounds, Draw[][] lods, float[] switchDistances = null )
+	internal RenderMesh( BBox bounds, Draw[][] lods, float[] switchDistances = null ) : this( bounds, switchDistances.AsSpan().ToArray(), CopyDraws( lods ), null )
+	{
+	}
+
+	static Draw[][] CopyDraws( Draw[][] draws )
+	{
+		var copy = new Draw[draws.Length][];
+		for ( int i = 0; i < copy.Length; i++ ) copy[i] = draws[i].AsSpan().ToArray();
+		return copy;
+	}
+
+	RenderMesh( BBox bounds, float[] switchDistances, Draw[][] lods, GpuMesh geometry )
 	{
 		Bounds = bounds;
+		Geometry = geometry;
 		this.lods = lods;
-		this.switchDistances = switchDistances ?? [];
-		triangles = lods.Select( l => l.Sum( x => x.IndexCount / 3 ) ).ToArray();
-		blends = lods.Select( BlendOf ).ToArray();
-		lodMeshes = lods.Select( l => l.Select( d => d.Mesh ).Distinct().ToArray() ).ToArray();
-		drawSimilarity = lods.Select( l => l.Select( d => d.Material?.SimilarityKey ?? 0 ).ToArray() ).ToArray();
-		lodSimilarity = drawSimilarity.Select( l => l.Length > 0 ? l[0] : 0 ).ToArray();
+		this.switchDistances = switchDistances;
+		firstDraws = lods.Length == 0 ? [] : Array.AsReadOnly( lods[0] );
+		triangles = new int[lods.Length];
+		blends = new MeshBlend[lods.Length];
+		lodMeshes = new int[lods.Length][];
+		lodMeshBlocks = new int[lods.Length][];
+		drawSimilarity = new ulong[lods.Length][];
+		lodSimilarity = new ulong[lods.Length];
 		tintOffsets = new int[lods.Length];
+		var meshes = new List<int>();
+		var hasTints = false;
 		for ( int lod = 0; lod < lods.Length; lod++ )
 		{
-			tintOffsets[lod] = TintEntryCount;
-			TintEntryCount += lods[lod].Length;
-		}
-		HasDrawTints = lods.Any( lod => lod.Any( draw => draw.Tint is not null ) );
-
-		lodMeshBlocks = lodMeshes.Select( meshes =>
-		{
-			var blocks = new int[meshes.Length == 0 ? 0 : meshes.Max() + 1];
+			var triangleCount = 0;
+			var draws = lods[lod];
+			var similarity = drawSimilarity[lod] = new ulong[draws.Length];
+			var translucent = 0;
+			var maxMesh = -1;
+			for ( int d = 0; d < draws.Length; d++ )
+			{
+				ref readonly var draw = ref draws[d];
+				maxMesh = Math.Max( maxMesh, draw.Mesh );
+				if ( draw.Translucent ) translucent++;
+				hasTints |= draw.Tint is not null;
+				triangleCount += draw.IndexCount / 3;
+				similarity[d] = draw.Material?.SimilarityKey ?? 0;
+			}
+			triangles[lod] = triangleCount;
+			var blocks = lodMeshBlocks[lod] = new int[maxMesh + 1];
 			blocks.AsSpan().Fill( -1 );
-			for ( int i = 0; i < meshes.Length; i++ ) blocks[meshes[i]] = i;
-			return blocks;
-		} ).ToArray();
+			foreach ( ref readonly var draw in draws.AsSpan() )
+			{
+				if ( blocks[draw.Mesh] >= 0 ) continue;
+				blocks[draw.Mesh] = meshes.Count;
+				meshes.Add( draw.Mesh );
+			}
+
+			blends[lod] = translucent == 0 ? MeshBlend.Opaque : translucent == draws.Length ? MeshBlend.Translucent : MeshBlend.Partial;
+			lodMeshes[lod] = meshes.ToArray();
+			meshes.Clear();
+			lodSimilarity[lod] = similarity.Length > 0 ? similarity[0] : 0;
+			tintOffsets[lod] = TintEntryCount;
+			TintEntryCount += draws.Length;
+		}
+		HasDrawTints = hasTints;
 	}
 
 	/// <summary>
 	/// Aggregate LOD blend mode (<c>ComputeSceneObjectTranslucencyFlags</c>).
 	/// </summary>
 	internal MeshBlend BlendForLod( int lod ) => blends[Base( lod )];
-
-	static MeshBlend BlendOf( Draw[] draws )
-	{
-		var translucent = draws.Count( x => x.Translucent );
-		return translucent == 0 ? MeshBlend.Opaque : translucent == draws.Length ? MeshBlend.Translucent : MeshBlend.Partial;
-	}
 
 	/// <summary>
 	/// LOD draws without enumerator boxing. A LOD past the model's own is a generated level (<see cref="LevelCount"/>).
@@ -473,28 +533,32 @@ public sealed class RenderMesh
 	/// </summary>
 	internal void RefreshLevels( int version )
 	{
-		if ( Volatile.Read( ref levelsAsked ) is LevelsSettled || levelsAsked == version ) return;
+		var asked = Volatile.Read( ref levelsAsked );
+		if ( asked == LevelsSettled || asked >= version ) return;
 		lock ( levelsLock )
 		{
-			if ( levelsAsked is LevelsSettled || levelsAsked == version ) return;
-			levelsAsked = version;
+			if ( levelsAsked == LevelsSettled || levelsAsked >= version ) return;
 			if ( Geometry is null || lods.Length != 1 )
 			{
-				levelsAsked = LevelsSettled;
+				Volatile.Write( ref levelsAsked, LevelsSettled );
 				return;
 			}
 
 			var draws = lods[0];
 			var count = 0;
+			var pending = false;
 			for ( int d = 0; d < draws.Length; d++ )
 			{
 				var levels = Geometry.LevelsFor( draws[d] );
-				if ( ReferenceEquals( levels, GeneratedLevels.Pending ) ) return;
+				if ( ReferenceEquals( levels, GeneratedLevels.Pending ) ) pending = true;
 				count = Math.Max( count, levels.Ranges.Length );
 			}
 
-			levelsAsked = LevelsSettled;
-			if ( count == 0 ) return;
+			if ( pending || count == 0 )
+			{
+				Volatile.Write( ref levelsAsked, pending ? version : LevelsSettled );
+				return;
+			}
 
 			var made = new Draw[count][];
 			var errors = new float[count];
@@ -522,6 +586,7 @@ public sealed class RenderMesh
 			levelErrors = errors;
 			levelTriangles = levelTris;
 			Volatile.Write( ref levelDraws, made );
+			Volatile.Write( ref levelsAsked, LevelsSettled );
 		}
 	}
 

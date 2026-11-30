@@ -86,7 +86,7 @@ public static class TextureFormats
 	/// Linear float formats, which bypass sRGB encoding (<c>ImageLoader::IsFloatFormat</c>).
 	/// </summary>
 	public static bool IsFloat( this TextureFormat format ) => format is TextureFormat.RGBA16161616F or TextureFormat.RGBA32323232F
-		or TextureFormat.RGB323232F or TextureFormat.RG1616F or TextureFormat.RG3232F or TextureFormat.R16F or TextureFormat.R32F;
+		or TextureFormat.RGB323232F or TextureFormat.R11G11B10F or TextureFormat.RG1616F or TextureFormat.RG3232F or TextureFormat.R16F or TextureFormat.R32F;
 }
 
 /// <summary>
@@ -228,4 +228,10 @@ public abstract class GpuTexture : IDisposable
 	/// Release it. Only for textures this renderer created.
 	/// </summary>
 	public abstract void Dispose();
+
+	internal virtual void DisposeAfterRetirement( Action retired )
+	{
+		Dispose();
+		retired();
+	}
 }

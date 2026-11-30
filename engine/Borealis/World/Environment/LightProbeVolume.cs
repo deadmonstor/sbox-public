@@ -25,6 +25,7 @@ public sealed class LightProbeVolume
 			var volume = volumes[i];
 			if ( !volume.ShownIn( subWorlds ) ) continue;
 			key = key * 1000003 + ((long)RuntimeHelpers.GetHashCode( volume ) << 20 ^ volume.Version);
+			key = key * 1000003 + i;
 		}
 
 		return key;
@@ -34,9 +35,22 @@ public sealed class LightProbeVolume
 	/// 0 for the world's own volume, or the sub-world of another world drawn in this one's views (<see cref="RenderObject.SubWorld"/>),
 	/// whose volumes light only views drawing it, as native's binner takes the volumes of the worlds a view renders.
 	/// </summary>
-	public int SubWorld { get; set { field = value; Version++; } }
+	public int SubWorld
+	{
+		get;
+		set
+		{
+			if ( (uint)value > RenderWorld.MaxSubWorlds ) throw new ArgumentOutOfRangeException( nameof( value ) );
+			if ( field == value ) return;
+			field = value;
+			Version++;
+		}
+	}
 
 	internal bool ShownIn( ulong subWorlds ) => SubWorld == 0 || (subWorlds & (1UL << (SubWorld - 1))) != 0;
+
+	/// <summary>The world an included stand-in takes its handshake from.</summary>
+	internal RenderWorld SourceWorld { get; init; }
 
 	/// <summary>
 	/// Copy another volume's selection data and constants, keeping this one's sub-world: a stand-in for a volume of a world
@@ -49,7 +63,7 @@ public sealed class LightProbeVolume
 		BoxMaxs = other.BoxMaxs;
 		Handshake = other.Handshake;
 		RenderPriority = other.RenderPriority;
-		LightGroups = other.LightGroups;
+		lightGroups = other.lightGroups;
 		Enabled = other.Enabled;
 		Attributes = other.Attributes;
 	}
@@ -84,7 +98,18 @@ public sealed class LightProbeVolume
 	/// The light groups (string token values) whose objects it lights. Native gives a map's volumes one, the empty name; one
 	/// managed code made (a component's, a mount's) has none, and lights every object.
 	/// </summary>
-	public uint[] LightGroups { get; set { field = value; Version++; } } = [];
+	public uint[] LightGroups
+	{
+		get => lightGroups.AsSpan().ToArray();
+		set
+		{
+			if ( lightGroups.AsSpan().SequenceEqual( value ) ) return;
+			lightGroups = value.AsSpan().ToArray();
+			Version++;
+		}
+	}
+
+	uint[] lightGroups = [];
 
 	/// <summary>
 	/// Whether this volume can light objects.
@@ -101,13 +126,15 @@ public sealed class LightProbeVolume
 	/// priority, then distance (<c>ChooseLightProbeVolume</c>, <c>CLightBinner2::ChooseLightProbeVolume</c>). Non-containing
 	/// candidates must touch object bounds. Returns -1 for none.
 	/// </summary>
-	internal static int Choose( List<LightProbeVolume> volumes, Vector3 origin, Vector3 boundsCenter, Vector3 boundsExtents, uint lightGroup, int handshake = 0, ulong subWorlds = ~0UL )
+	internal static int Choose( List<LightProbeVolume> volumes, Vector3 origin, Vector3 boundsCenter, Vector3 boundsExtents, uint lightGroup, int handshake = 0, ulong subWorlds = ~0UL, RenderWorld owner = null )
 	{
 		if ( handshake != 0 )
 		{
 			for ( int i = 0; i < volumes.Count; i++ )
 			{
-				if ( volumes[i].Handshake == handshake && volumes[i].Enabled && volumes[i].Attributes is not null && volumes[i].ShownIn( subWorlds ) ) return i;
+				var volume = volumes[i];
+				if ( volume.Handshake != handshake || !volume.Enabled || volume.Attributes is null || !volume.ShownIn( subWorlds ) ) continue;
+				if ( owner is null || (volume.SourceWorld is null ? owner.LightProbeVolumes.Contains( volume ) : volume.SourceWorld == owner) ) return i;
 			}
 		}
 
@@ -122,7 +149,7 @@ public sealed class LightProbeVolume
 		{
 			var volume = volumes[i];
 			if ( !volume.Enabled || volume.Attributes is null || !volume.ShownIn( subWorlds ) ) continue;
-			if ( volume.LightGroups.Length > 0 && Array.IndexOf( volume.LightGroups, lightGroup ) < 0 ) continue;
+			if ( volume.lightGroups.Length > 0 && Array.IndexOf( volume.lightGroups, lightGroup ) < 0 ) continue;
 
 			var mins = volume.BoxMins;
 			var maxs = volume.BoxMaxs;

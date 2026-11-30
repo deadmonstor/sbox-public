@@ -11,6 +11,11 @@ public abstract class GpuDevice
 	internal ParameterPool PassParameters { get; } = new();
 	readonly GpuMaterial[] passMaterials = new GpuMaterial[(int)GpuPassMaterial.Count];
 
+	/// <summary>Frame upload slots, including enough history for motion vectors.</summary>
+	internal virtual int FrameSlots => 3;
+
+	internal virtual bool SupportsShadowCubeFaceCopies => false;
+
 	internal GpuMaterial PassMaterial( GpuPassMaterial pass ) => passMaterials[(int)pass] ??= MaterialFromShader( pass switch
 	{
 		GpuPassMaterial.DepthResolveCompute => "shaders/depthresolve_cs.shader",
@@ -147,6 +152,12 @@ public abstract class GpuDevice
 
 	/// <summary>The bytes of its shadow maps' textures, as each is made and freed (<see cref="Shadows.ShadowMap.Bytes"/>).</summary>
 	internal long ShadowMapBytes;
+
+	/// <summary>Bytes reserved for live and retiring shadow maps, even before their GPU textures exist.</summary>
+	internal long ShadowMapReservedBytes;
+
+	/// <summary>Reserved bytes already pending native retirement.</summary>
+	internal long ShadowMapRetiringBytes;
 
 	/// <summary>
 	/// Whether a resident mesh's draws with this material can be drawn GPU-driven in every pass (its shader has GPU-driven
@@ -336,5 +347,5 @@ public abstract class GpuDevice
 	internal virtual void ReleaseCullStats( int slot ) { }
 
 	/// <summary>What the GPU culls of a slot's views let through in a frame a few frames ago.</summary>
-	internal virtual CulledCounts CullCounts( int slot ) => default;
+	internal virtual GpuCullSample CullCounts( int slot ) => default;
 }

@@ -69,7 +69,54 @@ public class RenderHost
 	/// <summary>
 	/// Start the next frame, for a host that doesn't count its own (<see cref="FrameCount"/>).
 	/// </summary>
-	public void NextFrame() => frameCount++;
+	public void NextFrame()
+	{
+		frameCount++;
+		TrimScratch( FrameCount );
+	}
+
+	readonly HashSet<RenderSystem> scratchSystems = [];
+	readonly List<RenderSystem> scratchScan = [];
+	ulong lastScratchScan;
+	bool scanningScratch;
+
+	/// <summary>Register a renderer whose cached targets may need release when it goes idle.</summary>
+	internal void NoteScratchUse( RenderSystem system )
+	{
+		lock ( scratchSystems ) scratchSystems.Add( system );
+		TrimScratch( FrameCount );
+	}
+
+	/// <summary>Unregister the renderer before disposing its cached targets.</summary>
+	internal void ForgetScratch( RenderSystem system )
+	{
+		lock ( scratchSystems ) scratchSystems.Remove( system );
+	}
+
+	void TrimScratch( ulong frame )
+	{
+		lock ( scratchSystems )
+		{
+			if ( scanningScratch || frame - lastScratchScan < 60 ) return;
+			lastScratchScan = frame;
+			if ( scratchSystems.Count == 0 ) return;
+			scanningScratch = true;
+			scratchScan.AddRange( scratchSystems );
+		}
+
+		try
+		{
+			foreach ( var system in scratchScan ) system.TrimIdleScratch( frame );
+		}
+		finally
+		{
+			lock ( scratchSystems )
+			{
+				scratchScan.Clear();
+				scanningScratch = false;
+			}
+		}
+	}
 
 	/// <summary>
 	/// The time shaders see this frame (<c>g_flTime</c>), in seconds. Null uses the device's clock.

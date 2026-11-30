@@ -27,12 +27,15 @@ public sealed class MeshObject : RenderObject
 		get => mesh;
 		set
 		{
-			if ( !ReferenceEquals( mesh, value ) ) ShadowChanged();
+			var changed = !ReferenceEquals( mesh, value );
+			var tintsChanged = changed && (mesh is { HasDrawTints: true } || value is { HasDrawTints: true });
+			if ( changed ) ShadowChanged();
 			mesh = value;
 			LocalBounds = value?.Bounds ?? default;
 			WantsFrameBufferCopy = MaterialOverride is { } material ? RenderMesh.ReadsFrameBuffer( material ) : value?.ReadsFrameBufferCopy ?? false;
 			WantsStencil = MaterialOverride is { } stencilMaterial ? stencilMaterial.NeedsStencil : value?.NeedsStencil ?? false;
 			UpdateAnimation();
+			if ( tintsChanged ) Changed( WorldNote.Entry );
 			DrawChanged();
 		}
 	}
@@ -65,12 +68,17 @@ public sealed class MeshObject : RenderObject
 		get;
 		set
 		{
-			var changed = field != value;
+			var translucent = RenderMesh.IsTranslucent( value );
+			var alphaTest = RenderMesh.IsAlphaTest( value );
+			var readsFrame = value is not null ? RenderMesh.ReadsFrameBuffer( value ) : mesh?.ReadsFrameBufferCopy ?? false;
+			var stencil = value is not null ? value.NeedsStencil : mesh?.NeedsStencil ?? false;
+			var changed = field != value || OverrideTranslucent != translucent || OverrideAlphaTest != alphaTest
+				|| WantsFrameBufferCopy != readsFrame || WantsStencil != stencil;
 			field = value;
-			OverrideTranslucent = RenderMesh.IsTranslucent( value );
-			OverrideAlphaTest = RenderMesh.IsAlphaTest( value );
-			WantsFrameBufferCopy = value is not null ? RenderMesh.ReadsFrameBuffer( value ) : mesh?.ReadsFrameBufferCopy ?? false;
-			WantsStencil = value is not null ? value.NeedsStencil : mesh?.NeedsStencil ?? false;
+			OverrideTranslucent = translucent;
+			OverrideAlphaTest = alphaTest;
+			WantsFrameBufferCopy = readsFrame;
+			WantsStencil = stencil;
 			UpdateAnimation();
 			if ( !changed ) return;
 			ShadowChanged();
@@ -143,8 +151,10 @@ public sealed class MeshObject : RenderObject
 		get;
 		set
 		{
+			if ( ReferenceEquals( field, value ) ) return;
 			if ( (field is null) != (value is null) ) AttributeSourceChanged( value is null ? -1 : 1 );
 			field = value;
+			DrawChanged();
 		}
 	}
 
@@ -303,18 +313,45 @@ public sealed class MeshObject : RenderObject
 	/// <summary>
 	/// World-space probe selection point; null uses bounds centre (<c>CSceneObject::GetLightingOrigin</c>).
 	/// </summary>
-	public Vector3? LightingOrigin { get; set; }
+	public Vector3? LightingOrigin
+	{
+		get;
+		set
+		{
+			if ( Nullable.Equals( field, value ) ) return;
+			field = value;
+			DrawChanged();
+		}
+	}
 
 	/// <summary>
 	/// The light probe volume the map compiler bound it to (<see cref="LightProbeVolume.Handshake"/>), chosen before any by
 	/// position; zero for none.
 	/// </summary>
-	public int LightProbeHandshake { get; set; }
+	public int LightProbeHandshake
+	{
+		get;
+		set
+		{
+			if ( field == value ) return;
+			field = value;
+			DrawChanged();
+		}
+	}
 
 	/// <summary>
 	/// Probe light-group token (<c>LightGroup</c>); zero means none.
 	/// </summary>
-	public uint LightGroup { get; set; }
+	public uint LightGroup
+	{
+		get;
+		set
+		{
+			if ( field == value ) return;
+			field = value;
+			DrawChanged();
+		}
+	}
 
 	/// <summary>
 	/// Cached probe index (-1 for none) and selection inputs. Only main-view Prepare writes this cache.
@@ -370,6 +407,7 @@ public sealed class MeshObject : RenderObject
 
 	Transform[] bones = [];
 	Matrix3x4[] boneMatrices = [];
+	internal int BonePoseVersion { get; private set; }
 
 	/// <summary>
 	/// World-space bones by model index. Empty uses the bind pose at the object's transform.
@@ -399,7 +437,11 @@ public sealed class MeshObject : RenderObject
 
 		// Set whole here: a pose written in place before it isn't taken over this one
 		posePending = false;
-		if ( changed ) Posed();
+		if ( changed )
+		{
+			BonePoseVersion++;
+			Posed();
+		}
 	}
 
 	static bool SameMatrix( in Matrix3x4 a, in Matrix3x4 b ) => MemoryMarshal.AsBytes( new ReadOnlySpan<Matrix3x4>( in a ) ).SequenceEqual( MemoryMarshal.AsBytes( new ReadOnlySpan<Matrix3x4>( in b ) ) );
@@ -432,7 +474,11 @@ public sealed class MeshObject : RenderObject
 		posePending = false;
 		var changed = !MemoryMarshal.AsBytes( poseWritten.AsSpan() ).SequenceEqual( MemoryMarshal.AsBytes( boneMatrices.AsSpan() ) );
 		(boneMatrices, poseWritten) = (poseWritten, boneMatrices);
-		if ( changed ) Posed();
+		if ( changed )
+		{
+			BonePoseVersion++;
+			Posed();
+		}
 	}
 
 	/// <summary>

@@ -95,7 +95,7 @@ public sealed class DecalObject : RenderObject
 	/// <summary>
 	/// A bindless sampler to sample with, or -1 for the default.
 	/// </summary>
-	public int SamplerIndex { get; set; }
+	public int SamplerIndex { get; set; } = -1;
 
 	/// <summary>
 	/// With a height map: how much of the surface it covers, 0 to 1.

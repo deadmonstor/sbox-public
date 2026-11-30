@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -38,26 +39,29 @@ internal sealed class TransformBuffer : IDisposable
 		public uint BlendWeightCount;
 	}
 
-	const int FramesInFlight = 3;
 	static readonly int EntrySize = Marshal.SizeOf<Entry>();
 
-	readonly GpuBuffer<Entry>[] buffers = new GpuBuffer<Entry>[FramesInFlight];
+	GpuBuffer<Entry>[] buffers;
 
 	/// <summary>
 	/// The frame each of <see cref="buffers"/> was last current for.
 	/// </summary>
-	readonly int[] bufferFrames = new int[FramesInFlight];
+	int[] bufferFrames;
 	int ring;
+	bool uploadPending;
 
 	readonly UploadRing<uint> idRing = new( "Borealis instance ids", GpuBuffer.UsageFlags.Vertex );
 	Entry[] entries = new Entry[256];
 	uint[] ids = new uint[256];
+	int idPrefixLength, idPrefixVersion;
 
 	/// <summary>
 	/// First instance ID of each aggregate's fragment run, by world index and stamped with the frame that wrote it.
 	/// Shared by the passes using this buffer, never by another render system drawing the same world.
 	/// </summary>
 	(int Generation, int FirstInstancePlusOne)[] aggregateInstances = [];
+	(int Version, int FirstInstancePlusOne)[] residentAggregateInstances = [];
+	int residentAggregateVersion;
 
 	/// <summary>
 	/// Uploaded instance IDs. Owned here to avoid the scenesystem's fixed capacity.
@@ -101,16 +105,42 @@ internal sealed class TransformBuffer : IDisposable
 	/// The world the frame draws, whose indices key its objects' frame entries: an object another world holds as a
 	/// sub-world's has another index there (<see cref="RenderObject.IndexIn"/>).
 	/// </summary>
-	public RenderWorld World { get; set; }
+	public RenderWorld World
+	{
+		get;
+		set
+		{
+			if ( ReferenceEquals( field, value ) ) return;
+			field = value;
+			ResetKept();
+			skins = [];
+			skinRanges.Clear();
+			previousSkinRanges.Clear();
+		}
+	}
 
 	public void Clear()
 	{
 		Count = 0;
 		InstanceCount = 0;
+		idPrefixLength = 0;
+		residentAggregateVersion = 0;
+		(previousSkinRanges, skinRanges) = (skinRanges, previousSkinRanges);
+		skinRanges.Clear();
+		previousSkinRange = 0;
 		Generation = Interlocked.Increment( ref lastGeneration );
 
+		if ( buffers is null )
+		{
+			var slots = RenderHost.Current.DeviceIfAny?.FrameSlots ?? 3;
+			buffers = new GpuBuffer<Entry>[slots];
+			bufferFrames = new int[slots];
+			bufferFrameBases = new int[slots];
+			dirty = new List<int>[slots];
+			for ( int i = 0; i < slots; i++ ) dirty[i] = [];
+		}
 		frame++;
-		dirty[frame % FramesInFlight].Clear();
+		dirty[frame % dirty.Length].Clear();
 		if ( wanted > 0 ) GrowKept( wanted );
 		wanted = 0;
 		if ( wantedRuns.Count > 0 ) MakeRuns();
@@ -156,11 +186,11 @@ internal sealed class TransformBuffer : IDisposable
 	int wanted;
 
 	/// <summary>
-	/// This buffer's frames, and the kept slots written in each of the last <see cref="FramesInFlight"/>: a GPU buffer last
-	/// current three frames ago needs those.
+	/// This buffer's frames and the kept slots written in each in-flight frame (with the most recent write per slot).
 	/// </summary>
 	int frame;
-	readonly List<int>[] dirty = [new(), new(), new()];
+	List<int>[] dirty;
+	int[] dirtyFrames = [];
 
 	/// <summary>
 	/// Frames a kept slot can go undrawn before it's given back, and how often to look for those.
@@ -186,7 +216,7 @@ internal sealed class TransformBuffer : IDisposable
 
 		ref var keep = ref keptByIndex[index];
 		var slot = keep.Slot;
-		if ( (uint)slot < (uint)keptCapacity && owners[slot] == obj )
+		if ( (uint)slot < (uint)keptCapacity && owners[slot] == obj && runs[slot] == 0 )
 		{
 			if ( keep.Version != version )
 			{
@@ -197,6 +227,9 @@ internal sealed class TransformBuffer : IDisposable
 			used[slot] = frame;
 			return slot;
 		}
+
+		if ( (uint)slot < (uint)keptCapacity && owners[slot] == obj && runs[slot] > 0 && used[slot] != frame )
+			ReleaseRun( slot );
 
 		if ( freeCount == 0 )
 		{
@@ -216,8 +249,7 @@ internal sealed class TransformBuffer : IDisposable
 	void Write( int slot, in Matrix m, Color tint )
 	{
 		kept[slot] = MakeEntry( m, tint ) with { VertexCacheOffset = kept[slot].VertexCacheOffset };
-		dirty[frame % FramesInFlight].Add( slot );
-		KeptWrites++;
+		MarkDirty( slot );
 	}
 
 	/// <summary>
@@ -247,6 +279,12 @@ internal sealed class TransformBuffer : IDisposable
 			// and frames in flight read their own buffers.
 			ReleaseRun( slot );
 		}
+		else if ( (uint)slot < (uint)keptCapacity && owners[slot] == obj && runs[slot] == 0 && used[slot] != frame )
+		{
+			UnpinResidentSlot( slot );
+			owners[slot] = null;
+			free[freeCount++] = slot;
+		}
 
 		write = false;
 		if ( count > 0 ) wantedRuns.Add( (obj, index, count) );
@@ -259,8 +297,21 @@ internal sealed class TransformBuffer : IDisposable
 	/// <summary>Write a kept entry of a run from a transform in native's row layout and a tint.</summary>
 	public void WriteKept( int slot, in Matrix3x4 m, Color tint )
 	{
-		kept[slot] = new Entry { Row0 = m.Row0, Row1 = m.Row1, Row2 = m.Row2, Alpha = tint.a, TintRgb888 = PackRgb888( tint ), VertexCacheOffset = kept[slot].VertexCacheOffset };
-		dirty[frame % FramesInFlight].Add( slot );
+		var old = kept[slot];
+		var packed = PackRgb888( tint );
+		if ( old.VertexCacheOffset != (uint)frame && old.Row0.Equals( m.Row0 ) && old.Row1.Equals( m.Row1 ) && old.Row2.Equals( m.Row2 )
+			&& old.Alpha == tint.a && old.TintRgb888 == packed ) return;
+		kept[slot] = new Entry { Row0 = m.Row0, Row1 = m.Row1, Row2 = m.Row2, Alpha = tint.a, TintRgb888 = packed, VertexCacheOffset = old.VertexCacheOffset };
+		MarkDirty( slot );
+	}
+
+	void MarkDirty( int slot )
+	{
+		if ( dirtyFrames[slot] != frame )
+		{
+			dirtyFrames[slot] = frame;
+			dirty[frame % dirty.Length].Add( slot );
+		}
 		KeptWrites++;
 	}
 
@@ -272,6 +323,7 @@ internal sealed class TransformBuffer : IDisposable
 	{
 		foreach ( var (owner, index, count) in wantedRuns )
 		{
+			if ( World is { } world && (owner.IndexIn( world ) != index || count != RunLength( owner )) ) continue;
 			// Asked for twice in a frame (the resident refresh and a view that draws it itself): made once
 			if ( (uint)index < (uint)keptByIndex.Length && keptByIndex[index] is { Version: int.MinValue, Slot: var made } && (uint)made < (uint)keptCapacity && owners[made] == owner && runs[made] == count ) continue;
 
@@ -300,6 +352,14 @@ internal sealed class TransformBuffer : IDisposable
 
 		wantedRuns.Clear();
 	}
+
+	static int RunLength( RenderObject owner ) => owner switch
+	{
+		AggregateObject aggregate => aggregate.Fragments.Length,
+		InstancedMeshObject instances => instances.RunLength,
+		MeshObject { Mesh: { HasDrawTints: true } mesh } => mesh.TintEntryCount,
+		_ => 0,
+	};
 
 	/// <summary>The first slot of the smallest free range <paramref name="count"/> slots fit in, taken from it; -1 when none does.</summary>
 	int TakeRange( int count )
@@ -355,6 +415,7 @@ internal sealed class TransformBuffer : IDisposable
 	/// <summary>Give back the run starting at <paramref name="slot"/>: its slots are no one's, free for another run.</summary>
 	void ReleaseRun( int slot )
 	{
+		UnpinResidentSlot( slot );
 		var length = runs[slot];
 		for ( int i = 0; i < length; i++ )
 		{
@@ -377,6 +438,7 @@ internal sealed class TransformBuffer : IDisposable
 		Array.Resize( ref used, capacity );
 		Array.Resize( ref runs, capacity );
 		Array.Resize( ref free, capacity );
+		Array.Resize( ref dirtyFrames, capacity );
 
 		// Lowest first, but for the first keepFirst new slots, which runs take
 		for ( int slot = capacity - 1; slot >= keptCapacity + (long)keepFirst; slot-- )
@@ -390,10 +452,16 @@ internal sealed class TransformBuffer : IDisposable
 	/// </summary>
 	void Sweep()
 	{
+		var live = 0;
 		for ( int slot = 0; slot < keptCapacity; slot++ )
 		{
 			// A run's later slots go with its first, and it's kept whole for another run as long
-			if ( runs[slot] < 0 || owners[slot] is null || frame - used[slot] < SlotLifetime ) continue;
+			if ( runs[slot] < 0 || owners[slot] is null ) continue;
+			if ( frame - used[slot] < SlotLifetime || ResidentSlotPinned( slot, frame - 1 ) )
+			{
+				live += Math.Max( runs[slot], 1 );
+				continue;
+			}
 
 			if ( runs[slot] > 0 )
 			{
@@ -404,11 +472,85 @@ internal sealed class TransformBuffer : IDisposable
 			}
 
 			owners[slot] = null;
+			UnpinResidentSlot( slot );
 			free[freeCount++] = slot;
 		}
+		if ( live == 0 && keptCapacity != 0 ) ResetKept();
+		else if ( keptCapacity - live >= 1024 && (long)live * 4 <= keptCapacity ) CompactKept( live );
 
 		for ( int i = 0; i < skins.Length; i++ )
 			if ( skins[i].Owner is not null && frame - skins[i].Frame >= SlotLifetime ) skins[i] = default;
+	}
+
+	/// <summary>Changes when persistent IDs must be rebuilt before a resident list can be reused.</summary>
+	internal int KeptLayoutVersion { get; private set; }
+
+	// Keep live runs contiguous, retaining their current entries but not the GPU motion history at the old indices.
+	void CompactKept( int live )
+	{
+		var capacity = live + Math.Max( live / 2, 64 );
+		var newKept = new Entry[capacity];
+		var newOwners = new RenderObject[capacity];
+		var newUsed = new int[capacity];
+		var newRuns = new int[capacity];
+		var newLookup = new (int Slot, int Version)[Math.Min( keptByIndex.Length, World?.Count ?? keptByIndex.Length )];
+		Array.Fill( newLookup, (-1, 0) );
+		var next = 0;
+		for ( int old = 0; old < keptCapacity; old++ )
+		{
+			if ( owners[old] is not { } owner ) continue;
+			var length = Math.Max( runs[old], 1 );
+			Array.Copy( kept, old, newKept, next, length );
+			Array.Copy( owners, old, newOwners, next, length );
+			Array.Copy( runs, old, newRuns, next, length );
+			newUsed[next] = used[old];
+			var index = IndexOf( owner );
+			if ( (uint)index < (uint)newLookup.Length && keptByIndex[index].Slot == old )
+				newLookup[index] = (next, keptByIndex[index].Version);
+			next += length;
+			old += length - 1;
+		}
+
+		(kept, owners, used, runs, keptByIndex) = (newKept, newOwners, newUsed, newRuns, newLookup);
+		keptCapacity = capacity;
+		free = new int[capacity];
+		freeCount = 0;
+		for ( int slot = capacity - 1; slot >= live; --slot ) free[freeCount++] = slot;
+		freeRanges.Clear();
+		freeRanges.TrimExcess();
+		dirtyFrames = new int[capacity];
+		dirtyScratch = [];
+		InvalidateKeptLayout();
+	}
+
+	void ResetKept()
+	{
+		kept = [];
+		owners = [];
+		used = runs = free = dirtyFrames = dirtyScratch = [];
+		keptByIndex = [];
+		InvalidateKeptLayout();
+		keptCapacity = freeCount = wanted = 0;
+		wantedRuns.Clear();
+		freeRanges.Clear();
+		freeRanges.TrimExcess();
+	}
+
+	void InvalidateKeptLayout()
+	{
+		KeptLayoutVersion++;
+		residentPins = null;
+		residentPinFrame = 0;
+		if ( dirty is not null )
+		{
+			foreach ( var slots in dirty )
+			{
+				slots.Clear();
+				slots.TrimExcess();
+			}
+			Array.Clear( bufferFrames );
+			DisposeBuffers();
+		}
 	}
 
 	/// <summary>
@@ -456,7 +598,8 @@ internal sealed class TransformBuffer : IDisposable
 	internal int SlotOf( RenderObject obj )
 	{
 		var index = IndexOf( obj );
-		if ( (uint)index < (uint)keptByIndex.Length && keptByIndex[index].Slot is var slot && (uint)slot < (uint)keptCapacity && owners[slot] == obj && used[slot] == frame )
+		if ( (uint)index < (uint)keptByIndex.Length && keptByIndex[index].Slot is var slot && (uint)slot < (uint)keptCapacity && owners[slot] == obj
+			&& (used[slot] == frame || ResidentSlotPinned( slot, frame )) )
 			return slot;
 
 		return (uint)index < (uint)objectSlots.Length && objectSlots[index].Generation == Generation ? objectSlots[index].Slot : -1;
@@ -488,15 +631,38 @@ internal sealed class TransformBuffer : IDisposable
 	[MethodImpl( MethodImplOptions.AggressiveInlining )]
 	internal int AggregateFirstInstance( int index )
 	{
+		if ( (uint)index < (uint)residentAggregateInstances.Length && residentAggregateVersion != 0 )
+		{
+			ref readonly var resident = ref residentAggregateInstances[index];
+			if ( resident.Version == residentAggregateVersion ) return resident.FirstInstancePlusOne - 1;
+		}
 		if ( (uint)index >= (uint)aggregateInstances.Length ) return -1;
 		ref readonly var run = ref aggregateInstances[index];
 		return run.Generation == Generation ? run.FirstInstancePlusOne - 1 : -1;
 	}
 
-	internal void SetAggregateFirstInstance( int index, int firstInstance )
+	internal void SetAggregateFirstInstance( int index, int firstInstance, bool resident )
 	{
-		if ( index >= aggregateInstances.Length ) Array.Resize( ref aggregateInstances, Math.Max( index + 1, aggregateInstances.Length * 2 ) );
-		aggregateInstances[index] = (Generation, firstInstance + 1);
+		ref var table = ref (resident ? ref residentAggregateInstances : ref aggregateInstances);
+		if ( index >= table.Length ) Array.Resize( ref table, Math.Max( index + 1, table.Length * 2 ) );
+		table[index] = (Generation, firstInstance + 1);
+	}
+
+	internal void BeginResidentAggregates() => residentAggregateVersion = Generation;
+
+	/// <summary>At this offset the preceding frame's IDs have not been overwritten. Publish the same range and lookup version.</summary>
+	internal void ReuseResidentInstances( int count, int version )
+	{
+		var first = InstanceCount;
+		InstanceCount += count;
+		residentAggregateVersion = version;
+		if ( first == 0 ) KeepInstancePrefix( version );
+	}
+
+	internal void KeepInstancePrefix( int version )
+	{
+		idPrefixLength = InstanceCount;
+		idPrefixVersion = version;
 	}
 
 	/// <summary>
@@ -541,6 +707,33 @@ internal sealed class TransformBuffer : IDisposable
 	{
 		if ( (uint)slot < (uint)keptCapacity ) used[slot] = frame;
 	}
+
+	BitArray residentPins;
+	int residentPinFrame;
+
+	internal void ResetResidentPins()
+	{
+		residentPins?.SetAll( false );
+		residentPinFrame = 0;
+	}
+
+	internal void PinResidentSlot( int slot )
+	{
+		residentPins ??= new BitArray( keptCapacity );
+		if ( residentPins.Length < keptCapacity ) residentPins.Length = keptCapacity;
+		residentPins.Set( slot, true );
+	}
+
+	internal void UnpinResidentSlot( int slot )
+	{
+		if ( residentPins is not null && (uint)slot < (uint)residentPins.Length ) residentPins.Set( slot, false );
+	}
+
+	internal void RenewResidentPins() => residentPinFrame = frame;
+
+	bool ResidentSlotPinned( int slot, int expectedFrame )
+		=> residentPinFrame == expectedFrame && residentPins is not null && slot < residentPins.Length && residentPins[slot]
+			&& (World is null || owners[slot].IndexIn( World ) >= 0);
 
 	/// <summary>
 	/// Write a frame entry: a transform and tint, returning its slot.
@@ -611,13 +804,47 @@ internal sealed class TransformBuffer : IDisposable
 	/// </summary>
 	public bool TracksSkins { get; set; }
 
+	// The packed frame layout still starts each pose with a per-frame base and morph entry. Retain unchanged bones in
+	// place only when the same mesh occupied the exact same CPU range last frame and the target ring slot saw that range.
+	readonly record struct SkinRange( MeshObject Owner, RenderMesh Model, RenderMesh.MeshSkin Skin, int Local, int Pose, int Transform, int Since, int FirstSince );
+	List<SkinRange> skinRanges = new(), previousSkinRanges = new();
+	int previousSkinRange;
+	int[] bufferFrameBases;
+	readonly List<(int Start, int Count)> frameUploadRanges = new();
+
+	internal bool TryReuseSkinned( MeshObject owner, int mesh, RenderMesh.MeshSkin skin, Color tint, out int slot )
+	{
+		slot = -1;
+		while ( previousSkinRange < previousSkinRanges.Count && previousSkinRanges[previousSkinRange].Local < Count ) previousSkinRange++;
+		if ( previousSkinRange >= previousSkinRanges.Count ) return false;
+		var previous = previousSkinRanges[previousSkinRange];
+		if ( previous.Local != Count || !ReferenceEquals( previous.Owner, owner ) || !ReferenceEquals( previous.Skin, skin )
+			|| !ReferenceEquals( previous.Model, owner.Mesh ) || previous.Pose != owner.BonePoseVersion || previous.Transform != owner.TransformVersion ) return false;
+
+		ref readonly var firstBone = ref entries[Count + 2];
+		var firstSince = firstBone.TintRgb888 == PackRgb888( tint ) && BitConverter.SingleToInt32Bits( firstBone.Alpha ) == BitConverter.SingleToInt32Bits( tint.a )
+			? previous.FirstSince : frame;
+		slot = AppendSkinned( owner, mesh, tint, skin.BlendWeightCount, default, skin.BoneCount );
+		skinRanges.Add( previous with { FirstSince = firstSince } );
+		return true;
+	}
+
+	internal int AddSkinPose( MeshObject owner, int mesh, RenderMesh.MeshSkin skin, Color tint, ReadOnlySpan<Matrix3x4> bones )
+	{
+		skinRanges.Add( new SkinRange( owner, owner.Mesh, skin, Count, owner.BonePoseVersion, owner.TransformVersion, frame, frame ) );
+		return AppendSkinned( owner, mesh, tint, skin.BlendWeightCount, bones, bones.Length );
+	}
+
 	/// <summary>
 	/// Append base, morph and bone frame entries for <paramref name="owner"/>'s model mesh <paramref name="mesh"/>; return the
 	/// base slot (<c>CAnimatableSceneObjectDesc::AllocateTransforms</c>, <c>SetupBones</c>). Vertex-cache offset is assigned later.
 	/// </summary>
 	public int AddSkinned( MeshObject owner, int mesh, Color tint, int blendWeights, ReadOnlySpan<Matrix3x4> bones )
+		=> AppendSkinned( owner, mesh, tint, blendWeights, bones, bones.Length );
+
+	int AppendSkinned( MeshObject owner, int mesh, Color tint, int blendWeights, ReadOnlySpan<Matrix3x4> bones, int boneCount )
 	{
-		var count = 2 + bones.Length;
+		var count = 2 + boneCount;
 		while ( Count + count > entries.Length ) Array.Resize( ref entries, entries.Length * 2 );
 
 		var local = Count;
@@ -644,7 +871,7 @@ internal sealed class TransformBuffer : IDisposable
 		}
 
 		// SetupBones copies the extra data into the first bone too
-		if ( bones.Length > 0 )
+		if ( boneCount > 0 )
 		{
 			ref var bone = ref entries[local + 2];
 			bone.Alpha = first.Alpha;
@@ -759,7 +986,8 @@ internal sealed class TransformBuffer : IDisposable
 	public void Upload( GpuContext context )
 	{
 		Previous = bufferFrames[ring] == frame - 1 ? Current : null;
-		ring = (ring + 1) % FramesInFlight;
+		ring = (ring + 1) % buffers.Length;
+		uploadPending = true;
 		ref var buffer = ref buffers[ring];
 
 		var needed = keptCapacity + Count;
@@ -774,20 +1002,65 @@ internal sealed class TransformBuffer : IDisposable
 		}
 
 		// The writes of the frames since it was last current are all it lacks, if they're still known
-		full |= frame - bufferFrames[ring] > FramesInFlight;
+		var since = bufferFrames[ring];
+		full |= since == 0 || frame - since > buffers.Length;
 		bufferFrames[ring] = frame;
 
 		KeptUploaded = 0;
 		if ( keptCapacity > 0 )
 		{
 			if ( full ) UploadKept( context, buffer, 0, keptCapacity );
-			else UploadDirty( context, buffer );
+			else UploadDirty( context, buffer, since );
 		}
 
-		if ( Count > 0 ) context.UploadBuffer( buffer, entries.AsSpan( 0, Count ), keptCapacity * EntrySize );
+		UploadFrameEntries( context, buffer, !full && bufferFrameBases[ring] == keptCapacity ? since : 0 );
+		bufferFrameBases[ring] = keptCapacity;
 		Current = buffer;
 
-		idRing.Upload( context, ids.AsSpan( 0, InstanceCount ), ids.Length );
+		var instanceIds = ids.AsSpan( 0, InstanceCount );
+		if ( idPrefixLength > 0 ) idRing.UploadWithPrefix( context, instanceIds, idPrefixLength, idPrefixVersion, out _, ids.Length );
+		else idRing.Upload( context, instanceIds, ids.Length );
+	}
+
+	void UploadFrameEntries( GpuContext context, GpuBuffer<Entry> buffer, int since )
+	{
+		if ( Count == 0 ) return;
+		if ( since == 0 || skinRanges.Count == 0 )
+		{
+			context.UploadBuffer( buffer, entries.AsSpan( 0, Count ), keptCapacity * EntrySize );
+			return;
+		}
+
+		frameUploadRanges.Clear();
+		var start = 0;
+		foreach ( ref readonly var range in CollectionsMarshal.AsSpan( skinRanges ) )
+		{
+			if ( since < range.Since ) continue;
+			var skip = range.Local + (since >= range.FirstSince ? 2 : 3);
+			var end = range.Local + 2 + range.Skin.BoneCount;
+			if ( skip >= end ) continue;
+			if ( skip > start ) frameUploadRanges.Add( (start, skip - start) );
+			start = end;
+		}
+		if ( start == 0 )
+		{
+			context.UploadBuffer( buffer, entries.AsSpan( 0, Count ), keptCapacity * EntrySize );
+			return;
+		}
+		if ( start < Count ) frameUploadRanges.Add( (start, Count - start) );
+		context.UploadBufferRegions<Entry>( buffer, entries.AsSpan( 0, Count ), CollectionsMarshal.AsSpan( frameUploadRanges ), keptCapacity );
+	}
+
+	/// <summary>Forget the last slot's recorded writes if setup did not submit them.</summary>
+	internal void EndUpload( bool submitted )
+	{
+		if ( uploadPending && !submitted )
+		{
+			bufferFrames[ring] = 0;
+			Current = Previous = null;
+		}
+		uploadPending = false;
+		idRing.EndUpload( submitted );
 	}
 
 	void UploadKept( GpuContext context, GpuBuffer<Entry> buffer, int start, int count )
@@ -799,29 +1072,29 @@ internal sealed class TransformBuffer : IDisposable
 	/// <summary>
 	/// The kept slots written in the frames a buffer missed, sorted, in runs: slots a few apart go up as one copy.
 	/// </summary>
-	void UploadDirty( GpuContext context, GpuBuffer<Entry> buffer )
+	void UploadDirty( GpuContext context, GpuBuffer<Entry> buffer, int since )
 	{
-		var total = dirty[0].Count + dirty[1].Count + dirty[2].Count;
+		var total = 0;
+		for ( int at = since + 1; at <= frame; at++ ) total += dirty[at % dirty.Length].Count;
 		if ( total == 0 ) return;
 
-		// Most of them: one copy
-		if ( total > keptCapacity / 4 )
+		var capacity = Math.Min( total, keptCapacity );
+		if ( dirtyScratch.Length < capacity ) dirtyScratch = new int[Math.Max( capacity, dirtyScratch.Length * 2 )];
+		var count = 0;
+		for ( int at = since + 1; at <= frame; at++ )
+		{
+			foreach ( var slot in dirty[at % dirty.Length] )
+				if ( dirtyFrames[slot] == at ) dirtyScratch[count++] = slot;
+		}
+		if ( count == 0 ) return;
+		if ( count > keptCapacity / 4 )
 		{
 			UploadKept( context, buffer, 0, keptCapacity );
 			return;
 		}
 
-		if ( dirtyScratch.Length < total ) dirtyScratch = new int[Math.Max( total, dirtyScratch.Length * 2 )];
-		var slots = dirtyScratch.AsSpan( 0, total );
-		var at = 0;
-		foreach ( var list in dirty )
-		{
-			CollectionsMarshal.AsSpan( list ).CopyTo( slots[at..] );
-			at += list.Count;
-		}
-
+		var slots = dirtyScratch.AsSpan( 0, count );
 		slots.Sort();
-
 		const int Gap = 8;
 		var first = slots[0];
 		var last = first;
@@ -849,13 +1122,20 @@ internal sealed class TransformBuffer : IDisposable
 
 	public void Dispose()
 	{
+		DisposeBuffers();
+		idRing.Dispose();
+	}
+
+	void DisposeBuffers()
+	{
+		if ( buffers is null ) return;
 		for ( int i = 0; i < buffers.Length; i++ )
 		{
 			buffers[i]?.Dispose();
 			buffers[i] = null;
 		}
 
+		uploadPending = false;
 		Current = Previous = null;
-		idRing.Dispose();
 	}
 }

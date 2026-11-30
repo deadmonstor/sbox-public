@@ -147,6 +147,19 @@ public sealed class LightObject : RenderObject
 		}
 	}
 
+	/// <inheritdoc/>
+	internal override void WorldBounds( in Matrix matrix, out Vector3 center, out Vector3 extents )
+	{
+		if ( Transform.Scale.Equals( Vector3.One ) )
+		{
+			base.WorldBounds( matrix, out center, out extents );
+			return;
+		}
+
+		var influence = RenderWorld.ToMatrix( new Transform( Transform.Position, Transform.Rotation, 1 ) );
+		RenderWorld.TransformBounds( influence, LocalBounds, out center, out extents );
+	}
+
 	/// <summary>
 	/// Fit influence bounds: a spot light's cone (its reach along the axis, sin(cone) of it to the sides), as native's
 	/// <c>LightDesc_t</c> bounds a spot whatever its angle, so a wide spot behind the camera isn't taken as in view.

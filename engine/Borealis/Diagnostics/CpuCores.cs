@@ -29,8 +29,13 @@ internal static class CpuCores
 
 	static unsafe int CountWindows()
 	{
-		// Processors of the process's group it may run on; cores of other groups (over 64 processors) all count
-		ulong allowed = GetProcessAffinityMask( GetCurrentProcess(), out var mask, out _ ) && mask != 0 ? (ulong)mask : ulong.MaxValue;
+		// The legacy affinity mask belongs to one processor group. Don't guess a primary group or count the other groups.
+		var process = GetCurrentProcess();
+		ushort groupCount = 1;
+		ushort allowedGroup;
+		if ( !GetProcessGroupAffinity( process, ref groupCount, &allowedGroup ) || groupCount != 1
+			|| !GetProcessAffinityMask( process, out var mask, out _ ) || mask == 0
+			|| System.Numerics.BitOperations.PopCount( (ulong)mask ) != Environment.ProcessorCount ) return 0;
 
 		uint length = 0;
 		GetLogicalProcessorInformationEx( RelationProcessorCore, null, ref length );
@@ -50,10 +55,10 @@ internal static class CpuCores
 				if ( *(int*)(start + offset) == RelationProcessorCore )
 				{
 					var record = start + offset;
-					var inGroup = size >= 48 && *(ushort*)(record + 30) > 0;
-					var coreMask = inGroup ? *(ulong*)(record + 32) : 0;
-					var group = inGroup ? *(ushort*)(record + 40) : 0;
-					if ( !inGroup || group != 0 || (coreMask & allowed) != 0 ) cores++;
+					if ( size < 48 || *(ushort*)(record + 30) != 1 ) return 0;
+					var coreMask = *(ulong*)(record + 32);
+					var group = *(ushort*)(record + 40);
+					if ( group == allowedGroup && (coreMask & (ulong)mask) != 0 ) cores++;
 				}
 
 				offset += size;
@@ -121,4 +126,8 @@ internal static class CpuCores
 	[DllImport( "kernel32.dll", SetLastError = true )]
 	[return: MarshalAs( UnmanagedType.Bool )]
 	static extern bool GetProcessAffinityMask( nint process, out nuint processMask, out nuint systemMask );
+
+	[DllImport( "kernel32.dll", SetLastError = true )]
+	[return: MarshalAs( UnmanagedType.Bool )]
+	static extern unsafe bool GetProcessGroupAffinity( nint process, ref ushort groupCount, ushort* groups );
 }

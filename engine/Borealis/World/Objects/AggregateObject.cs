@@ -41,6 +41,10 @@ internal sealed class AggregateObject : RenderObject
 	// Its fragments are one draw at one LOD: it animates whole or not at all
 	internal override RenderMesh.LodAnimation MaterialAnimation => Mesh.Animation.Whole();
 
+	// Every device that cached this owner can retire its own records after removal.
+	internal event Action<AggregateObject> Removed;
+	internal void NotifyRemoved() => System.Threading.Interlocked.Exchange( ref Removed, null )?.Invoke( this );
+
 	readonly FragmentDraw[] fragments;
 	readonly Vector3[] centers;
 	readonly Vector3[] extents;

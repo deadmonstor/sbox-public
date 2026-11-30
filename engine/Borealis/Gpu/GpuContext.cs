@@ -102,6 +102,12 @@ internal abstract class GpuContext : IDisposable
 	/// <summary>Record a frame segment into its own or a shared context.</summary>
 	public abstract void BeginSegment( GpuContext frame, GpuContext shared );
 
+	/// <summary>Identify a recording in the frame plan independently of which worker records it first.</summary>
+	internal virtual void SetCounterIdentity( RenderSystem view, int segment ) { }
+
+	/// <summary>Identify a possible carried rendering group before opening this segment's list.</summary>
+	internal virtual void PlanCarriedRecording( int group, bool fromPrevious, bool intoNext ) { }
+
 	/// <summary>Begin recording into an owned or shared context. Only the owner submits a shared context.</summary>
 	public abstract void Begin( GpuContext shared = null );
 
@@ -226,6 +232,13 @@ internal abstract class GpuContext : IDisposable
 	/// <summary>Resolve bound MSAA colour into <see cref="ViewTarget.Resolved"/>.</summary>
 	public abstract void Resolve( in RenderOutput output );
 
+	/// <summary>Resolve bound color only within the active viewport.</summary>
+	public abstract void Resolve( in RenderOutput output, RectInt viewport );
+
+	/// <summary>Resolve depth for the active viewport, preserving depth outside it.</summary>
+	public virtual void ResolveDepth( GpuTexture source, GpuTexture destination, RectInt viewport )
+		=> throw new NotSupportedException( "This render context cannot resolve a depth region." );
+
 	/// <summary>
 	/// Resolve a multisampled texture output's scratch into the texture over <paramref name="viewport"/>, the view's: the rest
 	/// of the texture keeps what it holds, as a single-sampled output's copy leaves it (<see cref="CopyToOutput"/>).
@@ -237,6 +250,9 @@ internal abstract class GpuContext : IDisposable
 
 	/// <summary>Copy a rectangle of the first slice between textures of the same format.</summary>
 	public abstract void CopyTextureRegion( GpuTexture source, GpuTexture destination, int sourceX, int sourceY, int destinationX, int destinationY, int width, int height );
+
+	internal virtual void CopyShadowCubeFace( GpuTexture source, GpuTexture destination, int face )
+		=> throw new NotSupportedException( "This render context cannot copy a single shadow cube face." );
 
 	/// <summary>Make depth writable after pixel-shader reads.</summary>
 	public abstract void BarrierToDepthWrite( GpuTexture depth );
@@ -260,10 +276,9 @@ internal abstract class GpuContext : IDisposable
 	public abstract void ClearDepthRegion( int x, int y, int width, int height );
 
 	/// <summary>
-	/// Fill a texture with a colour at this point in the work, not bound as a target. By default the device fills it now
-	/// (<see cref="GpuDevice.Clear"/>).
+	/// Fill a texture with a colour at this point in the recorded work, without binding it as a target.
 	/// </summary>
-	public virtual void ClearTexture( GpuTexture texture, Color color ) => RenderHost.Current.Device.Clear( texture, color );
+	public abstract void ClearTexture( GpuTexture texture, Color color );
 
 	/// <summary>Set a constant buffer's contents for this frame.</summary>
 	public abstract void SetConstants<T>( StringToken name, in T value ) where T : unmanaged;
@@ -285,6 +300,12 @@ internal abstract class GpuContext : IDisposable
 	/// <summary>Set a draw's pipeline state for a shader mode.</summary>
 	public abstract bool SetRenderState( GpuMaterial material, StringToken shaderMode, RenderMesh mesh, in RenderMesh.Draw draw, int depthBias = 0, float slopeScaledDepthBias = 0, bool stripPixelShader = false, bool vertexCache = false );
 
+	/// <summary>Draw a model with frame-local explicit instance slots.</summary>
+	internal virtual bool DrawModelSlots( GpuMaterial material, StringToken mode, RenderMesh mesh, in RenderMesh.Draw draw, ReadOnlySpan<uint> slots, int depthBias, float slopeBias, bool stripPixelShader, int textureSize ) => false;
+
+	/// <summary>Draw a model with frame-local indirect fragment arguments.</summary>
+	internal virtual bool DrawModelFragmentArgs( GpuMaterial material, StringToken mode, RenderMesh mesh, in RenderMesh.Draw draw, int firstInstance, ReadOnlySpan<GpuBuffer.IndirectDrawIndexedArguments> args, int depthBias, float slopeBias, bool stripPixelShader, int textureSize ) => false;
+
 	/// <summary>
 	/// Draw skinned instances whose vertices come from the vertex cache: the draw's geometry and state with the cache's input
 	/// layout, the instance ids, then the cache's vertex ids. A backend can do it in one call that reuses similar-material
@@ -297,7 +318,7 @@ internal abstract class GpuContext : IDisposable
 
 		// Instance ids over the model's stream 1, before the cache's vertex ids
 		BindInstances( 1, firstInstance );
-		BindVertexCacheIds( mesh, draw );
+		if ( !BindVertexCacheIds( mesh, draw ) ) return false;
 		DrawIndexedInstanced( draw, instances );
 		return true;
 	}
@@ -648,6 +669,16 @@ internal abstract class GpuContext : IDisposable
 	/// <summary>Copy data into a buffer from <paramref name="offsetBytes"/> in, ordered before later draws.</summary>
 	public abstract void UploadBuffer<T>( GpuBuffer buffer, ReadOnlySpan<T> data, int offsetBytes ) where T : unmanaged;
 
+	/// <summary>Upload disjoint slices at their original offsets relative to a destination base element.</summary>
+	internal virtual void UploadBufferRegions<T>( GpuBuffer buffer, ReadOnlySpan<T> data, ReadOnlySpan<(int Start, int Count)> regions, int firstElement ) where T : unmanaged
+	{
+		foreach ( var (start, count) in regions )
+			UploadBuffer( buffer, data.Slice( start, count ), (firstElement + start) * System.Runtime.CompilerServices.Unsafe.SizeOf<T>() );
+	}
+
+	/// <summary>After uploading a logical region, seed additional equal regions from it on the GPU.</summary>
+	internal virtual bool ReplicateBufferPrefix( GpuBuffer buffer, int regionBytes, int regions ) => false;
+
 	/// <summary>
 	/// Record consecutive uploads to distinct buffers without synchronizing them with one another.
 	/// Only uploads to those buffers may be recorded between this and <see cref="EndBufferUploadBatch"/>.
@@ -662,6 +693,12 @@ internal abstract class GpuContext : IDisposable
 
 	/// <summary>Order a buffer's accesses.</summary>
 	public abstract void BufferBarrier( GpuBuffer buffer, GpuStage srcStage, GpuAccess srcAccess, GpuStage dstStage, GpuAccess dstAccess );
+
+	/// <summary>Order the same access transition on a set of buffers.</summary>
+	internal virtual void BufferBarriers( ReadOnlySpan<GpuBuffer> buffers, GpuStage srcStage, GpuAccess srcAccess, GpuStage dstStage, GpuAccess dstAccess )
+	{
+		foreach ( var buffer in buffers ) BufferBarrier( buffer, srcStage, srcAccess, dstStage, dstAccess );
+	}
 
 	/// <summary>Read part of a buffer back once the GPU has written it. The callback runs later, on any thread.</summary>
 	public abstract void ReadBuffer( GpuBuffer buffer, int offset, int bytes, GpuReadback callback );
@@ -684,22 +721,27 @@ internal abstract class GpuContext : IDisposable
 	/// <summary>Copy the frame on its first reader in the layer.</summary>
 	public abstract void CopyFrameBuffer();
 
+	/// <summary>Tell a new context whether the frame-buffer-copy texture holds a previously submitted image.</summary>
+	internal virtual void SetFrameBufferCopyHistory( bool valid ) { }
+
+	/// <summary>Whether this context successfully recorded this view's frame buffer copy.</summary>
+	internal virtual bool HasCopiedFrameBuffer => false;
+
 	/// <summary>Dispatch a compute material with this context's parameters.</summary>
 	public abstract void Dispatch( GpuMaterial computeShader, int x, int y, int z );
 
 	/// <summary>Dispatch a compute material with its own parameters.</summary>
 	public abstract void Dispatch( GpuMaterial computeShader, ShaderParameters parameters, int x, int y, int z );
 
+	/// <summary>Check whether a compute variant can be recorded before publishing a dependency on it.</summary>
+	internal virtual bool CanDispatch( GpuMaterial computeShader, ShaderParameters parameters ) => computeShader is not null;
+
 	/// <summary>
 	/// <see cref="Dispatch(GpuMaterial, ShaderParameters, int, int, int)"/>, saying whether it was recorded: false where the
 	/// context skipped it (no shader with a compute stage, or its variant not made yet), so a caller whose later work depends
 	/// on it can fall back.
 	/// </summary>
-	internal virtual bool TryDispatch( GpuMaterial computeShader, ShaderParameters parameters, int x, int y, int z )
-	{
-		Dispatch( computeShader, parameters, x, y, z );
-		return true;
-	}
+	internal abstract bool TryDispatch( GpuMaterial computeShader, ShaderParameters parameters, int x, int y, int z );
 
 	/// <summary>Draw a material over the bound target's viewport, with its own parameters and a shader mode.</summary>
 	public abstract void DrawFullscreen( GpuMaterial material, ShaderParameters parameters, StringToken shaderMode );
@@ -708,11 +750,7 @@ internal abstract class GpuContext : IDisposable
 	/// <see cref="DrawFullscreen"/>, saying whether it drew: false where it couldn't this time (its pipeline is still being
 	/// made, and its draws skipped), for a caller with another way to the same result.
 	/// </summary>
-	public virtual bool DrawFullscreenNow( GpuMaterial material, ShaderParameters parameters, StringToken shaderMode )
-	{
-		DrawFullscreen( material, parameters, shaderMode );
-		return true;
-	}
+	public abstract bool DrawFullscreenNow( GpuMaterial material, ShaderParameters parameters, StringToken shaderMode );
 
 	/// <summary>
 	/// <see cref="DrawFullscreenNow"/> for a draw that must happen (the copy a multisampled output's scratch is seeded with,
