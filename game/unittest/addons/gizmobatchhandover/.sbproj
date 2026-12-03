@@ -1,0 +1,22 @@
+{
+  "Title": "Gizmo Batch Hand-over Repro",
+  "Type": "game",
+  "Org": "local",
+  "Ident": "gizmobatchhandover",
+  "Schema": 1,
+  "IncludeSourceFiles": false,
+  "Resources": null,
+  "PackageReferences": [],
+  "EditorReferences": null,
+  "Mounts": null,
+  "IsStandaloneOnly": false,
+  "Metadata": {
+    "MaxPlayers": 1,
+    "MinPlayers": 1,
+    "TickRate": 50,
+    "GameNetworkType": "Multiplayer",
+    "MapSelect": "Unrestricted",
+    "CsProjName": "",
+    "StartupScene": "scenes/gizmo-batch-handover.scene"
+  }
+}

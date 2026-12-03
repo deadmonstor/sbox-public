@@ -1,0 +1,82 @@
+{
+  "__guid": "b0e3462b-d114-47b3-ab64-a19d54ee3722",
+  "GameObjects": [
+    {
+      "__guid": "fe1c2f52-d47c-4c19-bd50-5d086463390f",
+      "Flags": 0,
+      "Name": "Sun",
+      "Rotation": "-0.0729315,0.4822396,0.1305433,0.8631827",
+      "Tags": "light_directional,light",
+      "Enabled": true,
+      "Components": [
+        {
+          "__type": "Sandbox.DirectionalLight",
+          "__guid": "c5668b18-a38d-4a99-a4a6-7853aafe89e8",
+          "FogMode": "Enabled",
+          "FogStrength": 1,
+          "LightColor": "1,1,1,1",
+          "Shadows": true,
+          "SkyColor": "0.8,0.8,0.8,1"
+        }
+      ]
+    },
+    {
+      "__guid": "b8ed0be3-755d-4855-b413-5a05250f9257",
+      "Flags": 0,
+      "Name": "Ground",
+      "Position": "0,0,-1",
+      "Scale": "20,20,1",
+      "Enabled": true,
+      "Components": [
+        {
+          "__type": "Sandbox.ModelRenderer",
+          "__guid": "47ed6a80-ca1b-439b-b859-ce61d28154da",
+          "Model": "models/dev/plane.vmdl",
+          "Tint": "0.3,0.3,0.3,1"
+        }
+      ]
+    },
+    {
+      "__guid": "03ff1c39-60ad-413a-8bd6-0ebd6abe0350",
+      "Flags": 0,
+      "Name": "Camera Distance Gizmos",
+      "Position": "-720,-720,0",
+      "Enabled": true,
+      "Components": [
+        {
+          "__type": "CameraDistanceGizmos",
+          "__guid": "9a2e4e86-88f9-4d61-9ab2-e60a3f00c9de",
+          "BandSize": 48,
+          "Columns": 16,
+          "Spacing": 96
+        }
+      ]
+    }
+  ],
+  "SceneProperties": {
+    "FixedUpdateFrequency": 50,
+    "MaxFixedUpdates": 5,
+    "NetworkFrequency": 60,
+    "NetworkInterpolation": true,
+    "ThreadedAnimation": true,
+    "TimeScale": 1,
+    "UseFixedUpdate": true,
+    "NavMesh": {
+      "Enabled": false,
+      "IncludeStaticBodies": true,
+      "IncludeKeyframedBodies": true,
+      "EditorAutoUpdate": true,
+      "AgentHeight": 64,
+      "AgentRadius": 16,
+      "AgentStepSize": 18,
+      "AgentMaxSlope": 40,
+      "ExcludedBodies": "",
+      "IncludedBodies": ""
+    }
+  },
+  "Title": "gizmo-batch-handover",
+  "Description": "",
+  "ResourceVersion": 1,
+  "__references": [],
+  "__version": 1
+}
