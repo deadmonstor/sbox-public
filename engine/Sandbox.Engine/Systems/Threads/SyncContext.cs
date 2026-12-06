@@ -78,6 +78,14 @@ internal static partial class SyncContext
 		return newInstance;
 	}
 
+	static int blocking;
+
+	/// <summary>
+	/// Whether the main thread is inside <see cref="RunBlocking(Task)"/>. No engine frame starts until it returns, so work
+	/// waiting for the next frame (<see cref="FrameStartWaiters"/>) would never resume.
+	/// </summary>
+	internal static bool IsBlocking => blocking > 0;
+
 	/// <summary>
 	/// Run an async task in a synchronous blocking manner.
 	/// </summary>
@@ -85,12 +93,20 @@ internal static partial class SyncContext
 	{
 		ThreadSafe.AssertIsMainThread();
 
-		while ( !task.IsCompleted )
+		blocking++;
+		try
 		{
-			SteamNative.Runtime.RunCallbacks();
-			EngineLoop.RunAsyncTasks();
-			Thread.Yield();
-			IToolsDll.Current?.Spin();
+			while ( !task.IsCompleted )
+			{
+				SteamNative.Runtime.RunCallbacks();
+				EngineLoop.RunAsyncTasks();
+				Thread.Yield();
+				IToolsDll.Current?.Spin();
+			}
+		}
+		finally
+		{
+			blocking--;
 		}
 
 		if ( task.Exception != null )
@@ -104,11 +120,19 @@ internal static partial class SyncContext
 	{
 		ThreadSafe.AssertIsMainThread();
 
-		while ( !task.IsCompleted )
+		blocking++;
+		try
 		{
-			SteamNative.Runtime.RunCallbacks();
-			EngineLoop.RunAsyncTasks();
-			Thread.Yield();
+			while ( !task.IsCompleted )
+			{
+				SteamNative.Runtime.RunCallbacks();
+				EngineLoop.RunAsyncTasks();
+				Thread.Yield();
+			}
+		}
+		finally
+		{
+			blocking--;
 		}
 
 		if ( task.Exception != null )

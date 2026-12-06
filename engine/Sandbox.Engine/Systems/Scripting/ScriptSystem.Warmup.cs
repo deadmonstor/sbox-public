@@ -29,7 +29,10 @@ public sealed partial class ScriptSystem
 			CheckContextAccess();
 			try
 			{
-				await Module.WarmupAllMethodsAsync( token, LoadingScreen.IsVisible ? YieldLoadingFrame : null );
+				// Inside SyncContext.RunBlocking (editor startup with -project) no frame starts until the load returns,
+				// so a frame wait would never resume: yield to the blocking loop's task queue instead.
+				var yieldToFrame = LoadingScreen.IsVisible && !Sandbox.Tasks.SyncContext.IsBlocking;
+				await Module.WarmupAllMethodsAsync( token, yieldToFrame ? YieldLoadingFrame : null );
 				break;
 			}
 			catch ( OperationCanceledException ) when ( !token.IsCancellationRequested && !IsDisposed )
