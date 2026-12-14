@@ -140,12 +140,16 @@ internal sealed partial class LightBinnerFeature
 	/// <summary>
 	/// Resolve cubemap indices during setup; missing cubemaps reflect black.
 	/// </summary>
-	void ResolveCubemaps()
+	void ResolveCubemaps( bool capture )
 	{
 		for ( int i = 0; i < EnvMapCount; i++ )
 		{
 			var cubemap = envMapObjects[i].Cubemap;
-			if ( !GpuContext.HasData( cubemap ) ) cubemap = blackCube ??= RenderHost.Current.Device.LoadTexture( "dev/env_cubemap_black.vtex" );
+
+			// Keep the probe's coverage, just as before its first capture. Bouncing a shadowless
+			// preview into this or a neighbouring probe would bake light through walls.
+			if ( !GpuContext.HasData( cubemap ) || (capture && cubemap.IsQuickCapture) )
+				cubemap = blackCube ??= RenderHost.Current.Device.LoadTexture( "dev/env_cubemap_black.vtex" );
 
 			cubemap.KeepResident();
 			envMaps[i].CubemapIndex = GpuContext.BindlessIndex( cubemap );

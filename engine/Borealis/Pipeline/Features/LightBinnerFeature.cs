@@ -274,7 +274,7 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 		attributes.Set( NoBakedLightShadowsName, BakedLightsShadowed() ? 0 : 1 );
 		attributes.Set( NoClusteredLightShadowsName, ClusteredLightsShadowed() ? 0 : 1 );
 
-		ResolveCubemaps();
+		ResolveCubemaps( view.Capture );
 
 		PackDecals();
 

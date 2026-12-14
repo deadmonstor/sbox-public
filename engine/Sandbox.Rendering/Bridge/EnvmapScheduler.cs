@@ -79,6 +79,9 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 	// How many probes quick holds, at most (one destroyed drops out of it unseen): none, and there's no quick one to look for
 	int quickCount;
 
+	// Alternate refreshes and refinements under contention: an EveryFrame probe is dirty again each frame.
+	bool preferRefinement;
+
 	/// <summary>
 	/// Whether a probe's first capture after a load is quick (<see cref="SceneBridge.QuickCapture"/>: no small objects, no sun
 	/// shadows) and refined by a full one once every probe has its first.
@@ -204,14 +207,17 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 
 	/// <summary>
 	/// The probe to capture next: the dirty one <paramref name="camera"/> needs most (<see cref="Pick"/>) when that's its first
-	/// capture; else the nearest dirty probe waiting for its first capture, seen or not; else the refresh the camera needs
-	/// most; else the nearest whose last capture was quick.
+	/// capture; else the nearest dirty probe waiting for its first capture, seen or not; then share the budget between
+	/// the refresh the camera needs most and the nearest probe whose last capture was quick.
 	/// </summary>
 	internal EnvmapProbe Next( Scene scene, CameraComponent camera )
 	{
 		var seen = Pick( scene, camera );
 		if ( seen is not null && !captured.TryGetValue( seen, out _ ) ) return seen;
-		return NearestFirstCapture( scene, camera.WorldPosition ) ?? seen ?? NearestQuick( scene, camera.WorldPosition );
+		var first = NearestFirstCapture( scene, camera.WorldPosition );
+		if ( first is not null ) return first;
+		if ( seen is not null && !preferRefinement ) return seen;
+		return NearestQuick( scene, camera.WorldPosition ) ?? seen;
 	}
 
 	/// <summary>
@@ -358,6 +364,8 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 		var start = System.Diagnostics.Stopwatch.GetTimestamp();
 		var spreads = spread && SpreadFaces;
 		var isQuick = bridge is not null && spreads && QuickFirstCaptures && !captured.TryGetValue( envmap, out _ );
+		// A dirty probe is getting its requested update, even if that also refines its preview.
+		var refresh = envmap.Dirty && !isQuick;
 		if ( bridge is not null )
 		{
 			bridge.SpreadCaptureMs = spreads ? Math.Max( credit, 0 ) : -1;
@@ -380,6 +388,7 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 		var ms = (float)System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds;
 		captured.AddOrUpdate( envmap, null );
 		SetQuick( envmap, isQuick );
+		preferRefinement = refresh && quickCount > 0;
 		lastCost = ms;
 		credit -= ms;
 		Captures++;

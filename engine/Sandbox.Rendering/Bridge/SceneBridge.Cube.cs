@@ -96,6 +96,7 @@ internal sealed partial class SceneBridge
 		var parallel = !hooked && BorealisVulkanRenderBackend.Revealing is not null;
 		capture.Render( target, ( i, faceTarget ) => RenderCaptureFace( device, camera, view, size, i, faceTarget, parallel ), quality,
 			hooked ? ( i, faceTarget ) => RunCaptureFaceStages( camera, i, faceTarget ) : null );
+		target.IsQuickCapture = false;
 	}
 
 	// The engine's drawing on a capture face, for a camera's stages (RunCaptureFaceStages)
@@ -327,6 +328,9 @@ internal sealed partial class SceneBridge
 			if ( s.Next < 6 ) break;
 			FinishLeftFace();
 			s.Capture.FinishFaces( s.Target, s.Filter );
+			// The scheduler can queue the refinement before the preview has even drawn.
+			// Mark the contents only when all six faces have been published.
+			s.Target.IsQuickCapture = s.Quick;
 			EndSpreadCapture();
 		}
 	}

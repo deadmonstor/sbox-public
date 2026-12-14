@@ -215,6 +215,9 @@ public abstract class GpuTexture : IDisposable
 	/// <summary>A deferred capture will transition this texture for sampling before its parent's draws submit.</summary>
 	internal bool PendingShaderRead;
 
+	/// <summary>A shadowless probe preview. Visible to cameras, but not a source of light for other captures.</summary>
+	internal bool IsQuickCapture;
+
 	/// <summary>Its bindless index through its linear 2D view.</summary>
 	public abstract int BindlessIndex { get; }
 
