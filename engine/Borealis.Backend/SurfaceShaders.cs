@@ -1108,6 +1108,13 @@ internal sealed class SurfaceProgram : IDisposable
 	/// <summary>Pipelines being made ahead from the manifest (<see cref="Prewarm"/>), by key, and whether a worker has started each.</summary>
 	readonly Dictionary<PipelineKey, Prewarming> prewarming = new();
 
+	/// <summary>
+	/// Pipelines made ahead from the manifest that no draw has asked for yet, with the request each was made for, under the
+	/// pipelines' lock. Kept out of <see cref="pipelines"/> so the first draw to ask takes the locked path and marks its line
+	/// used, and lines no draw uses age out of the manifest.
+	/// </summary>
+	readonly Dictionary<PipelineKey, (PipelineHandle Pipeline, SurfaceManifestRequest Request)> madeAhead = new();
+
 	sealed class Prewarming
 	{
 		public volatile bool Started;
@@ -1384,6 +1391,12 @@ internal sealed class SurfaceProgram : IDisposable
 		lock ( pipelines )
 		{
 			if ( pipelines.TryGetValue( key, out pipeline ) ) return pipeline;
+			if ( madeAhead.Remove( key, out var ahead ) )
+			{
+				device.Surfaces.Manifest?.Record( SourceFile, ahead.Request );
+				return pipelines[key] = ahead.Pipeline;
+			}
+
 			return MakePipeline( key, pass, layout, color, depth, samples, vertexConstants, pixelConstants, constantsKey, state, ids, opaqueFade, depthEqual, specialized, normals );
 		}
 	}
@@ -1715,7 +1728,7 @@ internal sealed class SurfaceProgram : IDisposable
 			if ( disposed || pipelines.ContainsKey( key ) ) device.Gpu.Destroy( made );
 			else
 			{
-				pipelines[key] = made;
+				madeAhead[key] = (made, r);
 				Prewarmed++;
 				AheadGeneric( key, r.Pass, r.Layout, r.VertexConstants, r.PixelConstants, r.State, r.Ids, r.OpaqueFade, r.DepthEqual, normals );
 			}
@@ -2116,9 +2129,11 @@ internal sealed class SurfaceProgram : IDisposable
 		lock ( pipelines )
 		{
 			foreach ( var (_, pipeline) in pipelines ) device.Gpu.Destroy( pipeline );
+			foreach ( var (pipeline, _) in madeAhead.Values ) device.Gpu.Destroy( pipeline );
 			foreach ( var pipeline in toolsPipelines.Values ) device.Gpu.Destroy( pipeline );
 			foreach ( var pipeline in immediatePipelines.Values ) device.Gpu.Destroy( pipeline );
 			pipelines.Clear();
+			madeAhead.Clear();
 			toolsPipelines.Clear();
 			immediatePipelines.Clear();
 		}

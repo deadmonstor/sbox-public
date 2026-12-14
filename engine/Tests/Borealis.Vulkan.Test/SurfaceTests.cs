@@ -691,8 +691,8 @@ public class SurfaceTests : GpuTest
 			}
 
 			var good = File.ReadAllLines( file )[1];
-			var noSuchPass = "rock.shader\tNoSuchPass" + good[("rock.shader\t" + ShaderPasses.Forward).Length..];
-			File.AppendAllLines( file, ["not a line of the manifest", "rock.shader\t" + string.Join( '\t', Enumerable.Repeat( "x", 22 ) ), noSuchPass] );
+			var noSuchPass = "1\trock.shader\tNoSuchPass" + good[("1\trock.shader\t" + ShaderPasses.Forward).Length..];
+			File.AppendAllLines( file, ["not a line of the manifest", "1\trock.shader\t" + string.Join( '\t', Enumerable.Repeat( "x", 22 ) ), noSuchPass] );
 
 			// The next run: made ahead as the program compiles, found made by the draw that asks for it
 			using var program = new SurfaceProgram( backend, rock ) { SourceFile = "rock.shader" };
@@ -722,6 +722,117 @@ public class SurfaceTests : GpuTest
 
 			File.WriteAllBytes( file, [0xff, 0xfe, 0x00, 0x01] );
 			Assert.AreEqual( 0, new SurfacePipelineManifest( file ).Loaded, "an unreadable file is an empty one" );
+		}
+		finally
+		{
+			if ( Directory.Exists( folder ) ) Directory.Delete( folder, true );
+		}
+	}
+
+	/// <summary>
+	/// A pipeline made ahead from the device's surface manifest is marked used by the first draw that finds it made, so a
+	/// line draws keep using stays however many runs it was made ahead in.
+	/// </summary>
+	[TestMethod]
+	public void ManifestMarksPipelinesMadeAheadUsedWhenDrawn()
+	{
+		var rock = Compiler().CompileSurface( Path.Combine( Surfaces, "rock.shader" ) );
+		var folder = Path.Combine( Path.GetTempPath(), $"borealis-manifest-drawn-{Guid.NewGuid():N}" );
+		try
+		{
+			using var device = Device.Create( new DeviceOptions { ApplicationName = "Borealis.Vulkan.Test", Presentation = false, PipelineCacheFolder = folder } );
+			var file = SurfacePipelineManifest.PathBeside( device.PipelineCachePath );
+			var state = new SurfaceRenderState( SurfaceBlend.Opaque, true, true, 0, 0, false, false );
+			SurfacePipelineManifest.Request RequestFor( SurfaceProgram program, BackendDevice backend ) => new( program.Pass( ShaderPasses.Forward ), backend.PulledLayout, Format.RGBA16Float, Format.D32Float, 1,
+				null, null, 42, state, false, false, false, false );
+
+			// The run before: a draw's pipeline, recorded as run 1
+			using ( var before = new BackendDevice( Device ) )
+			using ( var program = new SurfaceProgram( before, rock ) { SourceFile = "rock.shader" } )
+			{
+				var written = new SurfacePipelineManifest( file );
+				written.Record( "rock.shader", RequestFor( program, before ) );
+				Assert.IsTrue( written.Save() );
+			}
+
+			using var backend = new BackendDevice( device );
+			var manifest = backend.Surfaces.Manifest;
+			using var made = new SurfaceProgram( backend, rock ) { SourceFile = "rock.shader" };
+			made.Prewarm( manifest.Take( "rock.shader", made ) );
+			var deadline = DateTime.UtcNow.AddSeconds( 30 );
+			while ( made.Prewarmed == 0 && DateTime.UtcNow < deadline ) System.Threading.Thread.Sleep( 10 );
+			Assert.AreEqual( 1, made.Prewarmed, "made ahead" );
+			Assert.IsFalse( manifest.Save(), "made ahead alone isn't a use" );
+
+			var r = RequestFor( made, backend );
+			Assert.IsTrue( made.Pipeline( r.Pass, r.Layout, r.Color, r.Depth, r.Samples, r.VertexConstants, r.PixelConstants, r.ConstantsKey, r.State ).IsValid );
+			Assert.IsTrue( manifest.Save() );
+			var lines = File.ReadAllLines( file );
+			Assert.AreEqual( 2, lines.Length );
+			Assert.IsTrue( lines[1].StartsWith( "2\trock.shader\t" ), "used by this run's draw" );
+		}
+		finally
+		{
+			if ( Directory.Exists( folder ) ) Directory.Delete( folder, true );
+		}
+	}
+
+	/// <summary>
+	/// Surface manifest lines age out: one no draw used for more than <see cref="SurfacePipelineManifest.MaxAge"/> runs isn't
+	/// read back, and a pipeline made ahead that no draw asks for isn't marked used. A full manifest makes room for a new
+	/// request by dropping the line used longest ago, and an older version's file is an empty one.
+	/// </summary>
+	[TestMethod]
+	public void ManifestForgetsRequestsNoDrawUses()
+	{
+		var rock = Compiler().CompileSurface( Path.Combine( Surfaces, "rock.shader" ) );
+		var folder = Path.Combine( Path.GetTempPath(), $"borealis-manifest-age-{Guid.NewGuid():N}" );
+		var file = Path.Combine( folder, "surface-pipelines.txt" );
+		try
+		{
+			using var backend = new BackendDevice( Device );
+			using var program = new SurfaceProgram( backend, rock ) { SourceFile = "rock.shader" };
+			var state = new SurfaceRenderState( SurfaceBlend.Opaque, true, true, 0, 0, false, false );
+			SurfacePipelineManifest.Request RequestFor( ulong constants ) => new( program.Pass( ShaderPasses.Forward ), backend.PulledLayout, Format.RGBA16Float, Format.D32Float, 1,
+				null, null, constants, state, false, false, false, false );
+
+			var written = new SurfacePipelineManifest( file );
+			written.Record( "rock.shader", RequestFor( 1 ) );
+			written.Record( "rock.shader", RequestFor( 2 ) );
+			Assert.IsTrue( written.Save() );
+
+			// Saved as run 100: one line last used just inside the age limit of run 101, one just outside it
+			var lines = File.ReadAllLines( file )[1..].Select( l => l[(l.IndexOf( '\t' ) + 1)..] ).ToArray();
+			const int last = 100;
+			File.WriteAllLines( file, [$"borealis surface pipelines 2\t{last}", $"{last + 1 - SurfacePipelineManifest.MaxAge}\t{lines[0]}", $"{last - SurfacePipelineManifest.MaxAge}\t{lines[1]}"] );
+			var read = new SurfacePipelineManifest( file );
+			Assert.AreEqual( 1, read.Loaded, "the line no draw used for more runs than the limit isn't read" );
+			var requests = read.Take( "rock.shader", program );
+			Assert.AreEqual( 1, requests.Count );
+
+			// Made ahead and never drawn: written back as it was, with the stale line gone
+			program.Prewarm( requests );
+			var deadline = DateTime.UtcNow.AddSeconds( 30 );
+			while ( program.Prewarmed == 0 && DateTime.UtcNow < deadline ) System.Threading.Thread.Sleep( 10 );
+			Assert.IsTrue( read.Save() );
+			CollectionAssert.AreEqual( new[] { $"borealis surface pipelines 2\t{last + 1}", $"{last + 1 - SurfacePipelineManifest.MaxAge}\t{lines[0]}" }, File.ReadAllLines( file ), "not marked used" );
+
+			// Full: a new request replaces the line used longest ago, keeping the others
+			var filler = Enumerable.Range( 0, SurfacePipelineManifest.MaxEntries - 1 ).Select( i => $"{last}\trock.shader\tfiller {i}" );
+			File.WriteAllLines( file, [$"borealis surface pipelines 2\t{last}", $"{last - 1}\t{lines[0]}", .. filler] );
+			var full = new SurfacePipelineManifest( file );
+			Assert.AreEqual( SurfacePipelineManifest.MaxEntries, full.Loaded );
+			full.Record( "rock.shader", RequestFor( 3 ) );
+			Assert.AreEqual( 1, full.Recorded, "a full manifest still takes a new request" );
+			Assert.IsTrue( full.Save() );
+			var kept = File.ReadAllLines( file );
+			Assert.AreEqual( SurfacePipelineManifest.MaxEntries + 1, kept.Length );
+			Assert.IsFalse( kept.Any( l => l.EndsWith( lines[0] ) ), "the line used longest ago went" );
+			Assert.IsTrue( kept[1].StartsWith( $"{last + 1}\trock.shader\t" ), "the new line is kept, first" );
+
+			// The version before runs were kept
+			File.WriteAllLines( file, ["borealis surface pipelines 1", lines[0]] );
+			Assert.AreEqual( 0, new SurfacePipelineManifest( file ).Loaded, "an older version's file is an empty one" );
 		}
 		finally
 		{

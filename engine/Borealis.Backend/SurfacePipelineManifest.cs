@@ -10,15 +10,19 @@ using PassObjects = Borealis.Backend.SurfaceProgram.PassObjects;
 namespace Borealis.Backend;
 
 /// <summary>
-/// Persists surface pipeline requests beside the device cache for replay when a program compiles.
+/// Persists surface pipeline requests beside the device cache for replay when a program compiles, each with the run that
+/// last drew with its pipeline: requests no draw used for <see cref="MaxAge"/> runs are dropped.
 /// Reflected specialization slots are stored by name and other constants by numeric ID.
 /// </summary>
 internal sealed class SurfacePipelineManifest
 {
-	const string Header = "borealis surface pipelines 1";
+	const string Header = "borealis surface pipelines 2";
 
-	/// <summary>Maximum number of pipeline requests retained across runs.</summary>
+	/// <summary>Requests kept at most: once full, the one used longest ago makes room for a new one.</summary>
 	public const int MaxEntries = 20000;
+
+	/// <summary>Runs a request is kept for without a draw using its pipeline.</summary>
+	public const int MaxAge = 64;
 
 	/// <summary>Beside a pipeline cache file, or null without one.</summary>
 	public static string PathBeside( string pipelineCachePath ) => string.IsNullOrEmpty( pipelineCachePath ) ? null : Path.Combine( Path.GetDirectoryName( pipelineCachePath ) ?? "", "surface-pipelines.txt" );
@@ -30,16 +34,20 @@ internal sealed class SurfacePipelineManifest
 
 	readonly string path;
 	readonly object gate = new();
+	readonly int run = 1;
 
-	/// <summary>Every line kept, in order, and the lines read from the file not yet replayed, by surface file.</summary>
-	readonly List<string> lines = new();
-	readonly HashSet<string> known = new( StringComparer.Ordinal );
+	/// <summary>Each line kept (without its run) and the run that last used it, and the lines read from the file not yet replayed, by surface file.</summary>
+	readonly Dictionary<string, int> lines = new( StringComparer.Ordinal );
 	readonly Dictionary<string, List<string>> pending = new( StringComparer.OrdinalIgnoreCase );
 	bool dirty;
 
 	/// <summary>Lines read from the file, replayed into programs, dropped, and recorded this run.</summary>
 	public int Loaded, Replayed, Dropped, Recorded;
 
+	/// <summary>
+	/// Reads the file at <paramref name="path"/>: a missing or unreadable one, or an older version's, is an empty one. This
+	/// run is the one after the run that last saved it.
+	/// </summary>
 	public SurfacePipelineManifest( string path )
 	{
 		this.path = path;
@@ -48,12 +56,23 @@ internal sealed class SurfacePipelineManifest
 		{
 			if ( !File.Exists( path ) ) return;
 			using var reader = new StreamReader( path, Encoding.UTF8 );
-			if ( reader.ReadLine() != Header ) return;
-			while ( reader.ReadLine() is { } line )
+			var header = reader.ReadLine();
+			if ( header is null || !header.StartsWith( Header + "\t", StringComparison.Ordinal ) || !int.TryParse( header.AsSpan( Header.Length + 1 ), NumberStyles.None, CultureInfo.InvariantCulture, out var last ) ) return;
+			run = last + 1;
+			while ( reader.ReadLine() is { } text )
 			{
+				var at = text.IndexOf( '\t' );
+				if ( at <= 0 || !int.TryParse( text.AsSpan( 0, at ), NumberStyles.None, CultureInfo.InvariantCulture, out var used ) || used > last ) continue;
+				var line = text[(at + 1)..];
 				var tab = line.IndexOf( '\t' );
-				if ( tab <= 0 || lines.Count >= MaxEntries || !known.Add( line ) ) continue;
-				lines.Add( line );
+				if ( tab <= 0 ) continue;
+				if ( run - used > MaxAge || lines.Count >= MaxEntries || !lines.TryAdd( line, used ) )
+				{
+					// Stale: written back without it
+					dirty = true;
+					continue;
+				}
+
 				var file = line[..tab];
 				if ( !pending.TryGetValue( file, out var list ) ) pending[file] = list = new();
 				list.Add( line );
@@ -64,13 +83,17 @@ internal sealed class SurfacePipelineManifest
 		{
 			// An unreadable file is an empty one
 			lines.Clear();
-			known.Clear();
 			pending.Clear();
 			Loaded = 0;
+			run = 1;
+			dirty = false;
 		}
 	}
 
-	/// <summary>Record a pipeline a draw made for <paramref name="file"/>'s program; a line already kept is not added again.</summary>
+	/// <summary>
+	/// Record that a draw used a pipeline made for <paramref name="file"/>'s program, whether it made it or found it made
+	/// ahead: kept for the next run, as used this run. When the manifest is full, the line used longest ago makes room.
+	/// </summary>
 	public void Record( string file, in Request request )
 	{
 		if ( path is null || string.IsNullOrEmpty( file ) ) return;
@@ -78,10 +101,17 @@ internal sealed class SurfacePipelineManifest
 		if ( line is null ) return;
 		lock ( gate )
 		{
-			if ( lines.Count >= MaxEntries || !known.Add( line ) ) return;
-			lines.Add( line );
+			var known = lines.TryGetValue( line, out var used );
+			if ( known && used == run ) return;
+			if ( !known && lines.Count >= MaxEntries )
+			{
+				var oldest = lines.MinBy( l => l.Value ).Key;
+				lines.Remove( oldest );
+			}
+
+			lines[line] = run;
 			dirty = true;
-			Recorded++;
+			if ( !known ) Recorded++;
 		}
 	}
 
@@ -120,8 +150,7 @@ internal sealed class SurfacePipelineManifest
 	{
 		lock ( gate )
 		{
-			if ( !known.Remove( line ) ) return;
-			lines.Remove( line );
+			if ( !lines.Remove( line ) ) return;
 			dirty = true;
 			Dropped++;
 		}
@@ -135,7 +164,9 @@ internal sealed class SurfacePipelineManifest
 		lock ( gate )
 		{
 			if ( !dirty ) return false;
-			snapshot = [.. lines];
+
+			// Most recently used first, so a file over the limit keeps those
+			snapshot = [$"{Header}\t{run.ToString( CultureInfo.InvariantCulture )}", .. lines.OrderByDescending( l => l.Value ).Select( l => $"{l.Value.ToString( CultureInfo.InvariantCulture )}\t{l.Key}" )];
 			dirty = false;
 		}
 
@@ -143,7 +174,7 @@ internal sealed class SurfacePipelineManifest
 		{
 			Directory.CreateDirectory( Path.GetDirectoryName( path ) ?? "." );
 			var temporary = path + ".tmp";
-			File.WriteAllLines( temporary, [Header, .. snapshot], new UTF8Encoding( false ) );
+			File.WriteAllLines( temporary, snapshot, new UTF8Encoding( false ) );
 			File.Move( temporary, path, overwrite: true );
 			return true;
 		}
