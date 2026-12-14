@@ -1,0 +1,82 @@
+{
+  "__guid": "85bfa31d-2880-4b58-b9b8-8f3e5619d5f3",
+  "GameObjects": [
+    {
+      "__guid": "30639c56-547a-497b-a6cf-6dcc05510910",
+      "Name": "Camera",
+      "Enabled": true,
+      "Components": [
+        {
+          "__type": "Sandbox.CameraComponent",
+          "__guid": "9f96980a-00e2-4a6a-a2f3-d9f73bf62c27",
+          "IsMainCamera": true,
+          "FieldOfView": 70
+        },
+        {
+          "__type": "VisibilityResizeRepro",
+          "__guid": "d0075a69-f993-41ff-9917-7484a9ff3582",
+          "SizeA": 725,
+          "SizeB": 966
+        }
+      ]
+    },
+    {
+      "__guid": "ac3ce660-482a-4203-9b77-8b3099afc9bb",
+      "Name": "Static wall",
+      "Enabled": true,
+      "Flags": 32768,
+      "Position": "150,0,0",
+      "Scale": "0.25,12,12",
+      "Components": [
+        {
+          "__type": "Sandbox.ModelRenderer",
+          "__guid": "f986dca6-2534-45dc-97ef-a65fd139a51b",
+          "Model": "models/dev/box.vmdl",
+          "MaterialOverride": "materials/default.vmat",
+          "Tint": "0.05,1,0.2,1"
+        }
+      ]
+    },
+    {
+      "__guid": "85215381-145e-43ed-bc68-a371ae4b11a6",
+      "Name": "Sun",
+      "Enabled": true,
+      "Rotation": "0,0.3826834,0,0.9238795",
+      "Components": [
+        {
+          "__type": "Sandbox.DirectionalLight",
+          "__guid": "0b051d36-2ef3-4039-9a3c-377f86b3c5f8",
+          "Shadows": false,
+          "LightColor": "1,1,1,1",
+          "SkyColor": "0.4,0.4,0.4,1"
+        }
+      ]
+    }
+  ],
+  "SceneProperties": {
+    "FixedUpdateFrequency": 50,
+    "MaxFixedUpdates": 5,
+    "NetworkFrequency": 60,
+    "NetworkInterpolation": true,
+    "ThreadedAnimation": true,
+    "TimeScale": 1,
+    "UseFixedUpdate": true,
+    "NavMesh": {
+      "Enabled": false,
+      "IncludeStaticBodies": true,
+      "IncludeKeyframedBodies": true,
+      "EditorAutoUpdate": true,
+      "AgentHeight": 64,
+      "AgentRadius": 16,
+      "AgentStepSize": 18,
+      "AgentMaxSlope": 40,
+      "ExcludedBodies": "",
+      "IncludedBodies": ""
+    }
+  },
+  "Title": "borealis-view-resize",
+  "Description": "",
+  "ResourceVersion": 1,
+  "__references": [],
+  "__version": 1
+}
