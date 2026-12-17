@@ -1,0 +1,27 @@
+{
+  "Title": "Animated Texture Decode Repro",
+  "Type": "game",
+  "Org": "local",
+  "OrgTitle": null,
+  "Ident": "animatedtexturedecode",
+  "Schema": 1,
+  "IncludeSourceFiles": false,
+  "Resources": null,
+  "PublishUsedAssetsOnly": false,
+  "PackageReferences": [],
+  "EditorReferences": null,
+  "Mounts": null,
+  "IsStandaloneOnly": false,
+  "AI": {
+    "EnableMcpCommunication": true
+  },
+  "Metadata": {
+    "MaxPlayers": 1,
+    "MinPlayers": 1,
+    "TickRate": 50,
+    "GameNetworkType": "Multiplayer",
+    "MapSelect": "Unrestricted",
+    "CsProjName": "",
+    "StartupScene": "scenes/animated-texture-decode.scene"
+  }
+}

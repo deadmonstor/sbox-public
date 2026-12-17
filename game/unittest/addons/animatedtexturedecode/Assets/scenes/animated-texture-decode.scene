@@ -1,0 +1,75 @@
+{
+  "__guid": "74fbb144-b75b-45d3-a3ef-5e7c878ffc79",
+  "GameObjects": [
+    {
+      "__guid": "df61eba0-531b-4c4c-ab12-e7c5c330db99",
+      "Name": "Camera",
+      "Enabled": true,
+      "Position": "0,0,0",
+      "Rotation": "0,0,0,1",
+      "Scale": "1,1,1",
+      "Components": [
+        {
+          "__type": "Sandbox.CameraComponent",
+          "__guid": "3aa1a473-cf8c-4057-9201-5a046630c9fe",
+          "__enabled": true,
+          "BackgroundColor": "0.06275,0.09412,0.14118,1",
+          "IsMainCamera": true
+        }
+      ],
+      "Children": []
+    },
+    {
+      "__guid": "26e3508d-8b97-45cb-aa66-2debe20a5151",
+      "Name": "Animated Textures",
+      "Enabled": true,
+      "Position": "0,0,0",
+      "Rotation": "0,0,0,1",
+      "Scale": "1,1,1",
+      "Components": [
+        {
+          "__type": "Sandbox.ScreenPanel",
+          "__guid": "183d4cae-796c-4a65-b668-52cf7a0220c8",
+          "__enabled": true,
+          "AutoScreenScale": true,
+          "Opacity": 1,
+          "Scale": 1,
+          "ScaleStrategy": "ConsistentHeight",
+          "ZIndex": 100
+        },
+        {
+          "__type": "AnimatedTextureDecodeRepro",
+          "__guid": "f7e5bf1b-148e-4439-a9fa-4a77435dd0f8",
+          "__enabled": true
+        }
+      ],
+      "Children": []
+    }
+  ],
+  "SceneProperties": {
+    "FixedUpdateFrequency": 50,
+    "MaxFixedUpdates": 5,
+    "NetworkFrequency": 60,
+    "NetworkInterpolation": true,
+    "ThreadedAnimation": true,
+    "TimeScale": 1,
+    "UseFixedUpdate": true,
+    "NavMesh": {
+      "Enabled": false,
+      "IncludeStaticBodies": true,
+      "IncludeKeyframedBodies": true,
+      "EditorAutoUpdate": true,
+      "AgentHeight": 64,
+      "AgentRadius": 16,
+      "AgentStepSize": 18,
+      "AgentMaxSlope": 40,
+      "ExcludedBodies": "",
+      "IncludedBodies": ""
+    }
+  },
+  "Title": "animated-texture-decode",
+  "Description": "",
+  "ResourceVersion": 1,
+  "__references": [],
+  "__version": 1
+}
