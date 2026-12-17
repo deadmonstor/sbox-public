@@ -665,7 +665,7 @@ public sealed class TextureFile
 		var texture = CreateEmpty( gpu, name );
 		try
 		{
-			for ( int mip = TopMip; mip < Mips; mip++ ) Write( gpu, texture, mip );
+			WriteAll( gpu, texture );
 		}
 		catch
 		{
@@ -747,6 +747,15 @@ public sealed class TextureFile
 		gpu.WriteTextureRows( texture, data.Slice( firstRow * pitch, count * pitch ), mip - TopMip, 0, y, Math.Min( count * blockHeight, height - y ), firstRow == 0 ? ImageLayout.Undefined : ImageLayout.ShaderRead );
 		bytes = (long)count * pitch;
 		return count;
+	}
+
+	internal void WriteAll( Device gpu, TextureHandle texture )
+	{
+		for ( int mip = TopMip; mip < Mips; mip++ ) Write( gpu, texture, mip );
+		var deferred = gpu.DeferredList;
+		var list = deferred ?? gpu.BeginCommandList( QueueType.Graphics, "Written texture" );
+		list.Barrier( TextureBarrier.Transition( texture, ImageLayout.ShaderRead, ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.ShaderRead ) );
+		if ( deferred is null ) gpu.Submit( list );
 	}
 
 	/// <summary>Write one read mip, every slice, into <see cref="CreateEmpty"/>'s texture; its bytes.</summary>

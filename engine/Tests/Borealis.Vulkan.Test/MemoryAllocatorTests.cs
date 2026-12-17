@@ -642,6 +642,33 @@ public class MemoryAllocatorTests : GpuTest
 		Device.Destroy( copy );
 	}
 
+	[TestMethod]
+	public void TexturesRelocateOnlyOnceTheirUploadIsSubmitted()
+	{
+		var texture = Device.CreateTexture( new TextureInfo { Width = 16, Height = 16, Mips = 1, Layers = 1, Format = Format.RGBA8Unorm, Usage = TextureUsage.Sampled | TextureUsage.CopySource | TextureUsage.CopyDestination, Name = "Uploading", Content = true } );
+		var texels = new byte[16 * 16 * 4];
+		for ( int i = 0; i < texels.Length; i++ ) texels[i] = (byte)(i * 5 + 3);
+		var staging = Device.CreateBuffer( new BufferInfo { Size = texels.Length, Memory = MemoryLocation.Upload, Name = "Staging" } );
+		texels.CopyTo( Device.Map( staging ) );
+
+		var uploads = Device.BeginCommandList( QueueType.Graphics, "Uploads" );
+		uploads.Barrier( TextureBarrier.Transition( texture, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite ) );
+		uploads.CopyBufferToTexture( staging, 0, texture, 0, 0, 16, 16 );
+		uploads.Barrier( TextureBarrier.Transition( texture, ImageLayout.CopyDestination, ImageLayout.ShaderRead, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.AllCommands, MemoryAccess.MemoryRead ) );
+
+		var early = Device.Relocate( texture );
+		Device.SubmitLater( uploads );
+		Assert.IsFalse( early.IsValid, "a copy made before the upload is submitted would hold no texels" );
+
+		var copy = Device.Relocate( texture );
+		Assert.IsTrue( copy.IsValid, "once its upload is submitted the texture moves" );
+		Device.Destroy( texture );
+		Device.Destroy( staging );
+
+		CollectionAssert.AreEqual( texels, ReadBack( copy, ImageLayout.ShaderRead ) );
+		Device.Destroy( copy );
+	}
+
 	/// <summary>
 	/// A move out of a draining block only takes room in blocks there are (<see cref="MemoryAllocator.ExistingBlocksOnly"/>):
 	/// with none of its kind, or for an allocation that would be its own, it fails rather than making one.

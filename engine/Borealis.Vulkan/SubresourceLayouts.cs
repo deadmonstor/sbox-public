@@ -30,6 +30,21 @@ internal struct SubresourceLayouts
 		return (ImageLayout)((word >> ((at & 15) * 4)) & 0xF);
 	}
 
+	public readonly bool AllDefined( int mips, int layers )
+	{
+		if ( Unknown ) return false;
+		if ( !Mixed ) return Whole != ImageLayout.Undefined;
+		for ( int mip = 0; mip < mips; mip++ )
+		{
+			for ( int layer = 0; layer < layers; layer++ )
+			{
+				if ( Of( mip, layer, layers ) == ImageLayout.Undefined ) return false;
+			}
+		}
+
+		return true;
+	}
+
 	void Set( int at, ImageLayout layout )
 	{
 		var shift = (at & 15) * 4;

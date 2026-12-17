@@ -758,6 +758,11 @@ public sealed unsafe partial class Device
 		var info = record.Info;
 		if ( record.External || info.Samples > 1 ) return default;
 		var layers = record.ArrayLayers;
+		lock ( layoutLock )
+		{
+			if ( !record.Layouts.AllDefined( info.Mips, layers ) ) return default;
+		}
+
 		var bytes = (long)record.Memory.Size;
 		var from = record.Memory;
 

@@ -1703,7 +1703,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 		}
 		else
 		{
-			for ( int mip = texture.TopMip; mip < texture.Mips; mip++ ) texture.Write( Gpu, image, mip );
+			texture.WriteAll( Gpu, image );
 		}
 
 		return image;
