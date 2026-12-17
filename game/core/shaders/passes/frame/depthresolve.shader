@@ -45,10 +45,29 @@ struct VS_OUTPUT
 	float4 QuarterDepthSourceViewport < Attribute( "QuarterDepthSourceViewport" ); Default4( 0.0f, 0.0f, 0.0f, 0.0f ); >;
 	float2 OutputToSourceScale < Attribute( "OutputToSourceScale" ); Default2( 1.0f, 1.0f ); >;
 
-	[shader( "pixel" )] floatx MainPs( float4 vPositionPs : SV_Position, float2 vTexCoord : TEXCOORD0 ) : SV_Depth
+	// Upscale after the colour pass: preserve RGB, and restore coverage only for stacked cameras.
+	#if D_UPSCALE == 2
+	Texture2D<float4> SourceColor < Attribute( "SourceColor" ); SrgbRead( false ); >;
+	float2 SourceJitter < Attribute( "SourceJitter" ); >;
+	SamplerState CoverageSampler < Filter( BILINEAR ); AddressU( CLAMP ); AddressV( CLAMP ); >;
+	RenderState( ColorWriteEnable0, A );
+	RenderState( BlendEnable, false );
+	#elif D_UPSCALE
+	RenderState( ColorWriteEnable0, false );
+	#endif
+
+	struct PS_OUTPUT
+	{
+		float depth : SV_Depth;
+		#if D_UPSCALE == 2
+		float4 color : SV_Target0;
+		#endif
+	};
+
+	[shader( "pixel" )] PS_OUTPUT MainPs( float4 vPositionPs : SV_Position, float2 vTexCoord : TEXCOORD0 )
 	{
 		DynamicCombo( D_MSAA, 0..1, Sys( ALL ) );
-		DynamicCombo( D_UPSCALE, 0..1, Sys( ALL ) );
+		DynamicCombo( D_UPSCALE, 0..2, Sys( ALL ) );
 
 		#if D_UPSCALE
 		uint sourceWidth, sourceHeight;
@@ -78,6 +97,13 @@ struct VS_OUTPUT
 		result = g_tSourceDepth.Load( int3( sourceCoord, 0 ) ).r;
 		#endif
  
-		return result;
+		PS_OUTPUT o;
+		o.depth = result;
+		#if D_UPSCALE == 2
+		// The scene projection displaced coverage by SourceJitter render pixels.
+		float2 uv = vTexCoord + SourceJitter / float2( sourceWidth, sourceHeight );
+		o.color = SourceColor.SampleLevel( CoverageSampler, uv, 0 );
+		#endif
+		return o;
 	}
 

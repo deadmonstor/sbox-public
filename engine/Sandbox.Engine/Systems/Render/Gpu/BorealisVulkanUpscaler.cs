@@ -326,7 +326,7 @@ internal sealed class BorealisVulkanUpscaler : IDisposable
 	/// viewport.
 	/// Temporal upscalers take the vertical field of view in radians.
 	/// </summary>
-	public void Upscale( BorealisVulkanFrame frame, BorealisVulkanView view, Rect displayViewport, in GpuViewConstants upscaledConstants, float zNear, float verticalFov )
+	public void Upscale( BorealisVulkanFrame frame, BorealisVulkanView view, Rect displayViewport, in GpuViewConstants upscaledConstants, float zNear, float verticalFov, bool blendsOver )
 	{
 		var renderViewport = view.Viewport;
 		var color = frame.SceneColor;
@@ -354,20 +354,8 @@ internal sealed class BorealisVulkanUpscaler : IDisposable
 			temporalReady = true;
 		}
 
-		// The depth first, into the output's target (the resolve writes depth alone), before the colour fills the output
-		if ( sceneDepth is not null )
-		{
-			Graphics.RenderTarget = depthTarget;
-			Graphics.Viewport = displayViewport;
-			Graphics.Clear( Color.Transparent, false, true, true );
-			depthAttributes.Set( SourceDepth, sceneDepth );
-			depthAttributes.SetCombo( "D_MSAA", frame.Multisampled );
-			depthAttributes.SetCombo( "D_UPSCALE", true );
-			depthAttributes.Set( "OutputToSourceScale", new Vector2( (float)RenderSize.x / DisplaySize.x, (float)RenderSize.y / DisplaySize.y ) );
-			Graphics.Blit( DepthResolve, depthAttributes );
-		}
-
 		Graphics.RenderTarget = null;
+		var restoreCoverage = blendsOver;
 		switch ( Active )
 		{
 			case Mode.Fsr1:
@@ -376,12 +364,32 @@ internal sealed class BorealisVulkanUpscaler : IDisposable
 
 			case Mode.Fsr3:
 			case Mode.Dlss:
-				if ( !temporalReady || !Temporal( color, zNear, verticalFov ) ) backend.StretchBlit( color, renderViewport, output, displayViewport );
-				break;
+				if ( temporalReady && Temporal( color, zNear, verticalFov ) ) break;
+				goto default;
 
 			default:
 				backend.StretchBlit( color, renderViewport, output, displayViewport );
+				restoreCoverage = false;
 				break;
+		}
+
+		// FSR and DLSS reconstruct RGB, not the coverage used to blend over earlier cameras.
+		// Resolve that from the original scene alongside depth, leaving the upscaled RGB intact.
+		if ( sceneDepth is not null )
+		{
+			Graphics.RenderTarget = depthTarget;
+			Graphics.Viewport = displayViewport;
+			Graphics.Clear( Color.Transparent, false, true, true );
+			depthAttributes.Set( SourceDepth, sceneDepth );
+			depthAttributes.SetCombo( "D_MSAA", frame.Multisampled );
+			depthAttributes.SetCombo( "D_UPSCALE", restoreCoverage ? 2 : 1 );
+			depthAttributes.Set( "OutputToSourceScale", new Vector2( (float)RenderSize.x / DisplaySize.x, (float)RenderSize.y / DisplaySize.y ) );
+			if ( restoreCoverage )
+			{
+				depthAttributes.Set( "SourceColor", color );
+				depthAttributes.Set( "SourceJitter", Jitter );
+			}
+			Graphics.Blit( DepthResolve, depthAttributes );
 		}
 
 		view.Viewport = displayViewport;

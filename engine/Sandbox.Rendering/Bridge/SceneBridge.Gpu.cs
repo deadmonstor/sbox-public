@@ -543,7 +543,7 @@ internal sealed partial class SceneBridge
 
 						// Upscaled before post processing, as native's
 						case StageStepKind.Upscale:
-							Upscale( upscaler, frame, state.View, displayViewport );
+							Upscale( upscaler, frame, state.View, displayViewport, (camera.ClearFlags & ClearFlags.Color) == 0 );
 							break;
 
 						case StageStepKind.Exposure:
@@ -624,7 +624,7 @@ internal sealed partial class SceneBridge
 	/// The frame upscaled into the display size's <paramref name="displayViewport"/>, in its block: the constants after it are
 	/// the frame's at the display size with the projection unjittered.
 	/// </summary>
-	void Upscale( BorealisVulkanUpscaler upscaler, BorealisVulkanFrame frame, RenderView view, Rect displayViewport )
+	void Upscale( BorealisVulkanUpscaler upscaler, BorealisVulkanFrame frame, RenderView view, Rect displayViewport, bool blendsOver )
 	{
 		var constants = System.Runtime.InteropServices.MemoryMarshal.Read<Borealis.Gpu.ViewConstants>( frame.Constants );
 		var display = upscaler.DisplaySize;
@@ -633,7 +633,7 @@ internal sealed partial class SceneBridge
 		// Native's frustum: a horizontal field of view; the upscalers take the vertical one
 		var aspect = view.Viewport.Height > 0 ? view.Viewport.Width / view.Viewport.Height : 1.0f;
 		var verticalFov = 2.0f * MathF.Atan( MathF.Tan( view.FieldOfView.DegreeToRadian() * 0.5f ) / aspect );
-		upscaler.Upscale( frame, gpuView, displayViewport, constants, view.ZNear, verticalFov );
+		upscaler.Upscale( frame, gpuView, displayViewport, constants, view.ZNear, verticalFov, blendsOver );
 	}
 
 	readonly record struct CaptureOutput( CameraState State, GpuTexture Color, GpuTexture Depth );
