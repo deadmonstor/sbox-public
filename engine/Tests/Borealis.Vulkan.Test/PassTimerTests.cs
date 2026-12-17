@@ -102,48 +102,181 @@ public class PassTimerTests : GpuTest
 		Assert.AreEqual( 2, timings.Count );
 	}
 
-	/// <summary>
-	/// The caller's frames moving faster than the device's (the engine's, some of which draw nothing) bring a slot round
-	/// again one device frame after it timed a list: the GPU finishes that list before the slot's queries are reset, as it
-	/// has when the device's frames moved on with them. A slow list (fills of a large buffer), so it's still running then.
-	/// </summary>
 	[TestMethod]
-	public void ASlotComingRoundEarlyWaitsForItsLastFrame()
+	[DataRow( QueueType.Graphics, false )]
+	[DataRow( QueueType.Graphics, true )]
+	[DataRow( QueueType.Compute, true )]
+	public void ReusingASlotWaitsForItsBatchedList( QueueType queue, bool carryList )
+	{
+		if ( !Device.Capabilities.Timestamps ) Assert.Inconclusive( "No timestamps on this device" );
+		if ( queue == QueueType.Compute && !Device.Capabilities.AsyncCompute ) Assert.Inconclusive( "No async compute queue on this device" );
+
+		using var timer = new PassTimer( Device, statistics: true );
+		Device.BeginFrame();
+		timer.BeginFrame( 1 );
+		var list = Device.BeginCommandList( queue, "Timed" );
+		timer.ResetIn( list );
+		var scope = timer.Begin( list, "Pass", PassTimer.ScopeKind.Pass );
+		if ( carryList )
+		{
+			// The device has retired the frame where the scope began, but the recording is carried forward.
+			for ( int i = 0; i <= Device.FramesInFlight; i++ ) Device.BeginFrame();
+			timer.BeginFrame( 2 );
+		}
+
+		timer.End( list, scope );
+		// Batching makes completion impossible until the timer flushes, regardless of GPU speed.
+		var submitted = Device.SubmitLater( list );
+		timer.BeginFrame( 1 + PassTimer.Slots );
+
+		Assert.IsTrue( Device.IsComplete( submitted ), "the slot's last list finished before its queries were reset" );
+		Assert.AreEqual( 1, timer.SlotWaits );
+	}
+
+	[TestMethod]
+	public void AnUnsubmittedListKeepsItsSlotUntilItCanBeReused()
 	{
 		if ( !Device.Capabilities.Timestamps ) Assert.Inconclusive( "No timestamps on this device" );
 
 		using var timer = new PassTimer( Device );
-		var buffer = Device.CreateBuffer( new BufferInfo { Size = 64 << 20, Usage = BufferUsage.Storage | BufferUsage.CopyDestination, Name = "Filled" } );
+		timer.BeginFrame( 1 );
+		var early = Device.BeginCommandList( QueueType.Graphics, "Early" );
+		timer.ResetIn( early );
+		var earlyScope = timer.Begin( early, early.Name, PassTimer.ScopeKind.List );
+		timer.End( early, earlyScope );
+		Device.Wait( Device.Submit( early ) );
 
-		Device.BeginFrame();
+		var late = Device.BeginCommandList( QueueType.Graphics, "Late" );
+		var lateScope = timer.Begin( late, late.Name, PassTimer.ScopeKind.List );
+		var skipped = 1 + PassTimer.Slots;
+		Assert.IsFalse( timer.BeginFrame( skipped ) );
+		Assert.AreEqual( -1, timer.Begin( late, "Untimed", PassTimer.ScopeKind.List ) );
+		timer.End( late, lateScope );
+		Device.Wait( Device.Submit( late ) );
+
+		var timings = new List<PassTimer.Timing>();
+		Assert.IsFalse( timer.TryRead( skipped, timings ) );
+		// Resetting the slot on the skipped frame would have erased the early list's timestamps.
+		Assert.IsTrue( timer.TryRead( 1, timings ) );
+		CollectionAssert.AreEquivalent( new[] { "Early", "Late" }, timings.Select( t => t.Name ).ToArray() );
+
+		var resumed = skipped + PassTimer.Slots;
+		Assert.IsTrue( timer.BeginFrame( resumed ) );
+		var next = Device.BeginCommandList( QueueType.Graphics, "Resumed" );
+		timer.ResetIn( next );
+		var nextScope = timer.Begin( next, next.Name, PassTimer.ScopeKind.List );
+		timer.End( next, nextScope );
+		Device.Wait( Device.Submit( next ) );
+		Assert.IsTrue( timer.TryRead( resumed, timings ) );
+		Assert.AreEqual( "Resumed", timings.Single().Name );
+	}
+
+	[TestMethod]
+	public void ReusingACompletedSlotLeavesUntimedListsBatched()
+	{
+		if ( !Device.Capabilities.Timestamps ) Assert.Inconclusive( "No timestamps on this device" );
+
+		using var timer = new PassTimer( Device );
 		timer.BeginFrame( 1 );
 		var list = Device.BeginCommandList( QueueType.Graphics, "Timed" );
 		timer.ResetIn( list );
-		var scope = timer.Begin( list, "Fills", PassTimer.ScopeKind.List );
-		for ( uint i = 0; i < 32; i++ )
-		{
-			list.FillBuffer( buffer, i );
-			list.Barrier( new BufferBarrier { Buffer = buffer, SourceStage = PipelineStage.Transfer, SourceAccess = MemoryAccess.TransferWrite, DestinationStage = PipelineStage.Transfer, DestinationAccess = MemoryAccess.TransferWrite } );
-		}
-
+		var scope = timer.Begin( list, "List", PassTimer.ScopeKind.List );
 		timer.End( list, scope );
-		var submitted = Device.Submit( list );
+		Device.Wait( Device.Submit( list ) );
 
-		// One device frame on, the caller's frame comes back to slot 1
-		Device.BeginFrame();
+		var untimed = Device.BeginCommandList( QueueType.Graphics, "Untimed" );
+		var submitted = Device.SubmitLater( untimed );
 		timer.BeginFrame( 1 + PassTimer.Slots );
-		Assert.IsTrue( Device.IsComplete( submitted ), "the slot's last list finished before its queries were reset" );
+
+		Assert.IsTrue( Device.LastFlushed( QueueType.Graphics ).Value < submitted.Value, "reusing the slot must not flush unrelated work" );
+		Device.Wait( submitted );
+	}
+
+	/// <summary>
+	/// A scope that ends in another list than it began in (the recording that took over): that list writes the slot's end
+	/// timestamp, so reusing the slot waits for it too, though the list the scope began in has long finished.
+	/// </summary>
+	[TestMethod]
+	public void ReusingASlotWaitsForTheListAScopeEndedIn()
+	{
+		if ( !Device.Capabilities.Timestamps ) Assert.Inconclusive( "No timestamps on this device" );
+
+		using var timer = new PassTimer( Device );
+		timer.BeginFrame( 1 );
+		var first = Device.BeginCommandList( QueueType.Graphics, "First" );
+		timer.ResetIn( first );
+		var scope = timer.Begin( first, "Pass", PassTimer.ScopeKind.Own, count: false );
+		Device.Wait( Device.Submit( first ) );
+
+		var second = Device.BeginCommandList( QueueType.Graphics, "Second" );
+		timer.End( second, scope );
+		// Batched: it can't have finished until the timer flushes it
+		var submitted = Device.SubmitLater( second );
+		Assert.IsTrue( timer.BeginFrame( 1 + PassTimer.Slots ) );
+
+		Assert.IsTrue( Device.IsComplete( submitted ), "the list that wrote the scope's end finished before the slot's queries were reset" );
 		Assert.AreEqual( 1, timer.SlotWaits );
+	}
 
-		// Its device frames moving on with it, it doesn't wait
-		for ( int i = 2; i <= 2 * PassTimer.Slots; i++ )
-		{
-			Device.BeginFrame();
-			timer.BeginFrame( PassTimer.Slots + i );
-		}
+	/// <summary>
+	/// The list a scope ends in is still recording when the slot comes round again: the slot isn't reset, and the scope's
+	/// frame still reads once that list is done.
+	/// </summary>
+	[TestMethod]
+	public void AScopeEndingInAnUnsubmittedListKeepsItsSlot()
+	{
+		if ( !Device.Capabilities.Timestamps ) Assert.Inconclusive( "No timestamps on this device" );
 
-		Assert.AreEqual( 1, timer.SlotWaits, "frames that moved on with the device's waited only once" );
-		Device.WaitIdle();
-		Device.Destroy( buffer );
+		using var timer = new PassTimer( Device );
+		timer.BeginFrame( 1 );
+		var first = Device.BeginCommandList( QueueType.Graphics, "First" );
+		timer.ResetIn( first );
+		var scope = timer.Begin( first, "Pass", PassTimer.ScopeKind.Own, count: false );
+		Device.Wait( Device.Submit( first ) );
+
+		var second = Device.BeginCommandList( QueueType.Graphics, "Second" );
+		timer.End( second, scope );
+		Assert.IsFalse( timer.BeginFrame( 1 + PassTimer.Slots ) );
+		Device.Wait( Device.Submit( second ) );
+
+		var timings = new List<PassTimer.Timing>();
+		Assert.IsTrue( timer.TryRead( 1, timings ) );
+		Assert.AreEqual( "Pass", timings.Single().Name );
+		Assert.IsTrue( timer.BeginFrame( 1 + 2 * PassTimer.Slots ) );
+	}
+
+	/// <summary>
+	/// A scope's handle from before its slot was reused is refused: ending it writes nothing into the reused slot, and its
+	/// list doesn't hold the slot's next reuse back.
+	/// </summary>
+	[TestMethod]
+	public void EndingAScopeFromBeforeItsSlotWasReusedDoesNothing()
+	{
+		if ( !Device.Capabilities.Timestamps ) Assert.Inconclusive( "No timestamps on this device" );
+
+		using var timer = new PassTimer( Device );
+		timer.BeginFrame( 1 );
+		var first = Device.BeginCommandList( QueueType.Graphics, "First" );
+		timer.ResetIn( first );
+		var stale = timer.Begin( first, "Stale", PassTimer.ScopeKind.Own, count: false );
+		Device.Wait( Device.Submit( first ) );
+
+		var reused = 1 + PassTimer.Slots;
+		Assert.IsTrue( timer.BeginFrame( reused ) );
+		var current = Device.BeginCommandList( QueueType.Graphics, "Current" );
+		timer.ResetIn( current );
+		var live = timer.Begin( current, "Live", PassTimer.ScopeKind.Own, count: false );
+
+		// Still recording when the slot comes round again: had it been taken as a writer, the slot couldn't be reused
+		var late = Device.BeginCommandList( QueueType.Graphics, "Late" );
+		timer.End( late, stale );
+		timer.End( current, live );
+		Device.Wait( Device.Submit( current ) );
+
+		var timings = new List<PassTimer.Timing>();
+		Assert.IsTrue( timer.TryRead( reused, timings ) );
+		Assert.AreEqual( "Live", timings.Single().Name );
+		Assert.IsTrue( timer.BeginFrame( reused + PassTimer.Slots ) );
+		late.Discard();
 	}
 }

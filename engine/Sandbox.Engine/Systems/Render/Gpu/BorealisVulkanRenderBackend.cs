@@ -661,8 +661,7 @@ internal sealed partial class BorealisVulkanRenderBackend : RenderBackend, IDisp
 		if ( everyFrame ) timedFrame = 0;
 		if ( everyFrame || (timedFrame == 0 && (long)frame >= busyReadFrom) )
 		{
-			busyTimer.BeginFrame( (long)frame );
-			if ( !everyFrame ) timedFrame = (long)frame;
+			if ( busyTimer.BeginFrame( (long)frame ) && !everyFrame ) timedFrame = (long)frame;
 		}
 		else
 		{

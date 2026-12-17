@@ -46,6 +46,34 @@ public sealed unsafe class CommandList
 	internal readonly nint Handle;
 	internal SyncPoint Submitted;
 
+	int recordingVersion;
+
+	/// <summary>Identifies the current recording of this reusable list. Capture it while you own the recording.</summary>
+	public int RecordingVersion => Volatile.Read( ref recordingVersion );
+
+	/// <summary>
+	/// Get the recording's submission point, which may still be batched. A discarded or recycled recording no longer
+	/// needs a wait and returns a default point. Returns false while the caller still owns the recording.
+	/// </summary>
+	public bool TryGetSubmission( int version, out SyncPoint point )
+	{
+		point = default;
+		if ( RecordingVersion != version ) return true;
+
+		lock ( device.QueueFor( Queue ).SubmitLock )
+		{
+			var submitted = Submitted;
+			var outstanding = Outstanding;
+
+			// Begin can reuse the list without the submit lock, but only once its old recording is done.
+			Thread.MemoryBarrier();
+			if ( RecordingVersion != version ) return true;
+
+			point = submitted;
+			return !outstanding;
+		}
+	}
+
 	/// <summary>The frame (<see cref="Device.FrameNumber"/>) it began in.</summary>
 	internal ulong Frame;
 
@@ -243,6 +271,7 @@ public sealed unsafe class CommandList
 
 	internal void Begin( string name, bool gate = true )
 	{
+		Interlocked.Increment( ref recordingVersion );
 		ResetPools();
 		Name = name;
 		gated = gate && device.EnterGate();
