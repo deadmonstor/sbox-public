@@ -164,7 +164,8 @@ public partial class GameObject
 		if ( Scene is PrefabScene )
 			return false;
 
-		if ( Scene.IsEditor )
+		// Editor and unlisted scenes (a ScenePanel's, the loading screen's) aren't part of the networked game
+		if ( Scene.IsEditor || Scene.IsUnlisted )
 			return false;
 
 		// Already is spawned

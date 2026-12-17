@@ -239,7 +239,8 @@ public partial class Scene : GameObject
 		// Gameplay or PreRender can close the scene or replace the session between sends.
 		bool CanSend() => networkUpdate is not null && networkUpdate == SceneNetworkSystem.Instance && IsValid;
 
-		if ( !IsEditor )
+		// Unlisted scenes are ticked beside the game's: their camera isn't the player's view
+		if ( !IsEditor && !IsUnlisted )
 		{
 			using ( PerformanceStats.Timings.Network.Scope() )
 			{

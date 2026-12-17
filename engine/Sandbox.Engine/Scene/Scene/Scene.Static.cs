@@ -19,7 +19,8 @@ partial class Scene
 	internal static IEnumerable<Scene> AllLive => _all;
 
 	/// <summary>
-	/// Kept out of <see cref="All"/>, like the menu's own scene.
+	/// Not part of the game, like a <see cref="UI.ScenePanel"/>'s or the loading screen's scene: kept out of
+	/// <see cref="All"/>, and ticking it sends no client tick or snapshots.
 	/// </summary>
 	internal bool IsUnlisted { get; init; }
 
