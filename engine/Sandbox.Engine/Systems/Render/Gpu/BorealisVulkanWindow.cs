@@ -85,7 +85,7 @@ internal sealed partial class BorealisVulkanWindow : IDisposable, IDesktopWindow
 		NativeWindow = nativeWindow;
 		try
 		{
-			swapChain = backend.CreateSwapChain( surface, Math.Max( (int)pixelSize.x, 1 ), Math.Max( (int)pixelSize.y, 1 ), vsync );
+			swapChain = backend.CreateSwapChain( surface, Math.Max( (int)pixelSize.x, 1 ), Math.Max( (int)pixelSize.y, 1 ), vsync, embedded: true );
 		}
 		catch ( GpuException e ) when ( !e.IsDeviceLost )
 		{

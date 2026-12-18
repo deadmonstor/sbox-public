@@ -24,6 +24,13 @@ public struct SwapChainInfo
 	/// linear output is encoded on write.
 	/// </summary>
 	public bool Linear;
+
+	/// <summary>
+	/// Never let the driver take the screen over for this swap chain (exclusive fullscreen). For a window inside another, such
+	/// as an editor viewport: NVIDIA's driver otherwise makes one exactly the monitor's size exclusive fullscreen, covering the
+	/// screen while the windows under it still take the clicks. Needs VK_EXT_full_screen_exclusive (Windows); ignored without it.
+	/// </summary>
+	public bool NoFullScreenExclusive;
 }
 
 /// <summary>
@@ -277,9 +284,11 @@ public sealed unsafe class SwapChain : IDisposable
 
 		var usage = Bindings.Vk.ImageColorAttachment | (caps.supportedUsageFlags & (Bindings.Vk.ImageTransferDst | Bindings.Vk.ImageTransferSrc));
 		var old = swapchain;
+		var exclusive = new VkSurfaceFullScreenExclusiveInfoEXT { sType = VkStructureType.SurfaceFullScreenExclusiveInfoExt, fullScreenExclusive = VkSurfaceFullScreenExclusiveInfoEXT.Disallowed };
 		var create = new VkSwapchainCreateInfoKHR
 		{
 			sType = VkStructureType.SwapchainCreateInfoKhr,
+			pNext = info.NoFullScreenExclusive && device.FullScreenExclusive ? &exclusive : null,
 			surface = surface,
 			minImageCount = count,
 			imageFormat = chosen.format,

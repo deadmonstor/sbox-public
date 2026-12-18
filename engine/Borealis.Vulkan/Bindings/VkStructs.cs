@@ -1576,6 +1576,17 @@ internal unsafe struct VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT
 }
 
 [StructLayout( LayoutKind.Sequential )]
+internal unsafe struct VkSurfaceFullScreenExclusiveInfoEXT
+{
+	/// <summary>VkFullScreenExclusiveEXT: how the driver may take the screen over for the swap chain.</summary>
+	public const int Disallowed = 2;
+
+	public VkStructureType sType;
+	public void* pNext;
+	public int fullScreenExclusive;
+}
+
+[StructLayout( LayoutKind.Sequential )]
 internal unsafe struct VkDeviceFaultCountsEXT
 {
 	public VkStructureType sType;
