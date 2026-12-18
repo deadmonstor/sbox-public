@@ -270,9 +270,14 @@ internal sealed partial class LightBinnerFeature : RenderFeature
 
 		var attributes = context.Attributes;
 
-		// A specialization constant: the baked loop leaves the shadow filters out when no light it reaches has a map
-		attributes.Set( NoBakedLightShadowsName, BakedLightsShadowed() ? 0 : 1 );
-		attributes.Set( NoClusteredLightShadowsName, ClusteredLightsShadowed() ? 0 : 1 );
+		// Specialization constants: each light loop leaves the shadow filters out until a light it reaches in a view of the world
+		// has a map, and keeps them for that world from then on. Changing a constant makes every resident plan again, so they
+		// don't follow each view's lights
+		var world = pass.World;
+		if ( !world.BakedLightShadowsSeen && BakedLightsShadowed() ) world.BakedLightShadowsSeen = true;
+		if ( !world.ClusteredLightShadowsSeen && ClusteredLightsShadowed() ) world.ClusteredLightShadowsSeen = true;
+		attributes.Set( NoBakedLightShadowsName, world.BakedLightShadowsSeen ? 0 : 1 );
+		attributes.Set( NoClusteredLightShadowsName, world.ClusteredLightShadowsSeen ? 0 : 1 );
 
 		ResolveCubemaps();
 

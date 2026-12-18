@@ -119,6 +119,13 @@ public sealed class RenderWorld
 	public SceneLighting Lighting { get; } = new();
 
 	/// <summary>
+	/// Whether a view of this world has had a baked or a clustered light with a shadow map. From then on that light loop keeps
+	/// its shadow filtering (its <c>No...Shadows</c> constant stays 0) for the world, so lights entering and leaving views
+	/// don't respecialize every resident plan.
+	/// </summary>
+	internal bool BakedLightShadowsSeen, ClusteredLightShadowsSeen;
+
+	/// <summary>
 	/// Optional 3D skybox; null uses this world's 2D sky.
 	/// </summary>
 	public Skybox3D Skybox3D { get; set; }
