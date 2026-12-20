@@ -75,7 +75,7 @@ public sealed partial class PostProcessManager : GameObjectSystem<PostProcessMan
 
 		var root = Scene.CreateObject();
 		root.Name = "Local Post Processing";
-		root.Flags |= GameObjectFlags.NotNetworked | GameObjectFlags.NotSaved | GameObjectFlags.Hidden;
+		root.Flags |= GameObjectFlags.NotNetworked | GameObjectFlags.NotSaved | GameObjectFlags.Hidden | GameObjectFlags.DontDestroyOnLoad;
 		_volume = root.AddComponent<PostProcessVolume>();
 		_volume.SceneVolume = new Sandbox.Volumes.SceneVolume { Type = Sandbox.Volumes.SceneVolume.VolumeTypes.Infinite };
 		_volume.Priority = int.MaxValue;
