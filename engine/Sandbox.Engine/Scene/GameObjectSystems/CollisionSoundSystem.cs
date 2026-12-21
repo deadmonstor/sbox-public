@@ -12,6 +12,7 @@ public sealed partial class CollisionSoundSystem : GameObjectSystem<CollisionSou
 	record struct PendingSound( Surface Surface, Vector3 Position, float Speed, bool Networked );
 
 	private readonly List<PendingSound> Pending = [];
+	private readonly List<PendingSound> Received = [];
 
 	public CollisionSoundSystem( Scene scene ) : base( scene )
 	{
@@ -51,37 +52,43 @@ public sealed partial class CollisionSoundSystem : GameObjectSystem<CollisionSou
 		if ( !shape.IsValid() ) return;
 		if ( !shape.Body.IsValid() ) return;
 		if ( !shape.Body.EnableCollisionSounds ) return;
-		if ( speed < 100.0f ) return;
-		if ( surface is null ) return;
+
+		Enqueue( Pending, new PendingSound( surface, position, speed, networked ) );
+	}
+
+	static void Enqueue( List<PendingSound> queue, in PendingSound sound )
+	{
+		if ( sound.Speed < 100.0f ) return;
+		if ( sound.Surface is null ) return;
 
 		// If we have more than 4, remove any that are slower/less significant
-		if ( Pending.Count > 4 && RemoveSlowerThan( speed ) == 0 )
+		if ( queue.Count > 4 && RemoveSlowerThan( queue, sound.Speed ) == 0 )
 			return;
 
 		// check for redundancies
-		for ( int i = 0; i < Pending.Count; i++ )
+		for ( int i = 0; i < queue.Count; i++ )
 		{
-			if ( Pending[i].Surface.Index != surface.Index ) continue;
-			if ( Pending[i].Speed >= speed ) return;
+			if ( queue[i].Surface.Index != sound.Surface.Index ) continue;
+			if ( queue[i].Speed >= sound.Speed ) return;
 
-			Pending[i] = new PendingSound( surface, position, speed, networked );
+			queue[i] = sound;
 			return;
 		}
 
-		Pending.Add( new PendingSound( surface, position, speed, networked ) );
+		queue.Add( sound );
 	}
 
-	int RemoveSlowerThan( float speed )
+	static int RemoveSlowerThan( List<PendingSound> queue, float speed )
 	{
 		var kept = 0;
-		for ( int i = 0; i < Pending.Count; i++ )
+		for ( int i = 0; i < queue.Count; i++ )
 		{
-			if ( Pending[i].Speed < speed ) continue;
-			Pending[kept++] = Pending[i];
+			if ( queue[i].Speed < speed ) continue;
+			queue[kept++] = queue[i];
 		}
 
-		var removed = Pending.Count - kept;
-		Pending.RemoveRange( kept, removed );
+		var removed = queue.Count - kept;
+		queue.RemoveRange( kept, removed );
 		return removed;
 	}
 
@@ -121,22 +128,39 @@ public sealed partial class CollisionSoundSystem : GameObjectSystem<CollisionSou
 		}
 
 		Pending.Clear();
+
+		foreach ( var received in Received )
+		{
+			received.Surface.PlayCollisionSound( received.Position, received.Speed );
+		}
+
+		Received.Clear();
+	}
+
+	void OnCollisionSoundRpc( Surface surface, in Vector3 position, float speed )
+	{
+		if ( Rpc.Caller == Connection.Local || Rpc.Caller.IsHost )
+		{
+			surface?.PlayCollisionSound( position, speed );
+			return;
+		}
+
+		if ( !position.IsFinite || !float.IsFinite( speed ) ) return;
+
+		Enqueue( Received, new PendingSound( surface, position, MathF.Min( speed, 1000.0f ), false ) );
 	}
 
 	// Keep the original method and signature for protocol 1132 peers without surface hashes.
 	[Rpc.Broadcast( NetFlags.Unreliable )]
 	private void PlayCollisionSound( ushort index, Vector3 pos, float speed )
 	{
-		Surface.FindByIndex( index )?.PlayCollisionSound( pos, speed );
+		OnCollisionSoundRpc( Surface.FindByIndex( index ), pos, speed );
 	}
 
 	[Rpc.Broadcast( NetFlags.Unreliable )]
 	private void PlayCollisionSound( uint surfaceHash, Vector3 pos, float speed )
 	{
-		var surface = Surface.FindByNameHash( surfaceHash );
-		if ( surface == null ) return;
-
-		surface.PlayCollisionSound( pos, speed );
+		OnCollisionSoundRpc( Surface.FindByNameHash( surfaceHash ), pos, speed );
 	}
 
 	public override void Dispose()
