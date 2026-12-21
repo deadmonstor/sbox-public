@@ -369,6 +369,30 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 		=> Reload( compiled, file, RulesFor( compiled, file.Shader ), loadTexture );
 
 	internal void Reload( CompiledShader compiled, MaterialFile file, FeatureRules rules, Func<string, GpuTexture> loadTexture )
+		=> Reload( compiled, file, rules, ( _, texture ) => loadTexture( texture ) );
+
+	/// <summary>
+	/// Its surface compiled with another layout (a field added, removed or retyped): reads its file into the new one, then
+	/// puts back what each field the edit kept held, which code may have set. Call between frames.
+	/// </summary>
+	internal void Follow( CompiledShader compiled )
+	{
+		var held = layout.Fields.Select( f => (Field: f, Texture: f.IsTexture ? GetTexture( f.Offset ) : null,
+			Words: f.IsTexture ? [] : Enumerable.Range( 0, f.Components ).Select( i => GetInt( f.Offset + i * 4 ) ).ToArray()) ).ToList();
+
+		Reload( compiled, File, RulesFor( compiled, File.Shader ), textureLoader );
+
+		foreach ( var (old, texture, words) in held )
+		{
+			if ( layout.Fields.FirstOrDefault( f => f.Name == old.Name && f.Kind == old.Kind && f.Components == old.Components ) is not { } field ) continue;
+			if ( texture is not null ) SetTexture( field.Offset, texture, field.Srgb );
+			for ( int i = 0; i < words.Length; i++ ) SetInt( field.Offset + i * 4, words[i] );
+		}
+
+		if ( unsetFill is not null ) FillUnsetTextures( unsetFill );
+	}
+
+	void Reload( CompiledShader compiled, MaterialFile file, FeatureRules rules, Func<string, string, GpuTexture> loadTexture )
 	{
 		metadata = compiled.Metadata;
 		var described = Described( compiled.Material );
@@ -379,10 +403,10 @@ internal sealed class ConvertedMaterial : SurfaceMaterial
 		}
 		File = file;
 		this.rules = rules;
-		textureLoader = ( _, texture ) => loadTexture( texture );
+		textureLoader = loadTexture;
 		Volatile.Write( ref moduleAttributes, null );
 		InvalidateVertexAnimation();
-		Apply( file, ( _, texture ) => loadTexture( texture ), reload: true );
+		Apply( file, loadTexture, reload: true );
 		if ( featuresSet is { } features ) SetFeatures( features );
 	}
 

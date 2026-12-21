@@ -864,6 +864,13 @@ public sealed partial class SurfaceShaders : IDisposable
 		if ( program is null ) return known is { Released: false } && ReferenceEquals( known.Device, device ) && IsCompiling( material.Shader ) ? known : null;
 		if ( program.LayoutHash != material.LayoutHash || program.Compiled.Material.Size != material.RecordSize )
 		{
+			// A material file takes the new layout at the next frame's start (BeginFrame); a generated class can't
+			if ( material is ConvertedMaterial converted )
+			{
+				lock ( following ) following.Add( converted );
+				return null;
+			}
+
 			var type = material.GetType();
 			bool report;
 			lock ( program.Mismatched ) report = program.Mismatched.Add( type );
@@ -874,6 +881,26 @@ public sealed partial class SurfaceShaders : IDisposable
 		material.Program = program;
 		program.UnusedSinceClose = false;
 		return program;
+	}
+
+	// Material files drawn since their surface compiled with another layout
+	readonly HashSet<ConvertedMaterial> following = new( ReferenceEqualityComparer.Instance );
+
+	void Follow()
+	{
+		lock ( following )
+		{
+			foreach ( var material in following )
+			{
+				SurfaceProgram program;
+				lock ( programs ) programs.TryGetValue( Key( material.Shader ), out program );
+
+				// Compiling again meanwhile: its next draw asks again
+				if ( program is not null ) material.Follow( program.Compiled );
+			}
+
+			following.Clear();
+		}
 	}
 
 	/// <summary>
@@ -1061,6 +1088,7 @@ public sealed partial class SurfaceShaders : IDisposable
 	/// </summary>
 	internal void BeginFrame()
 	{
+		Follow();
 		List<SurfaceProgram> going = null;
 		lock ( programs )
 		{
