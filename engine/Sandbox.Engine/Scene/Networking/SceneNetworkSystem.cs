@@ -1471,6 +1471,12 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 
 		if ( !gameObject.IsValid() )
 		{
+			if ( !GameObject.FitsNetworkDepth( parentObject, null ) )
+			{
+				Log.Warning( $"Ignoring ObjectRefreshDescendantMsg from {source}: the hierarchy would be deeper than {GameObject.MaxNetworkDepth}" );
+				return;
+			}
+
 			gameObject = new GameObject( parentObject, false );
 		}
 		else if ( gameObject != parentObject )
@@ -1667,6 +1673,12 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 					continue;
 				}
 
+				if ( !GameObject.CanParentFromNetwork( source, scene.Directory.FindByGuid( msg.Parent ) ) )
+				{
+					Log.Warning( $"Ignoring batched ObjectCreateMsg for {msg.Guid} from {source}: it can't parent to {msg.Parent}." );
+					continue;
+				}
+
 				// Fold this object's blobs into the shared scope.
 				blobs.Load( msg.BlobData );
 
@@ -1704,6 +1716,12 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 		if ( scene.Directory.FindByGuid( message.Guid ).IsValid() )
 		{
 			Log.Warning( $"Ignoring ObjectCreateMsg for {message.Guid} from {source}: an object with that id already exists." );
+			return;
+		}
+
+		if ( !GameObject.CanParentFromNetwork( source, scene.Directory.FindByGuid( message.Parent ) ) )
+		{
+			Log.Warning( $"Ignoring ObjectCreateMsg for {message.Guid} from {source}: it can't parent to {message.Parent}." );
 			return;
 		}
 

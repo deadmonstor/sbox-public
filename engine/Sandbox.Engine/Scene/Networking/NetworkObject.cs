@@ -12,6 +12,7 @@ internal sealed partial class NetworkObject : IValid, IDeltaSnapshot, INetworkWa
 
 	Guid IDeltaSnapshot.Id => Id;
 	uint IDeltaSnapshot.DirtyRevision => DirtyRevision;
+	bool IDeltaSnapshot.AcceptsSnapshotFrom( Connection source ) => source.IsHost || HasControl( source );
 
 	/// <summary>
 	/// The unique <see cref="Guid"/> of the underlying <see cref="GameObject"/>.
@@ -971,7 +972,10 @@ internal sealed partial class NetworkObject : IValid, IDeltaSnapshot, INetworkWa
 				GameObject.PreserveFromHostSyncMembers( jsonObj );
 			}
 
-			GameObject.SetParentFromNetwork( scene.Directory.FindByGuid( message.Parent ) );
+			var parent = scene.Directory.FindByGuid( message.Parent );
+			if ( GameObject.CanParentFromNetwork( source, parent ) )
+				GameObject.SetParentFromNetwork( parent );
+
 			GameObject.NetworkRefresh( jsonObj, source.IsHost );
 		}
 

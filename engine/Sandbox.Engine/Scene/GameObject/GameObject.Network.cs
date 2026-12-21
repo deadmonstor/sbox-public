@@ -398,12 +398,8 @@ public partial class GameObject
 		if ( !parentObject.IsValid() )
 			parentObject = Scene;
 
-		if ( parentObject._net is not null )
-		{
-			// Does the caller own the parent object too?
-			if ( !caller.IsHost && !parentObject._net.HasControl( caller ) )
-				return;
-		}
+		if ( !CanParentFromNetwork( caller, parentObject ) )
+			return;
 
 		SetParentFromNetwork( parentObject, keepWorldPosition );
 	}

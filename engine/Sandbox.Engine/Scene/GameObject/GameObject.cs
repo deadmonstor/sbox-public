@@ -486,6 +486,12 @@ public partial class GameObject : IJsonConvert, IComponentLister, BytePack.ISeri
 		if ( _parent == value )
 			return;
 
+		if ( value != Scene && !FitsNetworkDepth( value, this ) )
+		{
+			Log.Warning( $"Not parenting {this} to {value} from the network: the hierarchy would be deeper than {MaxNetworkDepth}" );
+			return;
+		}
+
 		if ( keepWorldPosition )
 		{
 			var oldTransform = WorldTransform;
@@ -496,6 +502,41 @@ public partial class GameObject : IJsonConvert, IComponentLister, BytePack.ISeri
 		{
 			SetParentInternal( value ?? Scene );
 		}
+	}
+
+	internal const int MaxNetworkDepth = 256;
+
+	internal static bool FitsNetworkDepth( GameObject parent, GameObject child )
+	{
+		var room = MaxNetworkDepth;
+		for ( var go = parent; go is not null && go is not Sandbox.Scene; go = go.Parent )
+		{
+			if ( --room <= 0 )
+				return false;
+		}
+
+		return child is null || child.HierarchyHeight( room ) <= room;
+	}
+
+	int HierarchyHeight( int limit )
+	{
+		if ( limit <= 1 )
+			return Children.Count == 0 ? 1 : 2;
+
+		var height = 1;
+		foreach ( var child in Children )
+		{
+			height = Math.Max( height, child.HierarchyHeight( limit - 1 ) + 1 );
+			if ( height > limit )
+				break;
+		}
+
+		return height;
+	}
+
+	internal static bool CanParentFromNetwork( Connection source, GameObject parent )
+	{
+		return source is null || source.IsHost || parent?._net is null || parent._net.HasControl( source );
 	}
 
 	IEnumerable<GameObject> GetSiblings()
