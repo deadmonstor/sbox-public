@@ -18,6 +18,16 @@ public abstract partial class Connection
 	uint _chunkExpectedIndex;
 	RealTimeSince _chunkStarted;
 
+	const int MaxUnadmittedByteSize = 4 * 1024 * 1024;
+	const double ReceiveBudgetPerSecond = 32 * 1024 * 1024;
+
+	double _receiveBudget = MaxDecompressedByteSize;
+	RealTimeSince _receiveBudgetRefilled;
+	RealTimeSince _malformedLogged = 60;
+	int _malformedUnlogged;
+
+	bool IsUnadmitted => System?.IsHost == true && !IsHost && State < ChannelState.Welcome;
+
 	/// <summary>
 	/// Entry point for all incoming transport packets. Handles chunk reassembly transparently;
 	/// fully assembled (or non-chunked) payloads are decoded and dispatched to <paramref name="handler"/>.
@@ -42,8 +52,39 @@ public abstract partial class Connection
 		{
 			// Drop the bad packet and keep draining. A throw here would abort the whole drain loop and
 			// back up the incoming channel, starving every client until the server restarts.
-			Log.Warning( e, $"Dropping malformed packet ({rawPacket.Length}b) from {this}" );
+			if ( _malformedLogged < 5 )
+			{
+				_malformedUnlogged++;
+				return;
+			}
+
+			var unlogged = _malformedUnlogged > 0 ? $", and {_malformedUnlogged} more since the last" : "";
+			Log.Warning( e, $"Dropping malformed packet ({rawPacket.Length}b) from {this}{unlogged}" );
+			_malformedLogged = 0;
+			_malformedUnlogged = 0;
 		}
+	}
+
+	void SpendReceiveBudget( int bytes )
+	{
+		if ( IsUnadmitted && bytes > MaxUnadmittedByteSize )
+			throw new InvalidDataException( $"{bytes}b before being let in" );
+
+		if ( IsHost )
+			return;
+
+		_receiveBudget = Math.Min( MaxDecompressedByteSize, _receiveBudget + _receiveBudgetRefilled * ReceiveBudgetPerSecond );
+		_receiveBudgetRefilled = 0;
+
+		if ( bytes > _receiveBudget )
+		{
+			if ( System?.IsHost == true )
+				Close( (int)SteamApi.NetConnectionEnd.App_Generic, "Sent more data than allowed" );
+
+			throw new InvalidDataException( $"{bytes}b is over the receive budget" );
+		}
+
+		_receiveBudget -= bytes;
 	}
 
 	private void AssembleChunk( ReadOnlySpan<byte> rawPacket, NetworkSystem.MessageHandler handler )
@@ -73,12 +114,12 @@ public abstract partial class Connection
 		if ( total <= 1 ) throw new InvalidDataException( "Chunk total must be > 1" );
 		if ( total > MaxChunks ) throw new InvalidDataException( $"Chunk total {total} exceeds {MaxChunks} limit" );
 
+		var limit = (int)total * MaxChunkSize;
+		if ( IsUnadmitted && limit > MaxUnadmittedByteSize )
+			throw new InvalidDataException( $"Chunk total {total} from {this} before being let in" );
+
 		if ( index == 0 )
 		{
-			// Grow the owned buffer to fit this message if needed.
-			var required = (int)total * MaxChunkSize;
-			if ( _chunkBuffer == null || _chunkBuffer.Length < required )
-				_chunkBuffer = GC.AllocateUninitializedArray<byte>( required );
 			_chunkBufferLength = 0;
 			_chunkExpectedIndex = 0;
 			_chunkStarted = 0;
@@ -101,9 +142,10 @@ public abstract partial class Connection
 		if ( chunkData.Length > MaxChunkSize )
 			throw new InvalidDataException( $"Chunk payload {chunkData.Length}b exceeds MaxChunkSize ({MaxChunkSize}b) from {this}" );
 
-		if ( _chunkBufferLength + chunkData.Length > _chunkBuffer.Length )
-			throw new InvalidDataException( $"Chunk overflows reassembly buffer ({_chunkBufferLength} + {chunkData.Length} > {_chunkBuffer.Length}) from {this}" );
+		if ( _chunkBufferLength + chunkData.Length > limit )
+			throw new InvalidDataException( $"Chunk overflows reassembly buffer ({_chunkBufferLength} + {chunkData.Length} > {limit}) from {this}" );
 
+		GrowChunkBuffer( _chunkBufferLength + chunkData.Length, limit );
 		chunkData.CopyTo( _chunkBuffer.AsSpan( _chunkBufferLength ) );
 		_chunkBufferLength += chunkData.Length;
 
@@ -125,6 +167,17 @@ public abstract partial class Connection
 		DeliverDecoded( _chunkBuffer.AsSpan( 0, assembledLength ), handler );
 	}
 
+	void GrowChunkBuffer( int required, int limit )
+	{
+		if ( _chunkBuffer is not null && _chunkBuffer.Length >= required )
+			return;
+
+		var size = Math.Clamp( (_chunkBuffer?.Length ?? 0) * 2, required, limit );
+		var grown = GC.AllocateUninitializedArray<byte>( size );
+		_chunkBuffer?.AsSpan( 0, _chunkBufferLength ).CopyTo( grown );
+		_chunkBuffer = grown;
+	}
+
 	// The RPC being received, for its handler to count by method. Main thread, like dispatch
 	static (int Wire, int Decoded) _receivedRpc;
 
@@ -140,6 +193,8 @@ public abstract partial class Connection
 
 	private void DeliverDecoded( ReadOnlySpan<byte> encoded, NetworkSystem.MessageHandler handler )
 	{
+		SpendReceiveBudget( DecodedLength( encoded ) );
+
 		var payload = Decode( encoded, JoinBaseline );
 
 		// Compressed size by message. An RPC's is counted by method as it's handled, see TakeReceivedRpc

@@ -167,6 +167,17 @@ public abstract partial class Connection
 		}
 	}
 
+	static int DecodedLength( ReadOnlySpan<byte> data )
+	{
+		if ( data.Length < 1 )
+			return 0;
+
+		if ( data[0] is FlagCompressed or FlagZstd && data.Length >= CompressedHeader )
+			return Math.Max( 0, BinaryPrimitives.ReadInt32LittleEndian( data.Slice( 1, sizeof( int ) ) ) );
+
+		return data.Length - 1;
+	}
+
 	internal static void Decompress( ReadOnlySpan<byte> packet, Span<byte> destination, SnapshotBaseline baseline = null )
 	{
 		int written;
