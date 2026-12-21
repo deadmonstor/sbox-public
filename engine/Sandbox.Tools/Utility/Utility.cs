@@ -995,21 +995,14 @@ public static partial class EditorUtility
 		ShaderUpgrade.WarnIfLegacy( path, localPath );
 		var result = await ShaderCompile.Compile( path, localPath, options, token );
 
-		// A Slang .shader compiles with the project's Slang, into its SLGC .shader_c: never handed over as vfx's
-		if ( result.Slang )
-		{
-			GameSlangShaders.Changed( localPath );
-			return result;
-		}
+		// A device of its own (Borealis.Vulkan) keeps what it loaded until it's given the new file. One found up to date too:
+		// a save during its compile cancels that one after it wrote the file
+		if ( result.Success && RenderBackend.TakesCompiledShaders && (result.CompiledShader ?? (File.Exists( path + "_c" ) ? await File.ReadAllBytesAsync( path + "_c", token ) : null)) is { } compiled )
+			RenderBackend.ShaderCompiledEverywhere( localPath, compiled );
 
-		if ( result.Success )
-		{
-			// A device of its own (Borealis.Vulkan) keeps what it loaded until it's given the new file
-			if ( RenderBackend.TakesCompiledShaders && (result.CompiledShader ?? (File.Exists( path + "_c" ) ? await File.ReadAllBytesAsync( path + "_c", token ) : null)) is { } compiled )
-				RenderBackend.ShaderCompiledEverywhere( localPath, compiled );
-
-			ConsoleSystem.Run( $"mat_reloadshaders {localPath}" );
-		}
+		// A Slang .shader compiles with the project's Slang, into its SLGC .shader_c, which native's mat_reloadshaders can't read
+		if ( result.Slang ) GameSlangShaders.Changed( localPath );
+		else if ( result.Success ) ConsoleSystem.Run( $"mat_reloadshaders {localPath}" );
 
 		return result;
 	}

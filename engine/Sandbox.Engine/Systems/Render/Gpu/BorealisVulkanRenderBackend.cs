@@ -2657,6 +2657,7 @@ internal sealed partial class BorealisVulkanRenderBackend : RenderBackend, IDisp
 	/// <summary>
 	/// A shader compiled while running isn't under this device's content (the engine links it into GAME, or keeps an
 	/// anonymous one in memory): take its bytes by the name its materials give, and forget what materials resolved to before.
+	/// A Slang compile is read again from its file, which the bytes are of.
 	/// </summary>
 	public override void ShaderCompiled( string path, byte[] compiled )
 	{
@@ -2669,13 +2670,13 @@ internal sealed partial class BorealisVulkanRenderBackend : RenderBackend, IDisp
 		FromMain();
 		try
 		{
-			if ( services.Shaders.Add( path, compiled ) )
-			{
-				// What other paths had stays known, so their own replacements still move their materials
-				var file = ShaderPath( path );
-				shaders.Clear( named => string.Equals( ShaderPath( named ), file, StringComparison.OrdinalIgnoreCase ) );
-				services.ReloadMaterialsOfShader( path );
-			}
+			if ( Borealis.Slang.ShaderFormat.IsSlangCompiled( compiled ) ) services.Shaders.FileWritten( path );
+			else if ( !services.Shaders.Add( path, compiled ) ) return;
+
+			// What other paths had stays known, so their own replacements still move their materials
+			var file = ShaderPath( path );
+			shaders.Clear( named => string.Equals( ShaderPath( named ), file, StringComparison.OrdinalIgnoreCase ) );
+			services.ReloadMaterialsOfShader( path );
 		}
 		catch ( Exception e ) when ( e is System.IO.InvalidDataException or System.IO.IOException )
 		{

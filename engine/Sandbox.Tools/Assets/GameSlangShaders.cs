@@ -163,10 +163,17 @@ internal static class GameSlangShaders
 	}
 
 	/// <summary>
-	/// A shader's result goes in the compile status with those the editor compiles, with what its compile logged.
+	/// A shader's result goes in the compile status with those the editor compiles, with what its compile logged, and its
+	/// compile to the devices, whose materials keep the shader they loaded until they're given the new one.
 	/// </summary>
 	static void Finished( string path, OfflineResult result, IReadOnlyList<string> log )
 	{
+		if ( result == OfflineResult.Compiled && RenderBackend.TakesCompiledShaders
+			&& Folders().FirstOrDefault( f => path.StartsWith( f + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase ) ) is { } folder )
+		{
+			RenderBackend.ShaderCompiledEverywhere( Path.GetRelativePath( folder, path ).Replace( '\\', '/' ), File.ReadAllBytes( SlangOutput.PathOf( path ) ) );
+		}
+
 		MainThread.Queue( () => ShaderCompiles.Finished( path, result != OfflineResult.Failed, log ) );
 	}
 
