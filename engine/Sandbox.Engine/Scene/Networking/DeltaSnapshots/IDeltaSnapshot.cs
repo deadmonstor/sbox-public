@@ -35,6 +35,8 @@ internal interface IDeltaSnapshot
 	/// <returns></returns>
 	bool OnSnapshot( Connection source, DeltaSnapshot snapshot );
 
+	bool AcceptsSnapshotFrom( Connection source );
+
 	/// <summary>
 	/// Update the transmit state for the target <see cref="Connection">connections</see>. This method
 	/// should return true if we should transmit to ANY of these connections.

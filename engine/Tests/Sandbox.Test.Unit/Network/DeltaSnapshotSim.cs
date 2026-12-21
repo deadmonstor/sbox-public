@@ -41,6 +41,8 @@ internal sealed class SimObject : IDeltaSnapshot
 		_written = new byte[slots.Length][];
 	}
 
+	public bool AcceptsSnapshotFrom( Connection source ) => true;
+
 	public bool OnSnapshot( Connection source, DeltaSnapshot snapshot )
 	{
 		if ( Rejecting )

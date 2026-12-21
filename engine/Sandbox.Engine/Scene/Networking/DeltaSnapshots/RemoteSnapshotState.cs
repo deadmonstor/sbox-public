@@ -7,10 +7,14 @@ namespace Sandbox.Network;
 internal class RemoteSnapshotState
 {
 	// One of these exists per (connection, object) and objects have few slots, so a flat array searched by key
-	// beats a dictionary.
+	// beats a dictionary until there are more than IndexedFrom.
 	private int[] _keys = [];
 	private uint[] _snapshotIds = [];
 	private int _count;
+	private Dictionary<int, int> _index;
+
+	const int IndexedFrom = 32;
+	public const int MaxSlots = 1 << 16;
 
 	public Guid ObjectId { get; init; }
 
@@ -26,10 +30,13 @@ internal class RemoteSnapshotState
 	/// </summary>
 	public bool Accept( int slot, uint snapshotId )
 	{
-		var index = _keys.AsSpan( 0, _count ).IndexOf( slot );
+		var index = IndexOf( slot );
 
 		if ( index < 0 )
 		{
+			if ( _count == MaxSlots )
+				return false;
+
 			if ( _count == _keys.Length )
 			{
 				var size = Math.Max( 4, _count * 2 );
@@ -39,6 +46,11 @@ internal class RemoteSnapshotState
 
 			index = _count++;
 			_keys[index] = slot;
+
+			if ( _index is not null )
+				_index[slot] = index;
+			else if ( _count > IndexedFrom )
+				BuildIndex();
 		}
 		else if ( !IsNewer( snapshotId, _snapshotIds[index] ) )
 		{
@@ -54,12 +66,34 @@ internal class RemoteSnapshotState
 	/// </summary>
 	public void Remove( int slot )
 	{
-		var index = _keys.AsSpan( 0, _count ).IndexOf( slot );
+		var index = IndexOf( slot );
 		if ( index < 0 )
 			return;
 
 		_count--;
 		_keys[index] = _keys[_count];
 		_snapshotIds[index] = _snapshotIds[_count];
+
+		if ( _index is null )
+			return;
+
+		_index.Remove( slot );
+		if ( index < _count )
+			_index[_keys[index]] = index;
+	}
+
+	int IndexOf( int slot )
+	{
+		if ( _index is null )
+			return _keys.AsSpan( 0, _count ).IndexOf( slot );
+
+		return _index.TryGetValue( slot, out var index ) ? index : -1;
+	}
+
+	void BuildIndex()
+	{
+		_index = new Dictionary<int, int>( _count * 2 );
+		for ( var i = 0; i < _count; i++ )
+			_index[_keys[i]] = i;
 	}
 }
