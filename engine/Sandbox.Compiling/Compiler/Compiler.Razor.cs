@@ -23,6 +23,7 @@ partial class Compiler
 						.DistinctBy( x => x.FilePath )
 						.ToDictionary( x => x.FilePath, x => x ) : null;
 
+		var parseOptions = archive.Configuration.GetParseOptions();
 		var trees = new ConcurrentBag<SyntaxTree>();
 		var diagnostics = new ConcurrentBag<Diagnostic>();
 
@@ -63,7 +64,7 @@ partial class Compiler
 					}
 					else
 					{
-						tree = CSharpSyntaxTree.ParseText( sourceText, path: filePath );
+						tree = CSharpSyntaxTree.ParseText( sourceText, parseOptions, filePath );
 					}
 				}
 

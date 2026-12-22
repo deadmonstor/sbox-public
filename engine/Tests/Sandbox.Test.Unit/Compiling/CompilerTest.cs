@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.IO;
 
 namespace CompilingTests;
@@ -334,5 +335,55 @@ public partial class CompilerTest
 		{
 			Directory.Delete( codePath, true );
 		}
+	}
+
+	/// <summary>
+	/// Razor code sees the same preprocessor symbols as .cs files, including after an incremental edit.
+	/// </summary>
+	[TestMethod]
+	[DataRow( Compiler.ReleaseMode.Debug, 11 )]
+	[DataRow( Compiler.ReleaseMode.Release, 10 )]
+	public async Task RazorUsesPreprocessorSymbols( Compiler.ReleaseMode mode, int expected )
+	{
+		using var compiler = new InMemoryCompiler( "razorsymbols" );
+		compiler.Config = compiler.Config with { ReleaseMode = mode, DefineConstants = "CUSTOM" };
+
+		compiler.WriteSources( new Dictionary<string, string>
+		{
+			["Probe.cs"] = """
+				public static class Probe
+				{
+					public static int Value;
+
+					[System.Diagnostics.Conditional( "DEBUG" )]
+					public static void AddDebug() => Value += 1;
+				}
+				""",
+			["SymbolPanel.razor"] = RazorSource( 0 )
+		} );
+		Assert.AreEqual( expected, Run( await compiler.BuildAsync() ) );
+
+		compiler.WriteSources( new Dictionary<string, string> { ["SymbolPanel.razor"] = RazorSource( 100 ) } );
+		Assert.AreEqual( expected + 100, Run( await compiler.BuildAsync() ) );
+
+		static string RazorSource( int start ) => $$"""
+			<root></root>
+
+			@code
+			{
+				public static int Run()
+				{
+					Probe.Value = {{start}};
+					Probe.AddDebug();
+			#if CUSTOM
+					Probe.Value += 10;
+			#endif
+					return Probe.Value;
+				}
+			}
+			""";
+
+		static int Run( InMemoryBuild build ) =>
+			(int)build.Assembly.GetTypes().Single( x => x.Name == "SymbolPanel" ).GetMethod( "Run" ).Invoke( null, null );
 	}
 }
