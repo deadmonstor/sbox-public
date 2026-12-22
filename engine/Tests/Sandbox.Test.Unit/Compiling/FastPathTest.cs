@@ -747,6 +747,27 @@ public partial class FastPathTest
 	}
 
 	/// <summary>
+	/// Adding a line above wrapped members only moves the line numbers after them.
+	/// </summary>
+	[TestMethod]
+	public async Task LineAddedAboveWrappedMembers()
+	{
+		using var compiler = new FastPathTestCompiler( "WrappedMembers.cs" );
+
+		var result = await compiler.BuildAsync( version: 1 );
+		var program = result.CreateProgram();
+
+		Assert.AreEqual( 0, TestProgram( program ) );
+
+		result = await compiler.BuildAsync( version: 2 );
+
+		Assert.IsTrue( result.ILHotloadSupported );
+		Assert.AreEqual( 1, result.ChangedMethods.Length );
+
+		Assert.AreEqual( 1, TestProgram( program ) );
+	}
+
+	/// <summary>
 	/// Commenting out a line shouldn't count as a trivial change.
 	/// </summary>
 	[TestMethod]

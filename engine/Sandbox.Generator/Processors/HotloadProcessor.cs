@@ -296,6 +296,12 @@ public static partial class HotloadProcessor
 
 			newSpanStartOffset += (change.NewText?.Length ?? 0) - change.Span.Length;
 
+			if ( IsLineDirectiveChange( oldRoot, change.Span ) && IsLineDirectiveChange( newRoot, newSpan ) )
+			{
+				// Code before this gained or lost a line
+				continue;
+			}
+
 			var oldNode = oldRoot.FindNode( change.Span, getInnermostNodeForTie: true );
 			var newNode = newRoot.FindNode( newSpan, getInnermostNodeForTie: true );
 
@@ -366,6 +372,17 @@ public static partial class HotloadProcessor
 	private static bool IsTrivialChange( SyntaxNode changedNode, TextSpan changedSpan )
 	{
 		return !changedNode.Span.OverlapsWith( changedSpan );
+	}
+
+	/// <summary>
+	/// Is there nothing in <paramref name="changedSpan"/> but <c>#line</c> directives and whitespace?
+	/// </summary>
+	private static bool IsLineDirectiveChange( SyntaxNode root, TextSpan changedSpan )
+	{
+		return root.DescendantTokens( changedSpan ).All( x => !x.Span.IntersectsWith( changedSpan ) )
+			&& root.DescendantTrivia( changedSpan )
+				.Where( x => x.FullSpan.IntersectsWith( changedSpan ) )
+				.All( x => x.Kind() is SyntaxKind.LineDirectiveTrivia or SyntaxKind.WhitespaceTrivia or SyntaxKind.EndOfLineTrivia );
 	}
 
 	private static bool IsSingleAttribute( AttributeListSyntax node, NameSyntax name )

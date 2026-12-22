@@ -82,10 +82,89 @@ public class GeneratedLineNumberTest
 		#endif
 		}
 		""", DisplayName = "Directive after attribute" )]
-	public async Task ExceptionHasSourceLine( string source )
+	[DataRow( """
+		using Sandbox;
+
+		public sealed class Probe : Component
+		{
+			[Sync] public int Synced { get; set; }
+
+			int Number;
+			static Probe Sng;
+
+			int Foo = Sng.Number; // throws
+		}
+		""", DisplayName = "Field after synced property" )]
+	[DataRow( """
+		using Sandbox;
+
+		public sealed class Probe : Component
+		{
+			int Number; static Probe Sng;
+
+			[Sync] public int Synced { get; set; } int Foo = Sng.Number; // throws
+		}
+		""", DisplayName = "Field on the same line as a synced property" )]
+	[DataRow( """
+		using Sandbox;
+
+		public sealed class Probe : Component
+		{
+			[Rpc.Broadcast]
+			public void Broadcast( int value )
+			{
+				Synced = value;
+			}
+
+			[Sync] public int Synced { get; set; }
+		#if !MISSING
+			int Number;
+		#endif
+			static Probe Sng;
+
+			public Probe()
+			{
+				if ( Sng.Number > 0 ) // throws
+					Broadcast( 1 );
+			}
+		}
+		""", DisplayName = "Constructor after RPC and synced property" )]
+	[DataRow( """
+		using Sandbox;
+
+		public sealed class Probe : Component
+		{
+			public sealed class Nested : Component
+			{
+				[Sync] public int Synced { get; set; }
+			}
+
+			int Number;
+			static Probe Sng;
+
+			int Foo = Sng.Number; // throws
+		}
+		""", DisplayName = "Field after nested class with synced property" )]
+	[DataRow( """
+		@using Sandbox
+		@inherits PanelComponent
+
+		<root>Hello</root>
+
+		@code
+		{
+			[Sync] public int Synced { get; set; }
+
+			int Number;
+			static Probe Sng;
+
+			int Foo = Sng.Number; // throws
+		}
+		""", "/Probe.razor", DisplayName = "Razor field after synced property" )]
+	public async Task ExceptionHasSourceLine( string source, string path = "/Probe.cs" )
 	{
 		var fileSystem = new MemoryFileSystem();
-		fileSystem.WriteAllText( "/Probe.cs", source );
+		fileSystem.WriteAllText( path, source );
 
 		using var group = new CompileGroup( "GeneratedLineNumber" );
 		var compiler = group.GetOrCreateCompiler( "generated-line-number" );
@@ -94,12 +173,14 @@ public class GeneratedLineNumberTest
 		await group.BuildAsync();
 		Assert.IsTrue( compiler.Output.Successful, group.BuildResult.BuildDiagnosticsString() );
 
-		var type = Assembly.Load( compiler.Output.AssemblyData ).GetType( "Probe" );
+		var type = Assembly.Load( compiler.Output.AssemblyData ).GetTypes().Single( x => x.Name == "Probe" );
 		var exception = Assert.ThrowsException<TargetInvocationException>( () => Activator.CreateInstance( type ) ).InnerException;
 
 		var expected = Array.FindIndex( source.Split( '\n' ), x => x.Contains( "// throws" ) ) + 1;
 		Assert.IsInstanceOfType<NullReferenceException>( exception );
 
-		Assert.AreEqual( expected, new StackTrace( exception, true ).GetFrame( 0 ).GetFileLineNumber() );
+		var frame = new StackTrace( exception, true ).GetFrame( 0 );
+		Assert.AreEqual( expected, frame.GetFileLineNumber() );
+		StringAssert.EndsWith( frame.GetFileName(), path.TrimStart( '/' ) );
 	}
 }

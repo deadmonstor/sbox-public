@@ -404,7 +404,7 @@ namespace Sandbox.Generator
 				{
 					var members = ClassModifiers.Select( x => SyntaxFactory.ParseMemberDeclaration( x ) ).ToArray();
 					node = node.AddMembers( members );
-					if ( IsScript ) node = ResumeScriptSource( node, _node );
+					node = IsScript ? ResumeScriptSource( node, _node ) : LinePreserve.ResumeAfter( node, _node, TreeInput, this );
 				}
 
 				if ( ClassBaseTypes.Count > 0 )
@@ -432,6 +432,7 @@ namespace Sandbox.Generator
 			if ( IsScript )
 				return node == beforeWrapper ? node : ResumeScriptSource( node, original );
 
+			if ( node != beforeWrapper ) node = LinePreserve.ResumeAfter( node, original, TreeInput, this );
 			node = LinePreserve.AddLineNumber( node, original, TreeInput, this );
 			return (T)ClassFileLocation.VisitNode( node, original, symbol, this, TreeInput );
 		}
