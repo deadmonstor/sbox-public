@@ -32,8 +32,15 @@ public sealed class CookieContainer
 	private BaseFileSystem FileSystem;
 	private bool NoExpiration;
 
-	// Saves are skipped until something changes
-	private bool Dirty;
+	// Other processes save the same file (the game and the editor share video.json), so a save only writes these keys.
+	// Nothing is saved until there are some.
+
+	/// <summary>Keys set or removed since the last save.</summary>
+	private readonly HashSet<string> Changed = new();
+
+	/// <summary>Keys whose expiry moved since the last save, but not their value.</summary>
+	private readonly HashSet<string> Refreshed = new();
+
 	private Action SaveFromTimerAction;
 
 	internal CookieContainer( string name, bool noexpire = false, BaseFileSystem fileSystem = null )
@@ -61,13 +68,17 @@ public sealed class CookieContainer
 	{
 		if ( CookieCache == null ) return;
 
+		// Without an expiry to move there's nothing to save
+		if ( NoExpiration && CookieCache.TryGetValue( key, out var current ) && current.Value == value )
+			return;
+
 		CookieCache[key] = new CookieItem
 		{
 			Value = value,
 			Timeout = NoExpiration ? -1 : DateTimeOffset.Now.AddDays( 30 ).ToUnixTimeSeconds(),
 			DeleteAt = 0
 		};
-		Dirty = true;
+		Changed.Add( key );
 	}
 
 	/// <summary>
@@ -171,7 +182,7 @@ public sealed class CookieContainer
 	public void Remove( string key )
 	{
 		if ( CookieCache.Remove( key ) )
-			Dirty = true;
+			Changed.Add( key );
 	}
 
 	void MarkUsed( string key )
@@ -189,7 +200,7 @@ public sealed class CookieContainer
 			item.Timeout = timeout;
 			item.DeleteAt = 0;
 			CookieCache[key] = item;
-			Dirty = true;
+			Refreshed.Add( key );
 		}
 	}
 
@@ -215,7 +226,7 @@ public sealed class CookieContainer
 				var item = kv.Value;
 				item.DeleteAt = DateTimeOffset.Now.AddDays( 1 ).ToUnixTimeSeconds();
 				CookieCache[kv.Key] = item;
-				Dirty = true;
+				Refreshed.Add( kv.Key );
 			}
 		}
 
@@ -225,9 +236,9 @@ public sealed class CookieContainer
 		foreach ( var key in expiredKeys )
 		{
 			CookieCache.Remove( key );
+			Changed.Add( key );
 		}
 
-		Dirty = true;
 		Log.Info( $"Clearing {expiredKeys.Count} expired Cookies" );
 	}
 
@@ -277,8 +288,16 @@ public sealed class CookieContainer
 			if ( CookieCache is not null )
 			{
 				Log.Warning( $"Restored {Name} cookies from backup {fn}!" );
-				Dirty = true;
-				Save();
+
+				// The save that left the backup didn't finish, so replace what it wrote instead of merging with it
+				try
+				{
+					Write( CookieCache );
+				}
+				catch ( System.IO.IOException e )
+				{
+					Log.Warning( e, "IO error when restoring cookies!" );
+				}
 			}
 		}
 
@@ -302,52 +321,98 @@ public sealed class CookieContainer
 		if ( CookieCache == null ) return;
 
 		ClearExpired();
-		if ( !Dirty ) return;
+		if ( Changed.Count == 0 && Refreshed.Count == 0 ) return;
 
-		var fnorig = $"{Name}.json";
-		var fnback = $"{Name}.json.backup";
-
-		// Before doing anything, copy the old file as backup
-		if ( FileSystem.FileExists( fnorig ) )
+		try
 		{
-			var data = FileSystem.ReadAllText( fnorig );
+			var data = FileSystem.ReadAllText( $"{Name}.json" );
+			var saved = Parse( data );
 
-			try
+			// Before doing anything, copy the old file as backup
+			if ( saved is not null )
 			{
-				FileSystem.WriteAllText( fnback, data );
+				try
+				{
+					FileSystem.WriteAllText( $"{Name}.json.backup", data );
+				}
+				catch ( System.IO.IOException e )
+				{
+					Log.Warning( $"Couldn't create cookie backup - {e.Message}" );
+				}
+
+				MergeInto( saved );
 			}
-			catch ( System.IO.IOException e )
-			{
-				Log.Warning( $"Couldn't create cookie backup - {e.Message}" );
-			}
+
+			// No readable file to merge with: write everything we have
+			Write( saved ?? CookieCache );
+
+			Changed.Clear();
+			Refreshed.Clear();
 		}
+		catch ( System.IO.IOException e )
+		{
+			Log.Warning( e, "IO error when saving cookies!" );
+		}
+	}
+
+	static Dictionary<string, CookieItem> Parse( string json )
+	{
+		if ( string.IsNullOrWhiteSpace( json ) ) return null;
+
+		try
+		{
+			return JsonSerializer.Deserialize<Dictionary<string, CookieItem>>( json, UIHost.JsonOptions() );
+		}
+		catch ( JsonException )
+		{
+			return null;
+		}
+	}
+
+	/// <summary>
+	/// Put our changes on top of what's in the file now, which another process may have saved since we loaded it.
+	/// </summary>
+	void MergeInto( Dictionary<string, CookieItem> saved )
+	{
+		foreach ( var key in Refreshed )
+		{
+			// Only the expiry is ours, the value may be newer than the one we loaded
+			if ( !saved.TryGetValue( key, out var item ) || !CookieCache.TryGetValue( key, out var ours ) ) continue;
+			if ( item.Timeout > ours.Timeout ) continue;
+
+			item.Timeout = ours.Timeout;
+			item.DeleteAt = ours.DeleteAt;
+			saved[key] = item;
+		}
+
+		foreach ( var key in Changed )
+		{
+			if ( CookieCache.TryGetValue( key, out var item ) ) saved[key] = item;
+			else saved.Remove( key );
+		}
+	}
+
+	/// <summary>
+	/// Replace the file, then delete the backup, which is only needed if this doesn't finish.
+	/// </summary>
+	void Write( Dictionary<string, CookieItem> cookies )
+	{
+		var fn = $"{Name}.json";
 
 		if ( Name.Contains( "/" ) )
 		{
 			FileSystem.CreateDirectory( System.IO.Path.GetDirectoryName( Name ) );
 		}
 
-		try
+		if ( cookies.Count == 0 )
 		{
-			if ( CookieCache.Count == 0 )
-			{
-				FileSystem.DeleteFile( fnorig );
-			}
-			else
-			{
-				FileSystem.WriteAllText( fnorig, JsonSerializer.Serialize( CookieCache, SaveOptions ) );
-			}
-
-			// that succeeded, so we can delete any backups
-			{
-				FileSystem.DeleteFile( fnback );
-			}
-
-			Dirty = false;
+			FileSystem.DeleteFile( fn );
 		}
-		catch ( System.IO.IOException e )
+		else
 		{
-			Log.Warning( e, "IO error when saving cookies!" );
+			FileSystem.WriteAllText( fn, JsonSerializer.Serialize( cookies, SaveOptions ) );
 		}
+
+		FileSystem.DeleteFile( $"{fn}.backup" );
 	}
 }
