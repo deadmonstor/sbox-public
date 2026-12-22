@@ -81,7 +81,7 @@ public class AmbientOcclusionTests : RenderGpuTest
 			var p = backend.CreateParameters();
 			int aoW = Math.Max( 1, width / scale ), aoH = Math.Max( 1, height / scale );
 
-			var depth = Make( aoW, aoH, TextureFormat.R16F, 5 );
+			var depth = Make( aoW, aoH, TextureFormat.R32F, 5 );
 			var ao0 = Make( aoW, aoH, TextureFormat.R16F );
 			var ao1 = Make( aoW, aoH, TextureFormat.R16F );
 			var normals = Make( aoW, aoH, TextureFormat.RGBA8888 );
@@ -148,6 +148,26 @@ public class AmbientOcclusionTests : RenderGpuTest
 	/// </summary>
 	float[] Render( int width, int height, int scale, float pitch, string name, out bool[] surface )
 	{
+		var view = new RenderView { Name = "AO test", FieldOfView = 90, ZNear = 4, ZFar = 8000, Viewport = new Rect( 0, 0, width, height ) };
+		view.Rotation = Rotation.From( pitch, 0, 0 );
+		view.Position = new Vector3( 0, 0, 64 );
+
+		var hits = new int[width * height];
+		var visibility = Render( view, width, height, scale, name, hits );
+
+		var middle = hits[height / 2 * width + width / 2];
+		surface = new bool[width * height];
+		for ( int i = 0; i < surface.Length; i++ ) surface[i] = middle != 0 && hits[i] == middle;
+
+		return visibility;
+	}
+
+	/// <summary>
+	/// The AO of the floor and the wall from <paramref name="view"/>, as a visibility per pixel (1 is none), and into
+	/// <paramref name="hits"/> which surface each pixel shows: 1 the floor, 2 the wall, 0 neither or too close to call.
+	/// </summary>
+	float[] Render( RenderView view, int width, int height, int scale, string name, int[] hits )
+	{
 		using var backend = new BackendDevice( Device );
 		var previousHost = RenderHost.Current;
 		RenderHost.Current = new BackendRenderHost( backend );
@@ -163,10 +183,6 @@ public class AmbientOcclusionTests : RenderGpuTest
 			world.Add( new MeshObject( ObjectAttributeTests.BoxMesh( backend, material ), new Transform( new Vector3( 0, 0, -2.5f ), Rotation.Identity, new Vector3( 40, 40, 0.05f ) ) ) );
 			world.Add( new MeshObject( ObjectAttributeTests.BoxMesh( backend, material ), new Transform( new Vector3( 402.5f, 0, 500 ), Rotation.Identity, new Vector3( 0.05f, 40, 10 ) ) ) );
 
-			var view = new RenderView { Name = "AO test", FieldOfView = 90, ZNear = 4, ZFar = 8000, Viewport = new Rect( 0, 0, width, height ) };
-			view.Rotation = Rotation.From( pitch, 0, 0 );
-			view.Position = new Vector3( 0, 0, 64 );
-
 			backend.BeginFrame();
 			RenderHost.Current.NextFrame();
 			system.Render( world, view, target, stages );
@@ -178,24 +194,22 @@ public class AmbientOcclusionTests : RenderGpuTest
 			var visibility = new float[width * height];
 			for ( int i = 0; i < visibility.Length; i++ ) visibility[i] = (float)BitConverter.ToHalf( halfs, i * 2 );
 
-			// Which surface each pixel's centre ray meets first: the floor (z 0) or the wall (x 400)
-			var tanX = MathF.Tan( 45f.DegreeToRadian() );
-			var tanY = tanX * height / width;
-			var hits = new int[width * height];
+			// Which surface each pixel's centre ray meets first: the floor (z 0) or the wall (x 400). The rays spread from
+			// the camera, or are parallel and start across the view when it's orthographic
+			var halfX = view.Orthographic ? view.OrthoSize.x / 2 : MathF.Tan( (view.FieldOfView / 2).DegreeToRadian() );
+			var halfY = view.Orthographic ? view.OrthoSize.y / 2 : halfX * height / width;
 			for ( int y = 0; y < height; y++ )
 			{
 				for ( int x = 0; x < width; x++ )
 				{
-					var ray = (view.Rotation.Forward + view.Rotation.Right * ((x + 0.5f) / width * 2 - 1) * tanX + view.Rotation.Up * (1 - (y + 0.5f) / height * 2) * tanY).Normal;
-					var toFloor = ray.z < -1e-4f ? -64 / ray.z : float.MaxValue;
-					var toWall = ray.x > 1e-4f ? 400 / ray.x : float.MaxValue;
-					hits[y * width + x] = toFloor < toWall - 1 ? 1 : toWall < toFloor - 1 && 64 + ray.z * toWall < 1000 ? 2 : 0;
+					var across = view.Rotation.Right * ((x + 0.5f) / width * 2 - 1) * halfX + view.Rotation.Up * (1 - (y + 0.5f) / height * 2) * halfY;
+					var from = view.Orthographic ? view.Position + across : view.Position;
+					var ray = view.Orthographic ? view.Rotation.Forward : (view.Rotation.Forward + across).Normal;
+					var toFloor = ray.z < -1e-4f ? -from.z / ray.z : float.MaxValue;
+					var toWall = ray.x > 1e-4f ? (400 - from.x) / ray.x : float.MaxValue;
+					hits[y * width + x] = toFloor < toWall - 1 ? 1 : toWall < toFloor - 1 && from.z + ray.z * toWall < 1000 ? 2 : 0;
 				}
 			}
-
-			var middle = hits[height / 2 * width + width / 2];
-			surface = new bool[width * height];
-			for ( int i = 0; i < surface.Length; i++ ) surface[i] = middle != 0 && hits[i] == middle;
 
 			var rgba = new byte[width * height * 4];
 			for ( int i = 0; i < visibility.Length; i++ )
@@ -303,4 +317,65 @@ public class AmbientOcclusionTests : RenderGpuTest
 	[DataRow( 2 )]
 	[DataRow( 3 )]
 	public void WallHasNoStepAtTheCentre( int scale ) => NoStepAtTheCentre( 320, 180, scale, 0 );
+
+	/// <summary>
+	/// The floor and the wall in an orthographic view 640 units wide, 45 degrees down at the crease between them, from
+	/// <paramref name="distance"/> back along the view.
+	/// </summary>
+	float[] RenderOrthographic( int scale, float distance, int[] hits )
+	{
+		var view = new RenderView { Name = "AO test", Orthographic = true, OrthoSize = new Vector2( 640, 360 ), ZNear = 4, ZFar = 8000, Viewport = new Rect( 0, 0, OrthoWidth, OrthoHeight ) };
+		view.Rotation = Rotation.From( 45, 0, 0 );
+		view.Position = new Vector3( 400, 0, 0 ) - view.Rotation.Forward * distance;
+		return Render( view, OrthoWidth, OrthoHeight, scale, $"ao-ortho-{scale}-{distance}", hits );
+	}
+
+	const int OrthoWidth = 640, OrthoHeight = 360;
+
+	/// <summary>
+	/// Orthographic views have linear depth and parallel rays: the open floor and wall aren't occluded, the crease between
+	/// them is, and the same all along it.
+	/// </summary>
+	[TestMethod]
+	[DataRow( 1 )]
+	[DataRow( 2 )]
+	[DataRow( 4 )]
+	public void OrthographicOccludesOnlyTheCrease( int scale )
+	{
+		var hits = new int[OrthoWidth * OrthoHeight];
+		var visibility = RenderOrthographic( scale, 1000, hits );
+
+		// Rows are the same distance from the crease all the way across, so compare the left, middle and right of each
+		float Mean( int y, int x0, int x1 ) => Enumerable.Range( x0, x1 - x0 ).Average( x => visibility[y * OrthoWidth + x] );
+
+		const int middle = OrthoHeight / 2;
+		Assert.AreEqual( 2, hits[20 * OrthoWidth + OrthoWidth / 2], "the wall is at the top" );
+		Assert.AreEqual( 1, hits[(OrthoHeight - 20) * OrthoWidth + OrthoWidth / 2], "the floor is at the bottom" );
+
+		foreach ( var y in new[] { 20, middle - 12, middle + 12, OrthoHeight - 20 } )
+		{
+			float left = Mean( y, 40, 200 ), centre = Mean( y, 240, 400 ), right = Mean( y, 440, 600 );
+			Console.WriteLine( $"scale {scale} row {y}: {left:F3} {centre:F3} {right:F3}" );
+			Assert.AreEqual( centre, left, 0.03f, $"row {y} is as occluded on the left as in the middle" );
+			Assert.AreEqual( centre, right, 0.03f, $"row {y} is as occluded on the right as in the middle" );
+
+			if ( Math.Abs( y - middle ) > 100 ) Assert.IsTrue( centre > 0.9f, $"row {y} is in the open, occluded to {centre:F3}" );
+			else Assert.IsTrue( centre < 0.75f, $"row {y} is by the crease, occluded to {centre:F3}" );
+		}
+	}
+
+	/// <summary>Moving an orthographic camera along its view changes nothing it sees, so nor does the occlusion.</summary>
+	[TestMethod]
+	[DataRow( 1 )]
+	[DataRow( 2 )]
+	public void OrthographicIsTheSameAtAnyDistance( int scale )
+	{
+		var hits = new int[OrthoWidth * OrthoHeight];
+		var near = RenderOrthographic( scale, 600, hits );
+		var far = RenderOrthographic( scale, 6000, hits );
+
+		var difference = near.Zip( far, ( a, b ) => MathF.Abs( a - b ) ).Average();
+		Console.WriteLine( $"scale {scale}: {difference:F4} apart on average" );
+		Assert.IsTrue( difference < 0.01f, $"the occlusion from 600 and from 6000 away differ by {difference:F4} on average" );
+	}
 }

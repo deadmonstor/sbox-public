@@ -155,8 +155,9 @@ public sealed partial class AmbientOcclusion : BasePostProcess<AmbientOcclusion>
 		bool reference = ReferenceSlices > 0;
 		int scale = reference ? 1 : UserResolution.Clamp( 1, 8 );
 
-		// All at AO resolution: view depth with MIPs, and visibility twice to ping-pong through the denoiser
-		RenderTargetHandle ViewDepthChainTexture = commands.GetRenderTarget( "ViewDepthChainTexture", ImageFormat.R16F, sizeFactor: scale, numMips: 5 );
+		// All at AO resolution: view depth with MIPs, and visibility twice to ping-pong through the denoiser. Half floats step
+		// by whole units of depth from 1024 on, and an orthographic view's pixels don't grow with distance to hide it
+		RenderTargetHandle ViewDepthChainTexture = commands.GetRenderTarget( "ViewDepthChainTexture", ImageFormat.R32F, sizeFactor: scale, numMips: 5 );
 		RenderTargetHandle AOZ0 = commands.GetRenderTarget( "AOZ0", ImageFormat.R16F, sizeFactor: scale );
 		RenderTargetHandle AOZ1 = commands.GetRenderTarget( "AOZ1", ImageFormat.R16F, sizeFactor: scale );
 

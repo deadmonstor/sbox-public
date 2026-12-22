@@ -165,6 +165,24 @@ Mode( Forward );
         return consts;
     }
 
+    // An orthographic projection keeps w = 1, and its CameraTanHalfFOV is half the view's size in world units
+    bool IsOrthographic()
+    {
+        return g_matViewToProjection[3].w != 0;
+    }
+
+    // What NDCToViewMul and NDCToViewAdd are scaled by for a view position at depth z: rays spread with depth in
+    // perspective and are parallel in orthographic
+    float RayScale( float z ) { return IsOrthographic() ? 1.0 : z; }
+    float4 RayScale( float4 z ) { return IsOrthographic() ? float4( 1, 1, 1, 1 ) : z; }
+
+    // The depth that depth tolerances are a fraction of. An orthographic view looks the same from any distance, so there
+    // it's the depth at which a 90 degree view is as wide
+    float ToleranceDepth( float z )
+    {
+        return IsOrthographic() ? 1.0 / g_matViewToProjection[0][0] : z;
+    }
+
     // Integer arithmetic maps each AO texel centre to its representative full-resolution texel without rounding into a
     // neighbour.
     int2 AoToFullRes( int2 aoPos )
@@ -205,6 +223,9 @@ Mode( Forward );
 
     float LoadViewDepth( int2 fullResPos, GTAOConstants consts )
     {
+        // Orthographic depth is linear, 1 at the near plane and 0 at the far
+        if ( IsOrthographic() )
+            return lerp( g_flFarPlane, g_flNearPlane, Depth::Normalize( Depth::Get( fullResPos ) ) );
         return XeGTAO_ClampDepth( XeGTAO_ScreenSpaceToViewSpaceDepth( Depth::Get( fullResPos ), consts ) );
     }
 
@@ -289,7 +310,7 @@ Mode( Forward );
     // before the falloff, so samples behind the center fall off sooner
     float SampleHorizonCos( float2 uv, float sampleZ, float3 pixCenterPos, float3 viewVec, float lowHorizonCos, float thinK, float falloffMul, float falloffAdd, GTAOConstants consts )
     {
-        const float3 sampleDelta = float3( ( consts.NDCToViewMul * uv + consts.NDCToViewAdd ) * sampleZ, sampleZ ) - pixCenterPos;
+        const float3 sampleDelta = float3( ( consts.NDCToViewMul * uv + consts.NDCToViewAdd ) * RayScale( sampleZ ), sampleZ ) - pixCenterPos;
         const float sampleDistSq = dot( sampleDelta, sampleDelta );
         const float shc = dot( sampleDelta, viewVec ) * rsqrt( sampleDistSq );
         const float weight = saturate( XeGTAO_FastSqrt( sampleDistSq + thinK * sampleDelta.z * sampleDelta.z ) * falloffMul + falloffAdd );
@@ -303,10 +324,10 @@ Mode( Forward );
         float2 centerUV = ( (float2)fullResPos + 0.5 ) * fullResPixelSize;
 
         // Bias the centre towards the camera to allow for depth-buffer precision.
-        viewspaceZ *= 0.99920;
+        viewspaceZ -= 0.00080 * ToleranceDepth( viewspaceZ );
 
-        const float3 pixCenterPos = float3( ( consts.NDCToViewMul * centerUV + consts.NDCToViewAdd ) * viewspaceZ, viewspaceZ );
-        const float3 viewVec = normalize( -pixCenterPos );
+        const float3 pixCenterPos = float3( ( consts.NDCToViewMul * centerUV + consts.NDCToViewAdd ) * RayScale( viewspaceZ ), viewspaceZ );
+        const float3 viewVec = IsOrthographic() ? float3( 0, 0, -1 ) : normalize( -pixCenterPos );
 
         const float effectRadius = consts.EffectRadius * consts.RadiusMultiplier;
         const float falloffRange = consts.EffectFalloffRange * effectRadius;
@@ -318,7 +339,7 @@ Mode( Forward );
         const float thinK = ( 1 + consts.ThinOccluderCompensation ) * ( 1 + consts.ThinOccluderCompensation ) - 1;
 
         // Screen space radius in AO pixels
-        const float pixelViewspaceSize = viewspaceZ * consts.NDCToViewMul_x_PixelSize.x;
+        const float pixelViewspaceSize = RayScale( viewspaceZ ) * consts.NDCToViewMul_x_PixelSize.x;
         const float screenspaceRadius = effectRadius / pixelViewspaceSize;
 
         float visibility = saturate( ( 10 - screenspaceRadius ) / 100 ) * 0.5;
@@ -479,7 +500,7 @@ Mode( Forward );
     float DenoiseTap( int centerIndex, int stepWidth, int source )
     {
         const float4 center = g_denoiseNormalZ[centerIndex];
-        const float depthScale = 1.0 / max( abs( center.w ) * ( 0.01 * stepWidth ), 0.01 );
+        const float depthScale = 1.0 / max( abs( ToleranceDepth( center.w ) ) * ( 0.01 * stepWidth ), 0.01 );
 
         float sum = g_denoiseAO[source][centerIndex] * 4.0;
         float sumW = 4.0;
@@ -603,14 +624,14 @@ Mode( Forward );
         const float hiZ = LoadViewDepth( fullResPixel, consts );
         const float3 n = ToViewNormal( hiN );
 
-        // A view position is ( A z, z ) with A linear in the pixel, so its distance along n is z ( A . n.xy + n.z ). The
-        // taps are an AO pixel apart, which moves A by NDCToViewMul_x_PixelSize
+        // A view position is ( A s, z ) with A linear in the pixel and s its RayScale, so its distance along n is
+        // s A . n.xy + z n.z. The taps are an AO pixel apart, which moves A by NDCToViewMul_x_PixelSize
         const float2 hiA = consts.NDCToViewMul * ( ( (float2)fullResPixel + 0.5 ) / g_vViewportSize.xy ) + consts.NDCToViewAdd;
         const float2 baseA = consts.NDCToViewMul * ( taps.Center0 / g_vViewportSize.xy ) + consts.NDCToViewAdd;
         const float2 stepK = consts.NDCToViewMul_x_PixelSize * n.xy;
-        const float baseK = dot( baseA, n.xy ) + n.z;
-        const float4 tapK = baseK + float4( 0, stepK.x, stepK.y, stepK.x + stepK.y );
-        const float4 planeDistance = abs( taps.Z * tapK - hiZ * ( dot( hiA, n.xy ) + n.z ) );
+        const float4 tapK = dot( baseA, n.xy ) + float4( 0, stepK.x, stepK.y, stepK.x + stepK.y );
+        const float4 tapDistance = RayScale( taps.Z ) * tapK + taps.Z * n.z;
+        const float4 planeDistance = abs( tapDistance - ( RayScale( hiZ ) * dot( hiA, n.xy ) + hiZ * n.z ) );
 
         // A crease has no depth step and the tolerance grows with the AO scale, so the taps' own normals keep faces
         // apart as in the denoiser (dot^24)
@@ -620,7 +641,7 @@ Mode( Forward );
         const float4 n8 = n4 * n4;
 
         // Tolerance scaled to a coarse texel's footprint at this depth
-        const float planeScale = 1.0 / max( hiZ * consts.NDCToViewMul_x_PixelSize.x * 0.5, 1e-4 );
+        const float planeScale = 1.0 / max( RayScale( hiZ ) * consts.NDCToViewMul_x_PixelSize.x * 0.5, 1e-4 );
         const float4 w = ( bilinear + 1e-3 ) * exp2( -planeDistance * planeScale ) * n8 * n8 * n8;
         const float sumW = dot( w, 1 );
 
