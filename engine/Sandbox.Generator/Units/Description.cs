@@ -426,7 +426,7 @@ internal static class Description
 		{
 			case MemberDeclarationSyntax:
 				return AppendDescriptionAttribute( node, target, description, symbol, master,
-					( nd, list ) => (T)(CSharpSyntaxNode)((MemberDeclarationSyntax)(CSharpSyntaxNode)nd).AddAttributeLists( list ) );
+					( nd, list ) => (T)(CSharpSyntaxNode)((MemberDeclarationSyntax)(CSharpSyntaxNode)nd).PrependAttributeList( list ) );
 			case BaseParameterSyntax:
 				return AppendDescriptionAttribute( node, target, description, symbol, master,
 					( nd, list ) => (T)(CSharpSyntaxNode)((BaseParameterSyntax)(CSharpSyntaxNode)nd).AddAttributeLists( list ) );

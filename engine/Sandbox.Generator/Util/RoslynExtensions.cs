@@ -23,6 +23,17 @@ namespace Sandbox.Generator
 								.FirstOrDefault( y => y.Name.ToString() == name || y.Name.ToString() == name + "Attribute" );
 		}
 
+		/// <summary>
+		/// Adds a generated attribute list on the same line as the declaration's first token, so everything after it
+		/// keeps its line number. It goes first because an <c>#if</c> can follow the existing lists, and a directive
+		/// can't share a line with an attribute.
+		/// </summary>
+		internal static T PrependAttributeList<T>( this T node, AttributeListSyntax list ) where T : MemberDeclarationSyntax
+		{
+			var stripped = node.WithoutLeadingTrivia();
+			return (T)stripped.WithAttributeLists( stripped.AttributeLists.Insert( 0, list ) ).WithLeadingTrivia( node.GetLeadingTrivia() );
+		}
+
 		public static bool HasAttribute( this IMethodSymbol symbol, string name )
 		{
 			return symbol.GetAttribute( name ) != null;

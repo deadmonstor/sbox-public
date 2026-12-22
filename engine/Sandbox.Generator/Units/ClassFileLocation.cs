@@ -53,10 +53,6 @@ internal static class ClassFileLocation
 		attributeList = attributeList.Add( attribute );
 
 
-		var list = AttributeList( attributeList ).WithTrailingTrivia( Whitespace( "\n" ) );
-
-		var trivia = node.GetLeadingTrivia();
-		node = node.WithoutLeadingTrivia().AddAttributeLists( list ).WithLeadingTrivia( trivia );
-		return node;
+		return node.PrependAttributeList( AttributeList( attributeList ) );
 	}
 }

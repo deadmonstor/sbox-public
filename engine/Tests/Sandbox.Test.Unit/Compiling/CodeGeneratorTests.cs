@@ -83,6 +83,45 @@ public class CodeGeneratorTests
 		Assert.AreEqual( new StringToken( "Épaule_左腕" ).Value, assembly.GetType( "Probe" ).GetMethod( "Unicode" ).Invoke( null, null ) );
 	}
 
+	/// <summary>
+	/// A directive between an attribute and its declaration stays on its own line when attributes are generated.
+	/// </summary>
+	[TestMethod]
+	[DataRow( CodeGenProfile.CSharp )]
+	[DataRow( CodeGenProfile.Script )]
+	public async Task DirectiveAfterAttributeSurvivesGeneratedAttributes( CodeGenProfile profile )
+	{
+		var generator = CreateGenerator();
+		generator.Profile = profile;
+		generator.AddFile( "Probe.cs", """
+			/// <summary>Described class.</summary>
+			[Title( "Probe" )]
+			#if !MISSING
+			public class Probe
+			#endif
+			{
+				[Property]
+			#if !MISSING
+				public int Field = 1;
+			#endif
+
+				/// <summary>Described property.</summary>
+				[Property]
+			#if !MISSING
+				public int Value { get; set; } = 5;
+			#endif
+			}
+			""" );
+
+		var assembly = Assembly.Load( Emit( await generator.GenerateAsync() ) );
+		var type = assembly.GetType( "Probe" );
+		var property = type.GetProperty( "Value" );
+
+		Assert.IsTrue( type.GetField( "Field" ).IsDefined( typeof( PropertyAttribute ) ) );
+		Assert.IsTrue( property.IsDefined( typeof( PropertyAttribute ) ) );
+		Assert.AreEqual( 5, property.GetValue( Activator.CreateInstance( type ) ) );
+	}
+
 	[TestMethod]
 	[DataRow( CodeGenProfile.CSharp )]
 	[DataRow( CodeGenProfile.Script )]

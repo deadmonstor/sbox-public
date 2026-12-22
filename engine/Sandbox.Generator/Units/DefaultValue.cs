@@ -18,11 +18,7 @@ namespace Sandbox.Generator
 			var attributeList = new SeparatedSyntaxList<AttributeSyntax>();
 			attributeList = attributeList.Add( attribute );
 
-			var list = AttributeList( attributeList );
-
-			var trivia = node.GetLeadingTrivia();
-
-			node = node.WithoutLeadingTrivia().WithAttributeLists( node.AttributeLists.Add( list ) ).WithLeadingTrivia( trivia );
+			node = node.PrependAttributeList( AttributeList( attributeList ) );
 		}
 
 		internal static void VisitProperty( ref PropertyDeclarationSyntax node, IPropertySymbol symbol, Worker master )
