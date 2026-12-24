@@ -30,8 +30,9 @@ public class SharedCodecRaceTest
 	const int MinimumConverted = 100;
 	const int MinimumNoise = 10;
 
-	// Calls victim until it reports an escape, or has made its calls with every racing thread running, while each of noise
-	// runs in a loop on its own thread
+	// Calls victim until it reports an escape, or has made its calls with enough converted and every racing thread running,
+	// while each of noise runs in a loop on its own thread. A racing thread descheduled halfway through a fallback makes
+	// every victim call throw until it runs again, which can outlast all of the calls.
 	static void AssertNoEscape( string what, int calls, Func<Outcome> victim, params Action[] noise )
 	{
 		var stop = 0;
@@ -71,7 +72,7 @@ public class SharedCodecRaceTest
 		var timer = Stopwatch.StartNew();
 		try
 		{
-			for ( int call = 0; (call < calls || !Raced()) && timer.Elapsed < Bound; call++, made++ )
+			for ( int call = 0; (call < calls || converted < MinimumConverted || !Raced()) && timer.Elapsed < Bound; call++, made++ )
 			{
 				Outcome outcome;
 				try { outcome = victim(); }
