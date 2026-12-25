@@ -446,7 +446,7 @@ internal partial class GameInstanceDll
 			var sources = CodeArchiveTable.Entries.Values.Select( e => e.Data ).ToArray();
 			bool SourcesCurrent() => sources.SequenceEqual( CodeArchiveTable.Entries.Values.Select( e => e.Data ) );
 
-			var group = new CompileGroup( "server" ) { IsRuntime = !Application.IsEditor, OptimizeArchives = Project.IsRetailGameClient };
+			var group = new CompileGroup( "server" ) { IsRuntime = !Application.IsEditor, OptimizeArchives = Project.IsRetailGameRuntime };
 			try
 			{
 				bool built;

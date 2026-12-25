@@ -59,7 +59,7 @@ public partial class Project
 		if ( HasCodePath() )
 		{
 			var compilerSettings = Config.GetCompileSettings();
-			if ( IsRetailGameClient && Config.Type is ("game" or "menu" or "addon" or "mount") )
+			if ( IsRetailGameRuntime && Config.Type is ("game" or "menu" or "addon" or "mount") )
 				compilerSettings.ReleaseMode = Compiler.ReleaseMode.Release;
 
 			if ( Config.Type == "tool" )
@@ -372,8 +372,10 @@ public partial class Project
 			.Select( d => new CodeArchive.AdditionalFile( d.Description, "surfaces/" + System.IO.Path.ChangeExtension( d.Path, Generator.SurfaceClassWriter.Extension ) ) );
 	}
 
-	internal static bool IsRetailGameClient => Application.IsRetail && !Application.IsEditor && !Application.IsUnitTest &&
-		!Application.IsHeadless && !Application.IsStandalone;
+	internal static bool IsRetailGameRuntime => Application.IsRetail && !Application.IsEditor && !Application.IsUnitTest &&
+		!Application.IsStandalone && (!Application.IsHeadless || Application.IsDedicatedServer);
+
+	static bool IsRetailGameClient => IsRetailGameRuntime && !Application.IsHeadless;
 
 	internal const string MenuProject = "addons/menu/.sbproj";
 	internal const string SandboxProject = "addons/sandbox/sandbox.sbproj";
