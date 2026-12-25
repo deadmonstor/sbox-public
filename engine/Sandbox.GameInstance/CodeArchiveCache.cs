@@ -1,3 +1,4 @@
+using Sandbox.Network;
 using Sandbox.Utility;
 using System;
 using System.Collections.Generic;
@@ -5,20 +6,29 @@ using System.IO;
 
 namespace Sandbox;
 
+internal readonly record struct CodeArchiveHash( Sha256Digest? Sha256, ulong LegacyCrc = 0 )
+{
+	internal bool Matches( byte[] data ) => Sha256 is { } digest
+		? Sha256Digest.Of( data ) == digest
+		: Crc64.FromBytes( data ) == LegacyCrc;
+
+	public override string ToString() => Sha256?.ToString() ?? LegacyCrc.ToString( "X16" );
+}
+
 internal static class CodeArchiveCache
 {
 	const int MaxBytes = 128 * 1024 * 1024;
 	const int MaxFiles = 256;
 
-	internal static string GetPath( Connection host, ulong checksum )
+	internal static string GetPath( Connection host, CodeArchiveHash checksum )
 	{
 		if ( AssetDownloadCache.HostFolder is not { } root || HostAssetCache.ServerKey( host ) is not { } key )
 			return null;
 
-		return Path.Combine( root, "archives", $"{key}-{checksum:X16}.bin" );
+		return Path.Combine( root, "archives", $"{key}-{checksum}.bin" );
 	}
 
-	internal static Task<byte[]> ReadAsync( string path, ulong checksum, CancellationToken token ) => Task.Run( () =>
+	internal static Task<byte[]> ReadAsync( string path, CodeArchiveHash checksum, CancellationToken token ) => Task.Run( () =>
 	{
 		try
 		{
@@ -32,7 +42,7 @@ internal static class CodeArchiveCache
 			}
 
 			token.ThrowIfCancellationRequested();
-			if ( Crc64.FromBytes( bytes ) != checksum ) return null;
+			if ( !checksum.Matches( bytes ) ) return null;
 
 			try { File.SetLastWriteTimeUtc( path, DateTime.UtcNow ); }
 			catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException ) { }

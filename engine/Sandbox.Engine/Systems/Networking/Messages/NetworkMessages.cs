@@ -276,6 +276,9 @@ public record struct NetworkFile( string Name, byte[] Content )
 internal record struct RequestCodeArchive( string Name, ulong Checksum );
 
 [Expose]
+internal record struct RequestCodeArchiveByHash( string Name, Sha256Digest Hash );
+
+[Expose]
 public struct MountedVPKsResponse
 {
 	public List<string> MountedVPKs { get; set; }

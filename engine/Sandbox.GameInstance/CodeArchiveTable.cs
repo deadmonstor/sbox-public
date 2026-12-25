@@ -1,5 +1,6 @@
 using Sandbox.Network;
 using Sandbox.Utility;
+using System;
 using System.Collections.Generic;
 using System.Threading;
 
@@ -10,20 +11,36 @@ namespace Sandbox;
 /// </summary>
 internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 {
-	sealed class AdvertisedArchive( ulong checksum ) : Entry
+	internal bool UseSha256 { get; set; } = true;
+
+	protected override Entry CreateEntry() => new FileEntry();
+
+	sealed class AdvertisedArchive( CodeArchiveHash checksum ) : FileEntry
 	{
-		internal readonly ulong Checksum = checksum;
+		internal readonly CodeArchiveHash Checksum = checksum;
 		internal (string Path, byte[] Bytes) Download;
 	}
 
-	protected override void WriteSnapshotEntry( Entry entry, ref ByteStream bs ) => bs.Write( Crc64.FromBytes( entry.Data ) );
+	CodeArchiveHash ChecksumOf( Entry entry ) => UseSha256
+		? new CodeArchiveHash( ((FileEntry)entry).Digest )
+		: new CodeArchiveHash( null, Crc64.FromBytes( entry.Data ) );
+
+	protected override void WriteSnapshotEntry( Entry entry, ref ByteStream bs )
+	{
+		var checksum = ChecksumOf( entry );
+		if ( checksum.Sha256 is { } hash ) bs.Write( hash );
+		else bs.Write( checksum.LegacyCrc );
+	}
 
 	internal override void ReadSnapshot( ByteStream bs )
 	{
 		Reset();
 		while ( bs.Read<string>() is { } name )
 		{
-			Entries.Add( name, new AdvertisedArchive( bs.Read<ulong>() ) { Name = name } );
+			var checksum = UseSha256
+				? new CodeArchiveHash( bs.Read<Sha256Digest>() )
+				: new CodeArchiveHash( null, bs.Read<ulong>() );
+			Entries.Add( name, new AdvertisedArchive( checksum ) { Name = name } );
 		}
 	}
 
@@ -34,7 +51,7 @@ internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 			if ( !IsPending( entry ) ) continue;
 
 			var bytes = loaded.FirstOrDefault( a => a.Name == entry.Name )?.CodeArchiveBytes;
-			if ( bytes is null || Crc64.FromBytes( bytes ) != entry.Checksum )
+			if ( bytes is null || !entry.Checksum.Matches( bytes ) )
 			{
 				var path = CodeArchiveCache.GetPath( host, entry.Checksum );
 				bytes = path is null ? null : await CodeArchiveCache.ReadAsync( path, entry.Checksum, token );
@@ -43,9 +60,12 @@ internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 
 				if ( bytes is null )
 				{
-					bytes = await host.SendRequest( new RequestCodeArchive( entry.Name, entry.Checksum ), token ) as byte[];
+					var response = entry.Checksum.Sha256 is { } hash
+						? host.SendRequest( new RequestCodeArchiveByHash( entry.Name, hash ), token )
+						: host.SendRequest( new RequestCodeArchive( entry.Name, entry.Checksum.LegacyCrc ), token );
+					bytes = await response as byte[];
 					if ( !IsPending( entry ) ) continue;
-					if ( bytes is not { Length: > 0 } || Crc64.FromBytes( bytes ) != entry.Checksum ) return false;
+					if ( bytes is not { Length: > 0 } || !entry.Checksum.Matches( bytes ) ) return false;
 					if ( path is not null ) entry.Download = (path, bytes);
 				}
 			}
@@ -75,19 +95,26 @@ internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 	/// </summary>
 	internal bool Advertises( string name, byte[] archive ) => Entries.GetValueOrDefault( name ) switch
 	{
-		AdvertisedArchive advertised => advertised.Checksum == Crc64.FromBytes( archive ),
-		{ Data: { } data } => Crc64.FromBytes( data ) == Crc64.FromBytes( archive ),
+		{ Data: { } data } => data.AsSpan().SequenceEqual( archive ),
+		AdvertisedArchive advertised => advertised.Checksum.Matches( archive ),
 		_ => false
 	};
 
 	bool IsPending( Entry entry ) => entry.Data is null && Entries.GetValueOrDefault( entry.Name ) == entry;
 
-	internal void OnRequest( RequestCodeArchive request, Connection client, System.Guid id )
+	internal void OnRequest( RequestCodeArchiveByHash request, Connection client, Guid id )
+		=> Reply( request.Name, new CodeArchiveHash( request.Hash ), client, id );
+
+	internal void OnRequest( RequestCodeArchive request, Connection client, Guid id )
+		=> Reply( request.Name, new CodeArchiveHash( null, request.Checksum ), client, id );
+
+	void Reply( string name, CodeArchiveHash checksum, Connection client, Guid id )
 	{
 		if ( client.System?.IsHost != true || client.State != Connection.ChannelState.Welcome ) return;
 
-		var bytes = request.Name is null ? null : Entries.GetValueOrDefault( request.Name )?.Data;
-		if ( bytes is null || Crc64.FromBytes( bytes ) != request.Checksum )
+		var entry = name is null ? null : Entries.GetValueOrDefault( name );
+		var bytes = entry?.Data;
+		if ( bytes is null || ChecksumOf( entry ) != checksum )
 		{
 			// Deliver the newer version (or its removal) before answering the old request.
 			client.System.SendTableUpdates();

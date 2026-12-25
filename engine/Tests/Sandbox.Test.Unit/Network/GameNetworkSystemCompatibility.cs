@@ -36,6 +36,7 @@ public class GameNetworkSystemCompatibilityTest
 	[DataRow( "1134" )]
 	[DataRow( "1135" )]
 	[DataRow( "1136" )]
+	[DataRow( "1137" )]
 	public void ReleasedServerIsJoinableAcrossApiVersions( string protocol )
 	{
 		var lobby = new LobbyInformation { Data = new() { ["api"] = "39", ["protocol"] = protocol } };

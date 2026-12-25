@@ -184,17 +184,19 @@ public class LocalGameResolutionTest
 	/// unpacks to more than any game's would.
 	/// </summary>
 	[TestMethod]
-	[DataRow( 20, false, false, false )]
-	[DataRow( 10, false, false, false )]
-	[DataRow( 10, true, false, false )]
-	[DataRow( 10, false, true, false )]
-	[DataRow( 10, false, false, true )]
-	public void JoiningClientRunsLocalHostsGameCode( int clientDamage, bool updateDuringJoin, bool corruptDownload, bool tooMuchCode )
+	[DataRow( 20, false, false, false, false )]
+	[DataRow( 10, false, false, false, false )]
+	[DataRow( 10, true, false, false, false )]
+	[DataRow( 10, false, true, false, false )]
+	[DataRow( 10, false, false, true, false )]
+	[DataRow( 10, false, false, false, true )]
+	public void JoiningClientRunsLocalHostsGameCode( int clientDamage, bool updateDuringJoin, bool corruptDownload, bool tooMuchCode, bool legacy )
 	{
 		using var scope = GlobalContext.GameScope();
 		var root = Path.Combine( Environment.CurrentDirectory, "core", $"test_archive_{Guid.NewGuid():N}" );
 		var previousSystem = Networking.System;
 		var dll = (GameInstanceDll)IGameInstanceDll.Current;
+		var previousSha256 = dll.CodeArchiveTable.UseSha256;
 
 		if ( GameInstanceDll.Current is null )
 			dll.Bootstrap();
@@ -207,9 +209,10 @@ public class LocalGameResolutionTest
 			Assert.AreEqual( 20, ReadDamage() );
 			Assert.IsTrue( dll.CodeArchiveTable.Entries.ContainsKey( host.Compiler.AssemblyName ) );
 
-			var hostArchives = new CodeArchiveTable();
+			var hostArchives = new CodeArchiveTable { UseSha256 = !legacy };
 			var name = host.Compiler.AssemblyName;
 			var archive = tooMuchCode ? TooMuchCode() : dll.CodeArchiveTable.Entries[name].Data;
+			dll.CodeArchiveTable.UseSha256 = !legacy;
 			dll.CodeArchiveTable.Set( name, archive );
 			hostArchives.Set( name, archive );
 			var peer = new TestConnection();
@@ -224,6 +227,8 @@ public class LocalGameResolutionTest
 			dll.CloseGame();
 			Project.Remove( host );
 			var session = Networking.System = new NetworkSystem( "joining client", dll.TypeLibrary );
+			if ( legacy )
+				typeof( NetworkSystem ).GetProperty( nameof( NetworkSystem.ServerProtocol ), System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic ).SetValue( session, Protocol.EarlySteamAuth );
 			var connection = new TestConnection( Guid.NewGuid(), isHost: true );
 			Networking.System.Connect( connection );
 
@@ -238,7 +243,10 @@ public class LocalGameResolutionTest
 				Assert.AreEqual( dll.CodeArchiveTable.Name, incoming.Read<string>() );
 				var manifest = incoming;
 				Assert.AreEqual( name, manifest.Read<string>() );
-				Assert.AreEqual( Sandbox.Utility.Crc64.FromBytes( archive ), manifest.Read<ulong>() );
+				if ( legacy )
+					Assert.AreEqual( Crc64.FromBytes( archive ), manifest.Read<ulong>() );
+				else
+					CollectionAssert.AreEqual( System.Security.Cryptography.SHA256.HashData( archive ), manifest.ReadByteStream( 32 ).ToArray() );
 				Assert.IsNull( manifest.Read<string>() );
 				Assert.AreEqual( 0, manifest.GetRemainingBytes().Length );
 				dll.CodeArchiveTable.ReadSnapshot( incoming );
@@ -248,7 +256,8 @@ public class LocalGameResolutionTest
 			var request = connection.Messages.Single( m => m.Type == InternalMessageType.Request );
 			var server = new NetworkSystem( "listen host", dll.TypeLibrary );
 			typeof( NetworkSystem ).GetProperty( nameof( NetworkSystem.IsHost ) ).SetValue( server, true );
-			server.AddHandler<RequestCodeArchive>( hostArchives.OnRequest );
+			if ( legacy ) server.AddHandler<RequestCodeArchive>( hostArchives.OnRequest );
+			else server.AddHandler<RequestCodeArchiveByHash>( hostArchives.OnRequest );
 			peer.System = server;
 			peer.State = Connection.ChannelState.Welcome;
 			Deliver( request, peer );
@@ -304,6 +313,7 @@ public class LocalGameResolutionTest
 		finally
 		{
 			dll.CloseGame();
+			dll.CodeArchiveTable.UseSha256 = previousSha256;
 			Networking.System = previousSystem;
 			Project.Clear();
 			Directory.Delete( root, true );

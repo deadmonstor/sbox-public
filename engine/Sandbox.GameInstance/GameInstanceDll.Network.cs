@@ -245,7 +245,11 @@ internal partial class GameInstanceDll
 	{
 		// Buffer live changes in the table until the join snapshot has been resolved.
 		ReleaseNetworkCompilers();
-		system.AddHandler<RequestCodeArchive>( CodeArchiveTable.OnRequest );
+		CodeArchiveTable.UseSha256 = system.ServerProtocol >= Protocol.Sha256Archives;
+		if ( CodeArchiveTable.UseSha256 )
+			system.AddHandler<RequestCodeArchiveByHash>( CodeArchiveTable.OnRequest );
+		else
+			system.AddHandler<RequestCodeArchive>( CodeArchiveTable.OnRequest );
 		system.InstallTable( CodeArchiveTable );
 
 		// Another handshake may already have installed its own handlers on these shared tables.

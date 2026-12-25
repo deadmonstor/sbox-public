@@ -14,16 +14,6 @@ internal sealed class JoinTableCache
 	const int MinEntry = 256;
 	const int MaxPacks = 16;
 
-	internal readonly record struct Digest( ulong A, ulong B, ulong C, ulong D )
-	{
-		internal static Digest Of( byte[] bytes )
-		{
-			Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
-			SHA256.HashData( bytes, hash );
-			return MemoryMarshal.Read<Digest>( hash );
-		}
-	}
-
 	readonly string path;
 	byte[][] contents = [];
 	internal byte[] Manifest { get; private set; } = [];
@@ -56,7 +46,7 @@ internal sealed class JoinTableCache
 
 			var data = new byte[count][];
 			var manifest = new byte[count * SHA256.HashSizeInBytes];
-			var hashes = MemoryMarshal.Cast<byte, Digest>( manifest );
+			var hashes = MemoryMarshal.Cast<byte, Sha256Digest>( manifest );
 			var remaining = MaxBytes;
 			for ( int i = 0; i < count; i++ )
 			{
@@ -65,7 +55,7 @@ internal sealed class JoinTableCache
 				remaining -= length;
 				data[i] = new byte[length];
 				file.ReadExactly( data[i] );
-				hashes[i] = Digest.Of( data[i] );
+				hashes[i] = Sha256Digest.Of( data[i] );
 			}
 
 			contents = data;
@@ -76,10 +66,10 @@ internal sealed class JoinTableCache
 
 	internal sealed class Index
 	{
-		readonly Dictionary<Digest, int> slots;
+		readonly Dictionary<Sha256Digest, int> slots;
 		readonly int[] next;
 
-		Index( ReadOnlySpan<Digest> hashes )
+		Index( ReadOnlySpan<Sha256Digest> hashes )
 		{
 			slots = new( hashes.Length );
 			for ( int i = 0; i < hashes.Length; i++ )
@@ -98,10 +88,10 @@ internal sealed class JoinTableCache
 			if ( manifest is not { Length: > 0 } || manifest.Length > MaxEntries * SHA256.HashSizeInBytes || manifest.Length % SHA256.HashSizeInBytes != 0 )
 				return null;
 
-			return new Index( MemoryMarshal.Cast<byte, Digest>( manifest ) );
+			return new Index( MemoryMarshal.Cast<byte, Sha256Digest>( manifest ) );
 		}
 
-		internal bool Take( Digest digest, out int slot )
+		internal bool Take( Sha256Digest digest, out int slot )
 		{
 			if ( !slots.Remove( digest, out slot ) ) return false;
 			if ( next is not null && next[slot] != 0 ) slots.Add( digest, next[slot] - 1 );

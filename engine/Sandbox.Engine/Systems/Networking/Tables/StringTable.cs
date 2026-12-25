@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace Sandbox.Network;
@@ -86,7 +86,7 @@ internal class StringTable
 		}
 		else
 		{
-			entry = CacheOnJoin ? new FileEntry() : new Entry();
+			entry = CreateEntry();
 			entry.Name = name;
 			entry.Data = assemblyBytes;
 			Entries[name] = entry;
@@ -99,10 +99,12 @@ internal class StringTable
 		return entry;
 	}
 
-	sealed class FileEntry : Entry
+	protected virtual Entry CreateEntry() => CacheOnJoin ? new FileEntry() : new Entry();
+
+	protected class FileEntry : Entry
 	{
-		internal JoinTableCache.Digest? Hash;
-		internal JoinTableCache.Digest Digest => Hash ??= JoinTableCache.Digest.Of( Data );
+		internal Sha256Digest? Hash;
+		internal Sha256Digest Digest => Hash ??= Sha256Digest.Of( Data );
 	}
 
 	public class Entry
