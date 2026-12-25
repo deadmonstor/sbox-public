@@ -37,7 +37,9 @@ internal partial class NetworkSystem
 	{
 		ServerProtocol = Protocol.Network;
 		AddHandler<ServerInfo>( On_Handshake_ServerInfo );
-		AddHandler<UserInfo>( On_Handshake_ClientInfo );
+		AddHandler<UserInfo>( ( msg, source, _ ) => On_Handshake_ClientInfo( msg, source, null ) );
+		AddHandler<CachedUserInfo>( ( msg, source, _ ) => On_Handshake_ClientInfo( msg.User, source, msg.Manifest ) );
+		ClientHandshakeEnded += () => _joinCache = null;
 		AddHandler<Welcome>( On_Handshake_Welcome );
 		AddHandler<RequestInitialSnapshot>( On_Handshake_RequestSnapshot );
 		AddHandler<InitialSnapshotResponse>( On_Handshake_Snapshot );
@@ -209,10 +211,18 @@ internal partial class NetworkSystem
 		InstallStringTables();
 		log.Trace( $"Fetching Server Data.." );
 
-		source.SendMessage( output with
+		if ( ServerProtocol >= Protocol.JoinTableManifests )
 		{
-			HandshakeId = msg.HandshakeId
-		} );
+			var cache = await JoinTableCache.OpenAsync( source );
+			if ( !IsLoadingServerInfo() ) return;
+			_joinCache = cache;
+		}
+
+		output.HandshakeId = msg.HandshakeId;
+		if ( _joinCache?.Manifest is { Length: > 0 } manifest )
+			source.SendMessage( new CachedUserInfo( output, manifest ) );
+		else
+			source.SendMessage( output );
 	}
 
 	/// <summary>
@@ -273,7 +283,7 @@ internal partial class NetworkSystem
 		return true;
 	}
 
-	async Task On_Handshake_ClientInfo( UserInfo msg, Connection source, Guid msgId )
+	async Task On_Handshake_ClientInfo( UserInfo msg, Connection source, byte[] manifest )
 	{
 		// Only the host lets people in. A peer would check them against rules it doesn't have.
 		if ( !IsHost || source.IsHost )
@@ -390,9 +400,10 @@ internal partial class NetworkSystem
 		if ( Game.ActiveScene?.Source is SceneFile scene )
 			output.SceneResource = scene.ResourceIdLong;
 
+		var cached = ServerProtocol >= Protocol.JoinTableManifests ? JoinTableCache.Index.From( manifest ) : null;
 		foreach ( var table in tables )
 		{
-			table.SendSnapshot( source );
+			table.SendSnapshot( source, cached );
 		}
 
 		//
@@ -444,6 +455,8 @@ internal partial class NetworkSystem
 			&& local.State == Connection.ChannelState.Welcome;
 
 		if ( !IsWaitingForTables() || IGameInstanceDll.Current is not { } instance ) return;
+		_joinCache?.Save( tables );
+		_joinCache = null;
 		LoadingScreen.Title = "Loading Network Tables";
 		var tablesLoaded = await instance.LoadNetworkTables( this );
 		if ( !IsWaitingForTables() ) return;

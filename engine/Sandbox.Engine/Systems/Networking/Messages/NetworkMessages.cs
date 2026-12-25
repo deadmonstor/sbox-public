@@ -46,6 +46,9 @@ struct MapNameMsg
 }
 
 [Expose]
+internal record struct CachedUserInfo( UserInfo User, byte[] Manifest );
+
+[Expose]
 struct ServerInfo
 {
 	public Dictionary<string, string> ServerData { get; set; }

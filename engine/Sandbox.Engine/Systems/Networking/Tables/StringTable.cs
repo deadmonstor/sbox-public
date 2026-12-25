@@ -5,10 +5,8 @@ namespace Sandbox.Network;
 
 internal class StringTable
 {
-	/// <summary>
-	/// The maximum size of a snapshot entry in megabytes.
-	/// </summary>
-	private const int MaxSnapshotEntrySize = 8;
+	internal const int MaxEntryBytes = 8 * 1024 * 1024;
+	internal bool CacheOnJoin { get; init; }
 
 	public readonly Dictionary<string, Entry> Entries = new();
 
@@ -83,11 +81,14 @@ internal class StringTable
 		if ( Entries.TryGetValue( name, out var entry ) )
 		{
 			entry.Data = assemblyBytes;
+			if ( entry is FileEntry file ) file.Hash = null;
 			Log.Trace( $"Updated {name} [{assemblyBytes.Length}]" );
 		}
 		else
 		{
-			entry = new Entry { Name = name, Data = assemblyBytes };
+			entry = CacheOnJoin ? new FileEntry() : new Entry();
+			entry.Name = name;
+			entry.Data = assemblyBytes;
 			Entries[name] = entry;
 			Log.Trace( $"Added {name} [{assemblyBytes.Length}]" );
 		}
@@ -96,6 +97,12 @@ internal class StringTable
 		removed.Remove( name );
 
 		return entry;
+	}
+
+	sealed class FileEntry : Entry
+	{
+		internal JoinTableCache.Digest? Hash;
+		internal JoinTableCache.Digest Digest => Hash ??= JoinTableCache.Digest.Of( Data );
 	}
 
 	public class Entry
@@ -125,29 +132,40 @@ internal class StringTable
 		}
 	}
 
-	internal void SendSnapshot( Connection source )
+	internal void SendSnapshot( Connection source, JoinTableCache.Index cached = null )
 	{
 		var bs = ByteStream.Create( 1024 );
 		bs.Write( InternalMessageType.TableSnapshot );
 		bs.Write( Name );
 
-		BuildSnapshotMessage( ref bs );
+		BuildSnapshotMessage( ref bs, CacheOnJoin ? cached : null );
 		source.SendStream( bs );
 
 		bs.Dispose();
 	}
 
-	internal virtual void ReadSnapshot( ByteStream bs )
+	internal virtual void ReadSnapshot( ByteStream bs ) => ReadCachedSnapshot( bs, null );
+
+	internal bool ReadCachedSnapshot( ByteStream bs, JoinTableCache cache )
 	{
-		while ( true )
+		while ( bs.Read<string>() is { } key )
 		{
-			var key = bs.Read<string>();
-			if ( key == null ) break;
-			var data = bs.ReadArraySpan<byte>( 1024 * 1024 * MaxSnapshotEntrySize );
+			// Negative lengths reference the joiner's advertised slots, each at most once.
+			var length = bs.Read<int>();
+			if ( length < 0 && cache is not null )
+			{
+				if ( cache.Take( ~length ) is not { } cached ) return false;
+				Set( key, cached );
+				continue;
+			}
+
+			if ( (uint)length > MaxEntryBytes ) throw new InvalidOperationException( "Invalid table entry length." );
+			using var data = bs.ReadByteStream( length );
 			Set( key, data.ToArray() );
 		}
 
 		OnSnapshot?.Invoke();
+		return true;
 	}
 
 	/// <summary>
@@ -155,12 +173,15 @@ internal class StringTable
 	/// </summary>
 	protected virtual void WriteSnapshotEntry( Entry entry, ref ByteStream bs ) => bs.WriteArray( entry.Data );
 
-	internal void BuildSnapshotMessage( ref ByteStream bs )
+	internal void BuildSnapshotMessage( ref ByteStream bs, JoinTableCache.Index cached = null )
 	{
 		foreach ( var entry in Entries )
 		{
 			bs.Write( entry.Value.Name );
-			WriteSnapshotEntry( entry.Value, ref bs );
+			if ( cached is not null && entry.Value is FileEntry file && JoinTableCache.Eligible( file.Data ) && cached.Take( file.Digest, out var slot ) )
+				bs.Write( ~slot );
+			else
+				WriteSnapshotEntry( entry.Value, ref bs );
 		}
 
 		bs.Write( (string)null );

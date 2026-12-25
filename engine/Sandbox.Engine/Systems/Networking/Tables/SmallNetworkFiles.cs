@@ -10,7 +10,7 @@ internal class SmallNetworkFiles
 
 	public SmallNetworkFiles( string name )
 	{
-		StringTable = new( name, true );
+		StringTable = new( name, true ) { CacheOnJoin = true };
 		StringTable.OnChangeOrAdd += OnTableEntryUpdated;
 		StringTable.OnRemoved += OnTableEntryRemoved;
 		StringTable.OnSnapshot += OnTableSnapshot;

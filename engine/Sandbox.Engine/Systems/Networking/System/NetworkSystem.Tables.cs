@@ -26,6 +26,7 @@ internal partial class NetworkSystem
 
 	// Registration order is transmission order: package requirements must precede scripts that use them.
 	readonly List<StringTable> tables = new();
+	JoinTableCache _joinCache;
 
 	internal Action UninstallGameTables { private get; set; }
 
@@ -70,7 +71,19 @@ internal partial class NetworkSystem
 
 		if ( type == InternalMessageType.TableSnapshot )
 		{
-			table.ReadSnapshot( msg.Data );
+			if ( table.CacheOnJoin && _joinCache is not null )
+			{
+				if ( !table.ReadCachedSnapshot( msg.Data, _joinCache ) )
+				{
+					IGameInstanceDll.Current?.Disconnect( "Invalid cached network file reference." );
+					Networking.Disconnect();
+					return;
+				}
+			}
+			else
+			{
+				table.ReadSnapshot( msg.Data );
+			}
 		}
 
 		if ( type == InternalMessageType.TableUpdated )
