@@ -12,7 +12,7 @@ public class GameNetworkSystemCompatibilityTest
 	[DataTestMethod]
 	[DataRow( -1, 0 )]
 	[DataRow( 1, 0 )]
-	[DataRow( 1, -3 )]
+	[DataRow( 1, -10 )]
 	[DataRow( -1, 1 )]
 	[DataRow( 0, 1 )]
 	public void LobbyCompatibilityUsesOnlyNetworkProtocol( int apiOffset, int protocolOffset )
@@ -35,6 +35,7 @@ public class GameNetworkSystemCompatibilityTest
 	[DataRow( "1132" )]
 	[DataRow( "1134" )]
 	[DataRow( "1135" )]
+	[DataRow( "1136" )]
 	public void ReleasedServerIsJoinableAcrossApiVersions( string protocol )
 	{
 		var lobby = new LobbyInformation { Data = new() { ["api"] = "39", ["protocol"] = protocol } };

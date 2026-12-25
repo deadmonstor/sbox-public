@@ -45,6 +45,7 @@ public class HandshakeGateTests
 		var system = System();
 
 		Assert.IsTrue( IsHandshakePayload( system, Packed( system, new UserInfo { Name = "joining" } ) ) );
+		Assert.IsTrue( IsHandshakePayload( system, Packed( system, new SteamJoinTicket( Guid.NewGuid(), 1, [1] ) ) ) );
 		Assert.IsTrue( IsHandshakePayload( system, Packed( system, new RestartHandshakeMsg() ) ) );
 	}
 

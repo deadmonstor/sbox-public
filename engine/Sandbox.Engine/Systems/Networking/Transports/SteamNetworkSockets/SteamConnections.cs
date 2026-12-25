@@ -102,6 +102,8 @@ internal static partial class SteamNetwork
 		static readonly Dictionary<ulong, SocketConnection> authSessions = new();
 		ulong? authSessionId;
 		TaskCompletionSource<(AuthResponse Result, ulong Owner)> awaitingTicket;
+		Task<bool> earlyValidation;
+		Guid validationHandshake;
 
 		internal static void OnValidateAuthTicket( ulong steamId, AuthResponse response, ulong owner )
 		{
@@ -119,24 +121,44 @@ internal static partial class SteamNetwork
 			return AuthenticatedSteamId > 0 && UserPermission.Has( AuthenticatedSteamId, permission );
 		}
 
+		internal void BeginAuthentication( SteamJoinTicket msg )
+		{
+			validationHandshake = msg.HandshakeId;
+			earlyValidation = ValidateTicketAsync( msg.SteamId, msg.Ticket );
+		}
+
+		bool HasRoom()
+		{
+			if ( All.Count( c => c.State >= ChannelState.Welcome ) < System.Config.MaxPlayers ) return true;
+			Close( (int)NetConnectionEnd.App_Generic, "Server Full" );
+			return false;
+		}
+
 		internal override async Task<bool> OnReceiveUserInfo( UserInfo info )
 		{
-			if ( info.AuthTicket == null || info.AuthTicket.Length == 0 )
+			if ( System.ServerProtocol >= Protocol.EarlySteamAuth )
 			{
-				Close( (int)NetConnectionEnd.Misc_SteamConnectivity, "Invalid Auth Ticket" );
+				var validation = earlyValidation;
+				earlyValidation = null;
+				if ( validation is null || validationHandshake != info.HandshakeId || authSessionId != info.SteamId.ValueUnsigned )
+				{
+					Close( (int)NetConnectionEnd.Misc_SteamConnectivity, "Invalid Auth Ticket" );
+					return false;
+				}
+
+				if ( !await validation ) return false;
+			}
+			else if ( !await ValidateTicketAsync( info.SteamId, info.AuthTicket ) )
+			{
 				return false;
 			}
 
-			var currentPlayerCount = All.Count( c => c.State >= ChannelState.Welcome );
-			var maxPlayers = System.Config.MaxPlayers;
-
-			if ( currentPlayerCount >= maxPlayers )
+			if ( !IsValid || HandshakeId != info.HandshakeId || !HasRoom() ) return false;
+			if ( authSessionId != info.SteamId.ValueUnsigned )
 			{
-				Close( (int)NetConnectionEnd.App_Generic, "Server Full" );
+				Close( 0, "Expired Session" );
 				return false;
 			}
-
-			if ( !await ValidateTicketAsync( info ) ) return false;
 
 			// Let's see if we have another connection with this Steam Id. They might have
 			// crashed, so let's kick the old one.
@@ -147,9 +169,14 @@ internal static partial class SteamNetwork
 			return await base.OnReceiveUserInfo( info );
 		}
 
-		private async Task<bool> ValidateTicketAsync( UserInfo info )
+		private async Task<bool> ValidateTicketAsync( ulong steamId, byte[] ticket )
 		{
-			if ( !IsValid ) return false;
+			if ( !IsValid || !HasRoom() ) return false;
+			if ( ticket is not { Length: > 0 } )
+			{
+				Close( (int)NetConnectionEnd.Misc_SteamConnectivity, "Invalid Auth Ticket" );
+				return false;
+			}
 
 			if ( awaitingTicket is not null || authSessionId.HasValue )
 			{
@@ -158,7 +185,7 @@ internal static partial class SteamNetwork
 			}
 
 			// A reconnect takes over the previous socket's native session before starting its own.
-			if ( authSessions.TryGetValue( info.SteamId, out var previous ) )
+			if ( authSessions.TryGetValue( steamId, out var previous ) )
 			{
 				if ( previous.awaitingTicket is not null )
 				{
@@ -171,19 +198,19 @@ internal static partial class SteamNetwork
 
 			var completion = new TaskCompletionSource<(AuthResponse Result, ulong Owner)>( TaskCreationOptions.RunContinuationsAsynchronously );
 			awaitingTicket = completion;
-			authSessions.Add( info.SteamId, this );
+			authSessions.Add( steamId, this );
 
 			try
 			{
-				var result = Services.Auth.BeginAuthSession( info.SteamId, info.AuthTicket );
+				var result = Services.Auth.BeginAuthSession( steamId, ticket );
 				if ( result != BeginAuthResult.OK )
 				{
-					authSessions.Remove( info.SteamId );
+					authSessions.Remove( steamId );
 					Close( 0, result.ToString() );
 					return false;
 				}
 
-				authSessionId = info.SteamId;
+				authSessionId = steamId;
 				var response = await completion.Task.WaitAsync( TimeSpan.FromSeconds( 30 ) );
 				if ( !IsValid ) return false;
 

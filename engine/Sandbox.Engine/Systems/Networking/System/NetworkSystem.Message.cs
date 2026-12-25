@@ -489,8 +489,7 @@ internal partial class NetworkSystem
 	}
 
 	/// <summary>
-	/// A response to something we asked this connection, or a packed <see cref="UserInfo"/>, <see cref="CachedUserInfo"/> or
-	/// <see cref="RestartHandshakeMsg"/>, judged from the type id before anything is deserialized.
+	/// A response to something we requested, or a handshake message identified before deserialization.
 	/// </summary>
 	internal bool IsHandshakePayload( ref NetworkMessage msg, Guid responseTo )
 	{
@@ -507,6 +506,7 @@ internal partial class NetworkSystem
 
 		return header == BytePack.Identifier.Runtime
 			&& (identity == TypeLibrary.GetType<UserInfo>()?.Identity || identity == TypeLibrary.GetType<CachedUserInfo>()?.Identity
+				|| identity == TypeLibrary.GetType<SteamJoinTicket>()?.Identity
 				|| identity == TypeLibrary.GetType<RestartHandshakeMsg>()?.Identity);
 	}
 
@@ -670,7 +670,7 @@ internal partial class NetworkSystem
 				return;
 			}
 
-			if ( unadmitted && obj is not (UserInfo or CachedUserInfo or RestartHandshakeMsg) )
+			if ( unadmitted && obj is not (UserInfo or CachedUserInfo or SteamJoinTicket or RestartHandshakeMsg) )
 				return;
 
 			if ( typeMessageHandlers.TryGetValue( obj.GetType(), out var h ) )

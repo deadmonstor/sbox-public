@@ -37,6 +37,7 @@ internal partial class NetworkSystem
 	{
 		ServerProtocol = Protocol.Network;
 		AddHandler<ServerInfo>( On_Handshake_ServerInfo );
+		AddHandler<SteamJoinTicket>( On_Handshake_SteamTicket );
 		AddHandler<UserInfo>( ( msg, source, _ ) => On_Handshake_ClientInfo( msg, source, null ) );
 		AddHandler<CachedUserInfo>( ( msg, source, _ ) => On_Handshake_ClientInfo( msg.User, source, msg.Manifest ) );
 		ClientHandshakeEnded += () => _joinCache = null;
@@ -133,6 +134,16 @@ internal partial class NetworkSystem
 			output.Password = password;
 		}
 
+		if ( ServerProtocol >= Protocol.EarlySteamAuth && source is SteamNetwork.AuthenticatedConnection )
+		{
+			source.SendMessage( new SteamJoinTicket( msg.HandshakeId, output.SteamId, output.AuthTicket ) );
+			output.AuthTicket = null;
+		}
+
+		var cacheTask = ServerProtocol >= Protocol.JoinTableManifests && IGameInstanceDll.Current is not null
+			? JoinTableCache.OpenAsync( source )
+			: null;
+
 		log.Trace( $"Server Id is {source.Id}" );
 		log.Trace( $"Map is {msg.MapName} ({msg.Map})" );
 		log.Trace( $"Server Name is {msg.ServerName}" );
@@ -211,9 +222,9 @@ internal partial class NetworkSystem
 		InstallStringTables();
 		log.Trace( $"Fetching Server Data.." );
 
-		if ( ServerProtocol >= Protocol.JoinTableManifests )
+		if ( cacheTask is not null )
 		{
-			var cache = await JoinTableCache.OpenAsync( source );
+			var cache = await cacheTask;
 			if ( !IsLoadingServerInfo() ) return;
 			_joinCache = cache;
 		}
@@ -281,6 +292,14 @@ internal partial class NetworkSystem
 
 		Networking.Password = "";
 		return true;
+	}
+
+	void On_Handshake_SteamTicket( SteamJoinTicket msg, Connection source, Guid msgId )
+	{
+		if ( !IsHost || ServerProtocol < Protocol.EarlySteamAuth || source is not SteamNetwork.SocketConnection socket ) return;
+		if ( source.HandshakeId != msg.HandshakeId || source.State != Connection.ChannelState.LoadingServerInformation ) return;
+
+		socket.BeginAuthentication( msg );
 	}
 
 	async Task On_Handshake_ClientInfo( UserInfo msg, Connection source, byte[] manifest )

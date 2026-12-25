@@ -46,6 +46,9 @@ struct MapNameMsg
 }
 
 [Expose]
+internal record struct SteamJoinTicket( Guid HandshakeId, ulong SteamId, byte[] Ticket );
+
+[Expose]
 internal record struct CachedUserInfo( UserInfo User, byte[] Manifest );
 
 [Expose]

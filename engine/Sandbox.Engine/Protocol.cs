@@ -13,7 +13,9 @@ public static class Protocol
 	/// <summary>
 	/// The protocol we host on and require from joining clients.
 	/// </summary>
-	public static int Network => JoinTableManifests;
+	public static int Network => EarlySteamAuth;
+
+	internal const int EarlySteamAuth = 1137;
 
 	internal const int JoinTableManifests = 1136;
 
@@ -25,7 +27,7 @@ public static class Protocol
 	/// </summary>
 	internal const int RelayLimits = 1135;
 
-	internal static bool CanJoin( int protocol ) => protocol == Network || protocol is 1135 or 1134 or LegacyNetwork;
+	internal static bool CanJoin( int protocol ) => protocol == Network || protocol is JoinTableManifests or 1135 or 1134 or LegacyNetwork;
 }
 
 // Api Versions
@@ -53,6 +55,7 @@ public static class Protocol
 
 
 // Network Versions
+// 1137. 25 December 2026 - Steam socket clients send their ticket before loading the game package
 // 1136. 25 December 2026 - Joining clients advertise cached script and file hashes; table snapshots can reference them
 // 1135. 23 December 2026 - Clients and the host send each other several relayed messages in one, MulticastParts
 // 1134. 16 December 2026 - Zstandard compression for large snapshots
