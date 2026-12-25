@@ -1093,6 +1093,9 @@ public sealed unsafe partial class Device : IDisposable
 	/// <summary>Reset <see cref="PeakDeviceLocalUsed"/> to the current usage.</summary>
 	public void ResetPeakDeviceLocal() => Allocator.ResetPeaks();
 
+	/// <summary>Let existing spares on the heap measured by <see cref="DeviceLocalMemory"/> expire at the normal paced rate.</summary>
+	public void TrimDeviceLocalSpares() => Allocator.EndRelaxedRetention( LargestDeviceLocalHeap() );
+
 	/// <summary>Release bulk unload scratch space and let empty host and device blocks expire at the normal paced rate.</summary>
 	public void TrimAfterGameClose()
 	{

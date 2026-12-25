@@ -177,6 +177,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 		heapHostVisible = new long[heapCount];
 		heapMapped = new long[heapCount];
 		heapPressured = new bool[heapCount];
+		endRelaxedBefore = new long[heapCount];
 		heapSpareBytes = new long[heapCount];
 		heapImageSpareBytes = new long[heapCount];
 		for ( int i = 0; i < heapCount; i++ ) driverBudget[i] = (long)(properties.Heap( i ).size / 10 * 8);
@@ -1222,12 +1223,17 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// <summary><see cref="SparesFreedPerTrim"/> for a device's allocator.</summary>
 	public const int DeviceSparesFreedPerTrim = 2;
 
-	long endRelaxedBefore;
+	readonly long[] endRelaxedBefore;
 
-	/// <summary>Use the normal idle timeout for blocks already empty, even on heaps with room to spare.</summary>
-	internal void EndRelaxedRetention()
+	/// <summary>Use the normal idle timeout for blocks already empty on the given heap, or all heaps if omitted.</summary>
+	internal void EndRelaxedRetention( int? heap = null )
 	{
-		lock ( allocationLock ) endRelaxedBefore = System.Diagnostics.Stopwatch.GetTimestamp();
+		lock ( allocationLock )
+		{
+			var now = System.Diagnostics.Stopwatch.GetTimestamp();
+			if ( heap is { } index ) endRelaxedBefore[index] = now;
+			else Array.Fill( endRelaxedBefore, now );
+		}
 	}
 
 	/// <summary>
@@ -1246,7 +1252,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 			{
 				var block = spares[i];
 				var heap = HeapOf( block );
-				var seconds = block.EmptySinceTicks > endRelaxedBefore && Relaxed( heap ) ? RelaxedSpareSeconds : SpareSeconds;
+				var seconds = block.EmptySinceTicks > endRelaxedBefore[heap] && Relaxed( heap ) ? RelaxedSpareSeconds : SpareSeconds;
 				if ( !OverBudget( heap ) && (frame - block.EmptySince < SpareFrames || (seconds > 0 && System.Diagnostics.Stopwatch.GetElapsedTime( block.EmptySinceTicks ).TotalSeconds < seconds)) )
 				{
 					i++;

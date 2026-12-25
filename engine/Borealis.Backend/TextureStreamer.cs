@@ -1276,6 +1276,25 @@ internal sealed class TextureStreamer
 		var projected = ResidentBytes + growing - shrinking;
 		var limit = pool.Update( now, projected, room, headroom, budget / 10 );
 		(available, videoGrow, budgetGrow) = Admit( videoRoom, budget / 10, unmade, returning, budgetLeft, budgetMargin, growing, shrinking, limit - ResidentBytes );
+
+		if ( Frame % Device.MemoryBudgetFrames == 0 && Frame >= growAfter && builds.Count == 0 )
+			ReclaimSparesForGrowth( videoGrow + returning, budgetLeft - budgetMargin );
+	}
+
+	// The adaptive pool can itself be stalled by empty blocks. Check the explicit texture budget independently.
+	void ReclaimSparesForGrowth( long videoRoom, long textureRoom )
+	{
+		if ( textureRoom <= 0 ) return;
+
+		foreach ( var texture in growable )
+		{
+			if ( texture.Forgotten || texture.Reachable >= texture.ResidentTop ) continue;
+			var nextMip = texture.MipBytes[texture.ResidentTop - 1];
+			if ( nextMip > textureRoom || texture.ResidentBytes + nextMip <= videoRoom ) continue;
+
+			device.Gpu.TrimDeviceLocalSpares();
+			return;
+		}
 	}
 
 	AdaptivePool pool;
