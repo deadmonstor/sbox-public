@@ -70,15 +70,23 @@ public class CompilerOutput
 
 	internal void WritePrecompiled( string directory, bool includeArchive = false )
 	{
+		var path = Path.Combine( directory, Compiler.AssemblyName );
+		WritePrecompiledAssembly( path + ".dll" );
+		if ( includeArchive )
+			File.WriteAllBytes( path + ".cll", GetArchiveBytes() );
+	}
+
+	// Keep the join variant out of package scans for *.dll.
+	internal static string JoinAssemblyPath( string archivePath ) => Path.ChangeExtension( archivePath, "join.bin" );
+
+	internal void WritePrecompiledAssembly( string path )
+	{
 		if ( Compiler.PrepareCacheKey && CacheKey is null )
 			throw new InvalidOperationException( $"Missing build inputs for {Compiler.AssemblyName}." );
 
-		var path = Path.Combine( directory, Compiler.AssemblyName );
-		File.WriteAllBytes( path + ".dll", AssemblyData );
+		File.WriteAllBytes( path, AssemblyData );
 		if ( CacheKey is not null )
-			File.WriteAllBytes( path + ".sha256", CodeArchiveCacheKey.Checksum( CacheKey, AssemblyData ) );
-		if ( includeArchive )
-			File.WriteAllBytes( path + ".cll", GetArchiveBytes() );
+			File.WriteAllBytes( Path.ChangeExtension( path, ".sha256" ), CodeArchiveCacheKey.Checksum( CacheKey, AssemblyData ) );
 	}
 
 	/// <summary>

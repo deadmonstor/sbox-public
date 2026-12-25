@@ -345,7 +345,7 @@ internal partial class GameInstanceDll
 		return archives;
 	}
 
-	static void QueueCodeArchive( CompileGroup group, CodeArchive archive, byte[] archiveBytes, LoadedAssembly[] installed = null )
+	void QueueCodeArchive( CompileGroup group, CodeArchive archive, byte[] archiveBytes, LoadedAssembly[] installed = null )
 	{
 		var compiler = group.GetOrCreateCompiler( archive.CompilerName );
 		var local = installed?.FirstOrDefault( a => a.Name == compiler.AssemblyName && a.CodeArchiveBytes.AsSpan().SequenceEqual( archiveBytes ) );
@@ -359,6 +359,7 @@ internal partial class GameInstanceDll
 		}
 
 		Project.ConfigureAssemblyCache( compiler );
+		compiler.PrecompiledAssemblyPath = CodeArchiveTable.GetJoinAssemblyPath( compiler.AssemblyName, archiveBytes );
 		compiler.UpdateFromArchive( archive, archiveBytes );
 	}
 

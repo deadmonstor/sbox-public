@@ -375,7 +375,7 @@ public partial class Project
 	internal static bool IsRetailGameRuntime => Application.IsRetail && !Application.IsEditor && !Application.IsUnitTest &&
 		!Application.IsStandalone && (!Application.IsHeadless || Application.IsDedicatedServer);
 
-	static bool IsRetailGameClient => IsRetailGameRuntime && !Application.IsHeadless;
+	internal static bool IsRetailGameClient => IsRetailGameRuntime && !Application.IsHeadless;
 
 	internal const string MenuProject = "addons/menu/.sbproj";
 	internal const string SandboxProject = "addons/sandbox/sandbox.sbproj";

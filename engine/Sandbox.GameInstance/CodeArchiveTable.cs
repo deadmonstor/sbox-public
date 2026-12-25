@@ -2,6 +2,7 @@ using Sandbox.Network;
 using Sandbox.Utility;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 
 namespace Sandbox;
@@ -19,6 +20,7 @@ internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 	{
 		internal readonly CodeArchiveHash Checksum = checksum;
 		internal (string Path, byte[] Bytes) Download;
+		internal string JoinAssemblyPath;
 	}
 
 	CodeArchiveHash ChecksumOf( Entry entry ) => UseSha256
@@ -44,6 +46,24 @@ internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 		}
 	}
 
+	internal string GetJoinAssemblyPath( string name, byte[] source )
+	{
+		return Entries.GetValueOrDefault( name ) is AdvertisedArchive entry && entry.Data == source
+			? entry.JoinAssemblyPath : null;
+	}
+
+	static string BundledArchivePath( AdvertisedArchive entry )
+	{
+		if ( entry.Checksum.Sha256 is null || entry.Name != "package.facepunch.sandbox" || !Project.IsRetailGameClient )
+			return null;
+
+		if ( Application.GamePackage is not LocalPackage { Project: { } project }
+			|| Project.BundledProjectPath( project.ConfigFilePath ) != Project.SandboxProject )
+			return null;
+
+		return Path.Combine( project.GetRootPath(), ".bin", "package.facepunch.sandbox.cll" );
+	}
+
 	internal async Task<bool> ResolveAsync( Connection host, LoadedAssembly[] loaded, CancellationToken token )
 	{
 		foreach ( var entry in Entries.Values.OfType<AdvertisedArchive>().ToArray() )
@@ -53,6 +73,23 @@ internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 			var bytes = loaded.FirstOrDefault( a => a.Name == entry.Name )?.CodeArchiveBytes;
 			if ( bytes is null || !entry.Checksum.Matches( bytes ) )
 			{
+				if ( BundledArchivePath( entry ) is { } bundled )
+				{
+					var installed = await Task.Run( () =>
+					{
+						var archive = CompilerOutput.ReadPrecompiledFile( bundled, CodeArchive.MaxUnpackedSize );
+						return archive is not null && entry.Checksum.Matches( archive ) ? archive : null;
+					}, token );
+					token.ThrowIfCancellationRequested();
+					if ( !IsPending( entry ) ) continue;
+					if ( installed is not null )
+					{
+						entry.Data = installed;
+						entry.JoinAssemblyPath = CompilerOutput.JoinAssemblyPath( bundled );
+						continue;
+					}
+				}
+
 				var path = CodeArchiveCache.GetPath( host, entry.Checksum );
 				bytes = path is null ? null : await CodeArchiveCache.ReadAsync( path, entry.Checksum, token );
 				token.ThrowIfCancellationRequested();

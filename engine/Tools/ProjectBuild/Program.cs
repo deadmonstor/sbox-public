@@ -72,7 +72,10 @@ class Program
 			if ( Project.BundledProjectPath( project.ConfigFilePath ) is { } bundled )
 			{
 				Directory.CreateDirectory( directory );
-				project.Compiler.Output.WritePrecompiled( directory, bundled == Project.SandboxProject );
+				var output = project.Compiler.Output;
+				output.WritePrecompiled( directory, bundled == Project.SandboxProject );
+				if ( bundled == Project.SandboxProject && !BuildJoinAssembly( output, directory ) )
+					return 1;
 			}
 			else if ( !CopyCompilerOutput( project, directory ) )
 			{
@@ -81,6 +84,25 @@ class Program
 			Console.WriteLine( $"ProjectBuild: compiled to {directory}" );
 		}
 		return 0;
+	}
+
+	static bool BuildJoinAssembly( CompilerOutput output, string directory )
+	{
+		var bytes = output.GetArchiveBytes();
+		var archive = new CodeArchive( bytes );
+		using var group = new CompileGroup( "server" ) { IsRuntime = true, OptimizeArchives = true };
+		var compiler = group.GetOrCreateCompiler( archive.CompilerName );
+		compiler.PrepareCacheKey = true;
+		compiler.UpdateFromArchive( archive, bytes );
+		if ( !SyncContext.RunBlocking( group.BuildAsync() ) )
+		{
+			Console.Error.WriteLine( group.BuildResult.BuildDiagnosticsString() );
+			return false;
+		}
+
+		var path = Path.Combine( directory, $"{compiler.AssemblyName}.cll" );
+		compiler.Output.WritePrecompiledAssembly( CompilerOutput.JoinAssemblyPath( path ) );
+		return true;
 	}
 
 	/// <summary>

@@ -99,10 +99,11 @@ partial class Compiler
 		var fastHotload = Group.AllowFastHotload;
 		var runtime = Group.IsRuntime;
 
-		// Hotload always rebuilds. Only installed source can use the bundled assembly.
-		var local = Output is null && (received is null || received.Bytes is not null) ? DiskCache : null;
-		var dll = Output is null && received is null ? PrecompiledAssemblyPath : null;
-		var fallback = dll is not null && AllowPrecompiledFallback;
+		// Received archives require an exact cache key. Only local projects can fall back to different source.
+		var cacheable = Output is null && (received is null || received.Bytes is not null);
+		var local = cacheable ? DiskCache : null;
+		var dll = cacheable ? PrecompiledAssemblyPath : null;
+		var fallback = received is null && dll is not null && AllowPrecompiledFallback;
 
 		output.Version = new Version( 0, 0, Interlocked.Increment( ref compileCounter ), 0 );
 
