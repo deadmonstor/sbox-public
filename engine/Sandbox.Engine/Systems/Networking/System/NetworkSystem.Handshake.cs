@@ -227,6 +227,8 @@ internal partial class NetworkSystem
 			var cache = await cacheTask;
 			if ( !IsLoadingServerInfo() ) return;
 			_joinCache = cache;
+			if ( cache?.LargeFiles is { } manifestFiles )
+				_largeFiles?.BeginPrecheck( this, manifestFiles );
 		}
 
 		output.HandshakeId = msg.HandshakeId;
@@ -474,7 +476,8 @@ internal partial class NetworkSystem
 			&& local.State == Connection.ChannelState.Welcome;
 
 		if ( !IsWaitingForTables() || IGameInstanceDll.Current is not { } instance ) return;
-		_joinCache?.Save( tables );
+		_largeFiles?.CancelPrecheck();
+		_joinCache?.Save( tables, _largeFiles?.StringTable );
 		_joinCache = null;
 		LoadingScreen.Title = "Loading Network Tables";
 		var tablesLoaded = await instance.LoadNetworkTables( this );

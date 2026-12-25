@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 namespace Sandbox.Network;
 
 /// <summary>
-/// The previous join's file contents, in the order advertised to this host. Only the host supplies names.
+/// Cached file contents advertised to this host, followed by a local-only manifest for speculative reads.
 /// </summary>
 internal sealed class JoinTableCache
 {
@@ -13,10 +13,13 @@ internal sealed class JoinTableCache
 	const int MaxBytes = 32 * 1024 * 1024;
 	const int MinEntry = 256;
 	const int MaxPacks = 16;
+	const int MaxLargeManifestBytes = 1024 * 1024;
+	const long MaxPrecheckBytes = 512 * 1024 * 1024;
 
 	readonly string path;
 	byte[][] contents = [];
 	internal byte[] Manifest { get; private set; } = [];
+	internal NetworkAssetManifest LargeFiles { get; private set; }
 	int hits;
 
 	JoinTableCache( string path ) => this.path = path;
@@ -42,7 +45,7 @@ internal sealed class JoinTableCache
 			using var file = File.OpenRead( path );
 			using var reader = new BinaryReader( file );
 			var count = reader.ReadInt32();
-			if ( count is <= 0 or > MaxEntries ) return;
+			if ( count is < 0 or > MaxEntries ) return;
 
 			var data = new byte[count][];
 			var manifest = new byte[count * SHA256.HashSizeInBytes];
@@ -60,8 +63,22 @@ internal sealed class JoinTableCache
 
 			contents = data;
 			Manifest = manifest;
+
+			// Older packs end here. A damaged suffix doesn't invalidate the independently hashed slots.
+			var lengthLeft = file.Length - file.Position;
+			if ( lengthLeft is <= 0 or > MaxLargeManifestBytes ) return;
+
+			var assets = NetworkAssetManifest.Decode( reader.ReadBytes( (int)lengthLeft ), default );
+			if ( assets.Files.Count > MaxEntries ) return;
+			var budget = MaxPrecheckBytes;
+			foreach ( var info in assets.Files.Values )
+			{
+				if ( info.Size > budget ) return;
+				budget -= info.Size;
+			}
+			LargeFiles = assets;
 		}
-		catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException ) { }
+		catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException or InvalidDataException ) { }
 	}
 
 	internal sealed class Index
@@ -109,7 +126,30 @@ internal sealed class JoinTableCache
 		return data;
 	}
 
-	internal void Save( List<StringTable> tables )
+	static Dictionary<string, LargeNetworkFiles.LargeFileInfo> CaptureLargeFiles( StringTable table )
+	{
+		if ( table is null || table.Entries.Count < 2 ) return null;
+
+		var files = new Dictionary<string, LargeNetworkFiles.LargeFileInfo>( Math.Min( MaxEntries, table.Entries.Count ) );
+		var remaining = MaxLargeManifestBytes - sizeof( byte ) - sizeof( int );
+		var entrySize = Marshal.SizeOf<LargeNetworkFiles.LargeFileInfo>();
+		var budget = MaxPrecheckBytes;
+		foreach ( var entry in table.Entries.Values )
+		{
+			if ( entry.Data?.Length != entrySize || !NetworkAssetManifest.IsAsset( entry.Name ) ) continue;
+			var info = MemoryMarshal.Read<LargeNetworkFiles.LargeFileInfo>( entry.Data );
+			if ( info.Size <= 0 || info.Size > budget ) continue;
+
+			remaining -= sizeof( int ) + System.Text.Encoding.UTF8.GetByteCount( entry.Name ) + entrySize;
+			if ( remaining < 0 ) break;
+			budget -= info.Size;
+			files.Add( entry.Name, info );
+			if ( files.Count == MaxEntries ) break;
+		}
+		return files.Count > 0 ? files : null;
+	}
+
+	internal void Save( List<StringTable> tables, StringTable largeFiles )
 	{
 		var data = new List<byte[]>();
 		var remaining = MaxBytes;
@@ -126,13 +166,21 @@ internal sealed class JoinTableCache
 			if ( data.Count == MaxEntries ) break;
 		}
 
-		if ( data.Count == 0 ) return;
-		var unchanged = hits == contents.Length && hits == data.Count;
+		var files = CaptureLargeFiles( largeFiles );
+		var previous = LargeFiles?.Bytes;
+		if ( data.Count == 0 && files is null && previous is null ) return;
+
+		var slotsUnchanged = hits == contents.Length && hits == data.Count;
 		var destination = path;
-		_ = Task.Run( () => Store( destination, unchanged ? null : data ) );
+		_ = Task.Run( () =>
+		{
+			var suffix = files is null ? null : NetworkAssetManifest.Encode( files );
+			var unchanged = slotsUnchanged && suffix.AsSpan().SequenceEqual( previous );
+			Store( destination, unchanged ? null : data, suffix );
+		} );
 	}
 
-	static void Store( string path, List<byte[]> data )
+	static void Store( string path, List<byte[]> data, byte[] suffix )
 	{
 		try
 		{
@@ -154,6 +202,7 @@ internal sealed class JoinTableCache
 						writer.Write( bytes.Length );
 						writer.Write( bytes );
 					}
+					if ( suffix is not null ) writer.Write( suffix );
 				}
 				File.Move( temp, path, overwrite: true );
 			}

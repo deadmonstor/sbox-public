@@ -1,6 +1,7 @@
 ﻿using Sandbox.Internal;
 using Sandbox.Network;
 using Sandbox.Diagnostics;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -43,6 +44,7 @@ internal partial class LargeNetworkFiles
 	/// </summary>
 	public void Reset()
 	{
+		CancelPrecheck();
 		Resetting?.Invoke();
 		var reads = Task.WhenAll( patched.Select( mount => mount.PendingReads ).Concat( liveReads ) );
 		RestoreMounts();
@@ -141,6 +143,86 @@ internal partial class LargeNetworkFiles
 		RedirectFileSystem?.RemoveRedirect( entry.Name );
 	}
 
+	// A match is local to one handshake. Only the incoming snapshot can publish a redirect or queue a download.
+	sealed class Precheck( NetworkSystem owner )
+	{
+		readonly record struct Match( LargeFileInfo Info, string Path, DateTime Written );
+		readonly ConcurrentDictionary<string, Match> matches = new();
+		readonly CancellationTokenSource lifetime = new();
+		internal readonly NetworkSystem Owner = owner;
+		internal int Hits;
+
+		internal void Start( BaseFileSystem mounted, NetworkAssetManifest previous )
+		{
+			var options = new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = lifetime.Token };
+			_ = System.Threading.Tasks.Parallel.ForEachAsync( previous.Files, options, ( entry, token ) =>
+			{
+				try
+				{
+					Check( mounted, entry.Key, entry.Value, token );
+				}
+				catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException ) { }
+				return ValueTask.CompletedTask;
+			} );
+		}
+
+		void Check( BaseFileSystem mounted, string name, LargeFileInfo info, CancellationToken token )
+		{
+			// Pin the selected stream, not the mount graph, for the duration of the read.
+			Stream stream;
+			using ( BaseFileSystem.KeepMountsStable() )
+			{
+				token.ThrowIfCancellationRequested();
+				stream = mounted.OpenRead( name );
+			}
+
+			using ( stream )
+			{
+				if ( stream is not FileStream file || file.Length != info.Size ) return;
+				var written = File.GetLastWriteTimeUtc( file.SafeFileHandle );
+				if ( Utility.Crc64.FromStream( file, token ) == info.CRC )
+					matches[name] = new( info, file.Name, written );
+			}
+		}
+
+		internal bool Matches( BaseFileSystem mounted, AdvertisedFile file )
+		{
+			if ( !matches.TryGetValue( file.Name, out var match ) || match.Info != file.Info ) return false;
+			if ( mounted.GetFullPath( file.Name ) != match.Path ) return false;
+			var current = new FileInfo( match.Path );
+			if ( !current.Exists || current.Length != file.Info.Size || current.LastWriteTimeUtc != match.Written ) return false;
+
+			Interlocked.Increment( ref Hits );
+			return true;
+		}
+
+		internal void Cancel()
+		{
+			lifetime.Cancel();
+			lifetime.Dispose();
+		}
+	}
+
+	Precheck precheck;
+
+	internal void BeginPrecheck( NetworkSystem system, NetworkAssetManifest previous )
+	{
+		CancelPrecheck();
+		if ( Application.IsEditor ) return;
+
+		precheck = new( system );
+		system.ClientHandshakeEnded += CancelPrecheck;
+		precheck.Start( EngineFileSystem.Mounted, previous );
+	}
+
+	internal void CancelPrecheck()
+	{
+		if ( precheck is null ) return;
+		precheck.Owner.ClientHandshakeEnded -= CancelPrecheck;
+		precheck.Cancel();
+		precheck = null;
+	}
+
 	static readonly ProfileScope CpuReadInitialFiles = new( "Join.CheckInitialLargeFiles" );
 	static readonly ProfileScope CpuParallelInitialFiles = new( "Join.ParallelInitialLargeFiles" );
 
@@ -149,19 +231,21 @@ internal partial class LargeNetworkFiles
 		Log.Info( "Checking for network files.." );
 		var sw = System.Diagnostics.Stopwatch.StartNew();
 
+		var completed = precheck;
+		CancelPrecheck();
 		using ( CpuReadInitialFiles.Start() )
 		{
-			if ( !TryRefreshInitialFiles() )
+			if ( !TryRefreshInitialFiles( completed ) )
 				Refresh();
 		}
 
-		Log.Info( $"..done in {sw.Elapsed.TotalSeconds:0.00}s" );
+		Log.Info( $"..done in {sw.Elapsed.TotalSeconds:0.00}s ({completed?.Hits ?? 0}/{StringTable.Entries.Count} prechecked)" );
 	}
 
 	readonly record struct AdvertisedFile( string Name, LargeFileInfo Info );
 	readonly record struct LocalCopy( bool MatchesMounted, string CachePath );
 
-	bool TryRefreshInitialFiles()
+	bool TryRefreshInitialFiles( Precheck completed )
 	{
 		if ( Application.IsEditor || StringTable.Entries.Count <= 1 ) return false;
 
@@ -186,8 +270,13 @@ internal partial class LargeNetworkFiles
 		try
 		{
 			using var parallel = CpuParallelInitialFiles.Start();
-			JobDispatcher.For( files.Length, (mounted, files, copies), static ( input, i ) =>
-				input.copies[i] = FindLocalCopy( input.mounted, input.files[i].Name, input.files[i].Info ), itemsPerBatch: 1, maxDegreeOfParallelism: 8 );
+			JobDispatcher.For( files.Length, (mounted, files, copies, completed), static ( input, i ) =>
+			{
+				var file = input.files[i];
+				input.copies[i] = input.completed?.Matches( input.mounted, file ) == true
+					? new LocalCopy( true, null )
+					: FindLocalCopy( input.mounted, file.Name, file.Info );
+			}, itemsPerBatch: 1, maxDegreeOfParallelism: 8 );
 		}
 		catch ( IOException )
 		{

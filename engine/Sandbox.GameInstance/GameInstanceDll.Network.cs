@@ -270,7 +270,7 @@ internal partial class GameInstanceDll
 		system.InstallTable( NetworkedSmallFiles.StringTable );
 		system.InstallTable( NetworkedConfigFiles.StringTable );
 		system.InstallTable( NetworkedLangFiles.StringTable );
-		system.InstallTable( NetworkedLargeFiles.StringTable );
+		system.InstallTable( NetworkedLargeFiles );
 		NetworkedLargeFiles.Sources = NetworkSources;
 		system.InstallTable( ReplicatedConvars.StringTable );
 		system.InstallTable( ConfigTable );

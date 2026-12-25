@@ -27,6 +27,13 @@ internal partial class NetworkSystem
 	// Registration order is transmission order: package requirements must precede scripts that use them.
 	readonly List<StringTable> tables = new();
 	JoinTableCache _joinCache;
+	LargeNetworkFiles _largeFiles;
+
+	internal void InstallTable( LargeNetworkFiles files )
+	{
+		_largeFiles = files;
+		InstallTable( files.StringTable );
+	}
 
 	internal Action UninstallGameTables { private get; set; }
 
