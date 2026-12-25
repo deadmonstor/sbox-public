@@ -113,6 +113,10 @@ public sealed partial class VideoPlayer : IDisposable, IWeakInteropHandle, IText
 	bool _tracksPresentation;
 	internal int LastPresented => _tracksPresentation ? (int)Math.Min( Application.FrameCount - _lastPresentedFrame, 1000UL ) : Texture?.LastUsed ?? 0;
 
+	// UI ticks before it paints. Advancing past the first missed draw can drop frames across a load
+	// and leave the decoder paused on a timestamp gap. Native texture use is less precise.
+	internal bool IsPresented => LastPresented <= (_tracksPresentation ? 1 : 2);
+
 	void ITexturePresentation.TrackPresentation( bool presented ) => TrackPresentation( presented );
 
 	internal void TrackPresentation( bool presented )
