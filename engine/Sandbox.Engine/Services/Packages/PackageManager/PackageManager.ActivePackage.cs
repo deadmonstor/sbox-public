@@ -215,7 +215,7 @@ internal static partial class PackageManager
 				{
 					var directory = System.IO.Path.GetDirectoryName( file );
 					if ( !string.IsNullOrEmpty( directory ) ) archives.CreateDirectory( directory );
-					archives.WriteAllBytes( file, FileSystem.ReadAllBytes( $".bin/{file}" ).ToArray() );
+					archives.WriteAllBytes( file, FileSystem.ReadAllBytesArray( $".bin/{file}" ) );
 				}
 
 				AssemblyFileSystem.Mount( archives );
@@ -271,9 +271,8 @@ internal static partial class PackageManager
 		static readonly TimeSpan CompiledDllRetry = TimeSpan.FromSeconds( 10 );
 
 		/// <summary>
-		/// The package's dll compiled by the backend against our engine version, queueing the compile if nobody has
-		/// asked for it yet. With <paramref name="waitForCompile"/> it keeps asking until the compile is done.
-		/// Otherwise a pending build can use a previous download of this exact revision and engine version.
+		/// Resolve the backend's DLLs for this revision and engine version. With <paramref name="waitForCompile"/>
+		/// keep asking until they're ready if there's no complete cached build.
 		/// </summary>
 		private async Task<(MemoryFileSystem Dlls, string Error)> DownloadCompiledDllAsync( bool waitForCompile, CancellationToken token )
 		{
@@ -281,11 +280,19 @@ internal static partial class PackageManager
 			var revision = Package.Revision.VersionId;
 			var engineVersion = Sandbox.Engine.Protocol.Api;
 
-			// A revision's dlls for a version never change, so the last answer is good for installing offline
+			// A published revision's DLLs are immutable for a given engine API.
 			var cacheKey = $"dlls.{ident}.{revision}.{engineVersion}";
+			if ( Services.ServiceCache.TryReadDisk<ManifestSchema.File[]>( cacheKey, out var cached ) && cached.Length > 0 )
+			{
+				var result = await LoadCompiledDllsAsync( ident, cached, cacheOnly: true, token );
+				if ( result.Dlls is not null )
+				{
+					Log.Info( $"{ident}#{revision} loaded from the compiled package cache (API {engineVersion})." );
+					return result;
+				}
+			}
 
 			ManifestSchema.File[] files;
-			var cacheOnly = false;
 
 			try
 			{
@@ -306,13 +313,6 @@ internal static partial class PackageManager
 					}
 
 					var pending = response.Content?.Status == "Pending";
-					if ( pending && !waitForCompile && Services.ServiceCache.TryReadDisk( cacheKey, out files ) && files.Length > 0 )
-					{
-						// Don't wait for a download from an old URL. A missing or damaged file falls back to the archives.
-						cacheOnly = true;
-						break;
-					}
-
 					var reason = pending ? "it's still compiling" : $"{(int)response.StatusCode} {response.Content?.Error ?? response.Error?.Content}";
 
 					if ( !pending || !waitForCompile )
@@ -327,18 +327,19 @@ internal static partial class PackageManager
 			}
 			catch ( Exception e ) when ( !token.IsCancellationRequested )
 			{
-				if ( !Services.ServiceCache.TryReadDisk( cacheKey, out files ) )
+				if ( cached is not { Length: > 0 } )
 				{
 					Log.Warning( e, $"Couldn't fetch the compiled dll for {ident} ({e.Message})" );
 					return (null, e.Message);
 				}
+				files = cached;
 			}
 			finally
 			{
 				LoadingScreen.Subtitle = null;
 			}
 
-			return await LoadCompiledDllsAsync( ident, files, cacheOnly, token );
+			return await LoadCompiledDllsAsync( ident, files, cacheOnly: false, token );
 		}
 
 		internal static async Task<(MemoryFileSystem Dlls, string Error)> LoadCompiledDllsAsync( string ident, ManifestSchema.File[] files, bool cacheOnly, CancellationToken token )
@@ -365,9 +366,9 @@ internal static partial class PackageManager
 				}
 
 				// All or nothing - compiling the code archives brings its own copy of every assembly
-				if ( bytes is null || Crc64.FromBytes( bytes ) != Convert.ToUInt64( file.Crc, 16 ) )
+				if ( bytes is null )
 				{
-					Log.Warning( $"Compiled {file.Path} for {ident} didn't download intact" );
+					if ( !cacheOnly ) Log.Warning( $"Compiled {file.Path} for {ident} didn't download intact" );
 					return (null, $"{file.Path} didn't download intact");
 				}
 
@@ -396,11 +397,9 @@ internal static partial class PackageManager
 			if ( cacheOnly ) return null;
 
 			var bytes = await Sandbox.Utility.Web.GrabFile( file.Url, token );
-			if ( bytes is not null && Crc64.FromBytes( bytes ) == crc )
-			{
-				AssetDownloadCache.StoreFile( file.Path, crc, bytes );
-			}
+			if ( bytes is null || Crc64.FromBytes( bytes ) != crc ) return null;
 
+			AssetDownloadCache.StoreFile( file.Path, crc, bytes );
 			return bytes;
 		}
 

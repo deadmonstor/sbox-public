@@ -292,20 +292,19 @@ internal static partial class PackageManager
 	}
 
 	/// <summary>
-	/// The code archives of the compiled assemblies a published package and its references have installed.
-	/// Local projects have none: a joining client always builds those from the host's archive.
+	/// Published source archives are usable even when the corresponding backend DLLs aren't ready.
 	/// </summary>
-	internal static IEnumerable<(string Name, byte[] Archive)> InstalledArchives( string packageIdent, HashSet<string> seen = null )
+	internal static IEnumerable<(string Name, byte[] Archive, bool HasAssembly)> InstalledArchives( string packageIdent, HashSet<string> seen = null )
 	{
 		seen ??= new( StringComparer.OrdinalIgnoreCase );
 		if ( packageIdent is null || !seen.Add( packageIdent ) || Find( packageIdent ) is not { Package: not LocalPackage, AssemblyFileSystem: { } files } active )
 			yield break;
 
-		foreach ( var dll in files.FindFile( "", "*.dll", true ) )
+		foreach ( var archive in files.FindFile( "", "*.cll", true ) )
 		{
-			var archive = Path.ChangeExtension( dll, ".cll" );
-			if ( !dll.EndsWith( ".editor.dll", StringComparison.OrdinalIgnoreCase ) && files.FileExists( archive ) )
-				yield return (Path.GetFileNameWithoutExtension( dll ), files.ReadAllBytes( archive ).ToArray());
+			if ( archive.EndsWith( ".editor.cll", StringComparison.OrdinalIgnoreCase ) ) continue;
+			yield return (Path.GetFileNameWithoutExtension( archive ), files.ReadAllBytesArray( archive ),
+				files.FileExists( Path.ChangeExtension( archive, ".dll" ) ));
 		}
 
 		foreach ( var child in active.Package.EnumeratePackageReferences() )

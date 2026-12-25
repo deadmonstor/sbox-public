@@ -421,10 +421,7 @@ internal partial class GameInstanceDll
 		// Prevent Tick from loading assemblies while the join does its own enrollment.
 		using var pauseAssemblyLoading = PauseLoadingAssemblies();
 
-		// A joining client hasn't loaded its own copy of the game. If every archive it has installed
-		// is the host's, load the install as shipped. Otherwise all of the code comes from the host.
-		var installed = PackageManager.InstalledArchives( Application.GameIdent ).ToArray();
-		if ( installed.Length > 0 && installed.All( a => CodeArchiveTable.Advertises( a.Name, a.Archive ) ) )
+		if ( CodeArchiveTable.UseInstalledArchives( PackageManager.InstalledArchives( Application.GameIdent ) ) )
 		{
 			try { AssemblyEnroller.LoadPackage( Application.GameIdent ); }
 			catch ( Exception e ) { Log.Warning( e, $"Couldn't load the installed {Application.GameIdent}, using the host's code" ); }

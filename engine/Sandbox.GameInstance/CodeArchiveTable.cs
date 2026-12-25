@@ -128,14 +128,27 @@ internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 	}
 
 	/// <summary>
-	/// True if the host has this exact archive under this name.
+	/// Reuse sources individually, but only enroll a published package as a complete matching set.
 	/// </summary>
-	internal bool Advertises( string name, byte[] archive ) => Entries.GetValueOrDefault( name ) switch
+	internal bool UseInstalledArchives( IEnumerable<(string Name, byte[] Archive, bool HasAssembly)> installed )
 	{
-		{ Data: { } data } => data.AsSpan().SequenceEqual( archive ),
-		AdvertisedArchive advertised => advertised.Checksum.Matches( archive ),
-		_ => false
-	};
+		bool any = false, complete = true;
+		foreach ( var (name, archive, hasAssembly) in installed )
+		{
+			any = true;
+			var entry = Entries.GetValueOrDefault( name );
+			if ( entry?.Data is { } data )
+				complete &= data.AsSpan().SequenceEqual( archive );
+			else if ( entry is AdvertisedArchive advertised && advertised.Checksum.Matches( archive ) )
+				entry.Data = archive;
+			else
+				complete = false;
+
+			complete &= hasAssembly;
+		}
+
+		return any && complete;
+	}
 
 	bool IsPending( Entry entry ) => entry.Data is null && Entries.GetValueOrDefault( entry.Name ) == entry;
 
