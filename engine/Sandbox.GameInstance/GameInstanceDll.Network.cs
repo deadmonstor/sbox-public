@@ -247,8 +247,32 @@ internal partial class GameInstanceDll
 		ReleaseNetworkCompilers();
 		system.AddHandler<RequestCodeArchive>( CodeArchiveTable.OnRequest );
 		system.InstallTable( CodeArchiveTable );
+
+		// Another handshake may already have installed its own handlers on these shared tables.
+		system.UninstallGameTables = () =>
+		{
+			ServerPackages.StringTable.OnChangeOrAdd -= OnServerPackageChanged;
+			WorkshopItems.StringTable.OnChangeOrAdd -= OnWorkshopItemChanged;
+			ScriptTable.PostNetworkUpdate -= OnScriptsUpdated;
+		};
+
 		system.InstallTable( ServerPackages.StringTable );
-		ServerPackages.StringTable.OnChangeOrAdd = entry =>
+		ServerPackages.StringTable.OnChangeOrAdd = OnServerPackageChanged;
+		system.InstallTable( WorkshopItems.StringTable );
+		WorkshopItems.StringTable.OnChangeOrAdd = OnWorkshopItemChanged;
+		Game.Scripting.InitializeNetworking( ScriptTable, system.IsClient );
+		system.InstallTable( ScriptTable );
+		ScriptTable.PostNetworkUpdate = OnScriptsUpdated;
+		system.InstallTable( NetworkedSmallFiles.StringTable );
+		system.InstallTable( NetworkedConfigFiles.StringTable );
+		system.InstallTable( NetworkedLangFiles.StringTable );
+		system.InstallTable( NetworkedLargeFiles.StringTable );
+		NetworkedLargeFiles.Sources = NetworkSources;
+		system.InstallTable( ReplicatedConvars.StringTable );
+		system.InstallTable( ConfigTable );
+		ConfigTable.PostNetworkUpdate = UpdateConfigFromNetworkTable;
+
+		void OnServerPackageChanged( StringTable.Entry entry )
 		{
 			if ( _initialNetworkScriptsPublished && entry.Read<ServerPackages.PackageInfo>().ResourcesReady )
 			{
@@ -260,9 +284,9 @@ internal partial class GameInstanceDll
 			{
 				_ = ServerPackages.ClientInstallPackage( entry, reloadResources: false );
 			}
-		};
-		system.InstallTable( WorkshopItems.StringTable );
-		WorkshopItems.StringTable.OnChangeOrAdd = entry =>
+		}
+
+		void OnWorkshopItemChanged( StringTable.Entry entry )
 		{
 			if ( _initialNetworkScriptsPublished && entry.Read<WorkshopItems.ItemInfo>().ResourcesReady )
 			{
@@ -272,10 +296,9 @@ internal partial class GameInstanceDll
 			{
 				_ = WorkshopItems.InstallAsync( entry );
 			}
-		};
-		Game.Scripting.InitializeNetworking( ScriptTable, system.IsClient );
-		system.InstallTable( ScriptTable );
-		ScriptTable.PostNetworkUpdate = () =>
+		}
+
+		void OnScriptsUpdated()
 		{
 			if ( _initialNetworkScriptsPublished )
 			{
@@ -285,19 +308,7 @@ internal partial class GameInstanceDll
 				SyncContext.RunBlocking( WorkshopItems.WaitForDownloadsAsync() );
 				ReportScriptLoad( Game.Scripting.LoadNetworkFiles( onlyNewDiagnostics: true ) );
 			}
-		};
-		system.InstallTable( NetworkedSmallFiles.StringTable );
-		system.InstallTable( NetworkedConfigFiles.StringTable );
-		system.InstallTable( NetworkedLangFiles.StringTable );
-		system.InstallTable( NetworkedLargeFiles.StringTable );
-		NetworkedLargeFiles.Sources = NetworkSources;
-		system.InstallTable( ReplicatedConvars.StringTable );
-
-		//
-		// Config
-		//
-		system.InstallTable( ConfigTable );
-		ConfigTable.PostNetworkUpdate = UpdateConfigFromNetworkTable;
+		}
 	}
 
 	IEnumerable<(NetworkAssetMount Mount, long Version)> NetworkSources()
@@ -316,14 +327,23 @@ internal partial class GameInstanceDll
 		}
 	}
 
-	/// <summary>
-	/// Returns how much code was in it, which can't be more than <paramref name="maxSize"/>.
-	/// </summary>
-	int QueueCodeArchive( StringTable.Entry entry, LoadedAssembly[] installed = null, int maxSize = CodeArchive.MaxUnpackedSize )
+	static CodeArchive[] ReadCodeArchives( byte[][] sources, CancellationToken token )
 	{
-		var archiveBytes = entry.Data;
-		var archive = new CodeArchive( archiveBytes, maxSize );
-		var compiler = NetworkCompileGroup.GetOrCreateCompiler( archive.CompilerName );
+		var archives = new CodeArchive[sources.Length];
+		var codeLeft = CodeArchive.MaxUnpackedSize;
+		for ( int i = 0; i < sources.Length; i++ )
+		{
+			token.ThrowIfCancellationRequested();
+			archives[i] = new CodeArchive( sources[i], codeLeft );
+			codeLeft -= archives[i].UnpackedSize;
+		}
+
+		return archives;
+	}
+
+	static void QueueCodeArchive( CompileGroup group, CodeArchive archive, byte[] archiveBytes, LoadedAssembly[] installed = null )
+	{
+		var compiler = group.GetOrCreateCompiler( archive.CompilerName );
 		var local = installed?.FirstOrDefault( a => a.Name == compiler.AssemblyName && a.CodeArchiveBytes.AsSpan().SequenceEqual( archiveBytes ) );
 		var project = (local?.Package as LocalPackage)?.Compiler;
 		if ( local?.CompiledAssemblyBytes is { } bytes
@@ -331,12 +351,11 @@ internal partial class GameInstanceDll
 			&& !PackageManager.ActivePackages.Any( p => PackageManager.ActivePackage.IsUncheckedLocalAssembly( p, local.Name ) ) )
 		{
 			compiler.UseCompiledArchive( archive, bytes, project );
-			return archive.UnpackedSize;
+			return;
 		}
 
 		Project.ConfigureAssemblyCache( compiler );
 		compiler.UpdateFromArchive( archive, archiveBytes );
-		return archive.UnpackedSize;
 	}
 
 	void DisconnectFromBadCode( Exception e )
@@ -349,7 +368,7 @@ internal partial class GameInstanceDll
 	{
 		try
 		{
-			QueueCodeArchive( entry );
+			QueueCodeArchive( NetworkCompileGroup, new CodeArchive( entry.Data ), entry.Data );
 		}
 		catch ( Exception e )
 		{
@@ -359,37 +378,29 @@ internal partial class GameInstanceDll
 		}
 	}
 
-	bool FinishLoadingCodeArchives()
+	void OnCodeArchivesUpdated()
 	{
-		if ( !NetworkCompileGroup.NeedsBuild )
-		{
+		// Live messages following this update may already use the new types.
+		var group = NetworkCompileGroup;
+		if ( !group.NeedsBuild )
 			FinishLoadingAssemblies();
-			return true;
-		}
+		else if ( SyncContext.RunBlocking( group.BuildAsync() ) )
+			FinishLoadingCodeArchives( group );
+	}
 
-		// We need to build it syncronously because we don't want other
-		// network shit coming in, that was created using the new assemblies
-		// and us not being able to understand because we don't have the
-		// new code compiled and loaded yet!
-		SyncContext.RunBlocking( NetworkCompileGroup.BuildAsync() );
-		if ( !NetworkCompileGroup.BuildResult.Success )
-			return false;
-
-		//
-		// Get the new assemblies and update them
-		//
-		foreach ( var assm in NetworkCompileGroup.BuildResult.Output )
+	bool FinishLoadingCodeArchives( CompileGroup group )
+	{
+		if ( group.BuildResult.Output is { } output )
 		{
-			using var stream = new MemoryStream( assm.AssemblyData );
-			if ( !AssemblyEnroller.LoadAssemblyFromStream( assm.Compiler.AssemblyName, stream ) )
-				return false;
+			foreach ( var assembly in output )
+			{
+				using var stream = new MemoryStream( assembly.AssemblyData );
+				if ( !AssemblyEnroller.LoadAssemblyFromStream( assembly.Compiler.AssemblyName, stream ) )
+					return false;
+			}
 		}
 
-		//
-		// Do the hotload and stuff
-		//
 		FinishLoadingAssemblies();
-
 		return true;
 	}
 
@@ -415,42 +426,68 @@ internal partial class GameInstanceDll
 		}
 
 		var loaded = AssemblyEnroller?.GetLoadedAssemblies() ?? [];
-		bool archivesResolved;
-		try { archivesResolved = await CodeArchiveTable.ResolveAsync( join.Host, loaded, join.Token ); }
-		catch ( OperationCanceledException ) when ( !IsCurrentJoin() ) { return false; }
-		if ( !IsCurrentJoin() ) return false;
-		if ( !archivesResolved )
-		{
-			Disconnect( "Failed to download code archive." );
-			return false;
-		}
 
-		NetworkCompileGroup = new CompileGroup( "server" ) { IsRuntime = !Application.IsEditor, OptimizeArchives = Project.IsRetailGameClient };
-
-		// However many archives a server has, together they get what one can have
-		var codeLeft = CodeArchive.MaxUnpackedSize;
-		try
+		// Gameplay waits for the snapshot, but table updates can still replace the code while we build.
+		while ( true )
 		{
-			foreach ( var entry in CodeArchiveTable.Entries.Values )
+			bool archivesResolved;
+			try { archivesResolved = await CodeArchiveTable.ResolveAsync( join.Host, loaded, join.Token ); }
+			catch ( OperationCanceledException ) when ( !IsCurrentJoin() ) { return false; }
+			if ( !IsCurrentJoin() ) return false;
+			if ( !archivesResolved )
 			{
-				codeLeft -= QueueCodeArchive( entry, loaded, codeLeft );
+				Disconnect( "Failed to download code archive." );
+				return false;
 			}
-		}
-		catch ( Exception e )
-		{
-			DisconnectFromBadCode( e );
-			return false;
-		}
+			var sources = CodeArchiveTable.Entries.Values.Select( e => e.Data ).ToArray();
+			bool SourcesCurrent() => sources.SequenceEqual( CodeArchiveTable.Entries.Values.Select( e => e.Data ) );
 
-		CodeArchiveTable.OnChangeOrAdd = OnCodeArchiveChanged;
-		CodeArchiveTable.PostNetworkUpdate = () => FinishLoadingCodeArchives();
+			var group = new CompileGroup( "server" ) { IsRuntime = !Application.IsEditor, OptimizeArchives = Project.IsRetailGameClient };
+			try
+			{
+				bool built;
+				try
+				{
+					if ( sources.Length > 0 )
+					{
+						var token = join.Token;
+						var archives = await Task.Run( () => ReadCodeArchives( sources, token ), token );
+						if ( !IsCurrentJoin() ) return false;
+						if ( !SourcesCurrent() ) continue;
 
-		var codeReady = FinishLoadingCodeArchives();
-		if ( !IsCurrentJoin() ) return false;
-		if ( !codeReady )
-		{
-			Disconnect( "Failed to compile code archives. Check log for details." );
-			return false;
+						for ( int i = 0; i < archives.Length; i++ )
+							QueueCodeArchive( group, archives[i], sources[i], loaded );
+					}
+
+					built = !group.NeedsBuild || await group.BuildAsync( join.Token );
+				}
+				catch ( Exception e )
+				{
+					if ( !IsCurrentJoin() ) return false;
+					if ( !SourcesCurrent() ) continue;
+					DisconnectFromBadCode( e );
+					return false;
+				}
+
+				if ( !IsCurrentJoin() ) return false;
+				if ( !SourcesCurrent() ) continue;
+				var codeReady = built && FinishLoadingCodeArchives( group );
+				if ( !IsCurrentJoin() ) return false;
+				if ( !codeReady )
+				{
+					Disconnect( "Failed to compile code archives. Check log for details." );
+					return false;
+				}
+				NetworkCompileGroup = group;
+				group = null;
+				CodeArchiveTable.OnChangeOrAdd = OnCodeArchiveChanged;
+				CodeArchiveTable.PostNetworkUpdate = OnCodeArchivesUpdated;
+				break;
+			}
+			finally
+			{
+				group?.Dispose();
+			}
 		}
 
 		var prepareScripts = scripting.PrepareNetworkFilesAsync( join.Token );
@@ -517,7 +554,7 @@ internal partial class GameInstanceDll
 		_initialNetworkScriptsPublished = ReportScriptLoad( scriptLoad );
 		if ( !_initialNetworkScriptsPublished ) return false;
 
-		await ServerPackages.LoadResources();
+		await ServerPackages.LoadResources( join.Token );
 		if ( !IsCurrentJoin() ) return false;
 		await WorkshopItems.LoadResourcesAsync();
 		return IsCurrentJoin() && _initialNetworkScriptsPublished;

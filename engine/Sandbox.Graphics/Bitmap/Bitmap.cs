@@ -262,10 +262,15 @@ public sealed partial class Bitmap : IDisposable, IValid
 		{
 			AssertBounds( x, y, 1, 1 );
 
-			var buffer = GetBuffer();
-			if ( IsFloatingPoint )
+			var buffer = GetBuffer( out var info );
+			if ( info.ColorType == SKColorType.RgbaF16 )
 			{
 				MemoryMarshal.Cast<byte, Color.Rgba16>( buffer )[checked(y * Width + x)] = new Color.Rgba16( color );
+			}
+			else if ( info.AlphaType == SKAlphaType.Unpremul && info.ColorSpace is null )
+			{
+				MemoryMarshal.Cast<byte, Color32>( buffer )[checked(y * Width + x)] = color.ToColor32();
+				_bitmap.NotifyPixelsChanged();
 			}
 			else
 			{

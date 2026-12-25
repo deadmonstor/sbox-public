@@ -626,9 +626,10 @@ public static partial class Networking
 		if ( MaxPlayersOverride > 0 )
 			config.MaxPlayers = MaxPlayersOverride;
 
+		NetworkSystem net;
 		lock ( NetworkThreadLock )
 		{
-			var net = new NetworkSystem( "server", Engine.IGameInstanceDll.Current.TypeLibrary )
+			net = new NetworkSystem( "server", Engine.IGameInstanceDll.Current.TypeLibrary )
 			{
 				Config = config
 			};
@@ -640,10 +641,13 @@ public static partial class Networking
 		var success = await DedicatedServer.Start( config );
 		if ( !success )
 		{
-			// Currently we shutdown the server if we fail to start the lobby, however lets clean up just incase.
 			lock ( NetworkThreadLock )
 			{
-				System = null;
+				if ( System == net )
+				{
+					if ( !net.IsDisconnected ) net.Disconnect();
+					System = null;
+				}
 			}
 			return false;
 		}

@@ -224,8 +224,11 @@ public class CompileGroup : IDisposable
 	/// <summary>
 	/// Build the compilers
 	/// </summary>
-	public async Task<bool> BuildAsync()
+	public Task<bool> BuildAsync() => BuildAsync( default );
+
+	internal async Task<bool> BuildAsync( CancellationToken token )
 	{
+		token.ThrowIfCancellationRequested();
 		if ( IsBuilding )
 			throw new System.Exception( "Tried to build but a build is already in process" );
 
@@ -299,7 +302,8 @@ public class CompileGroup : IDisposable
 
 			// Do the actual build, let compilers wait for each other as needed
 
-			await Task.WhenAll( toCompile.Select( x => x.BuildAsync() ) );
+			await Task.WhenAll( toCompile.Select( x => x.BuildAsync( token ) ) );
+			token.ThrowIfCancellationRequested();
 
 			//
 			// Accumulate the build result

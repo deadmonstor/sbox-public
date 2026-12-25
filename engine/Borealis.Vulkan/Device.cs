@@ -1093,8 +1093,27 @@ public sealed unsafe partial class Device : IDisposable
 	/// <summary>Reset <see cref="PeakDeviceLocalUsed"/> to the current usage.</summary>
 	public void ResetPeakDeviceLocal() => Allocator.ResetPeaks();
 
-	/// <summary>Let empty host and device blocks from the previous game expire at the normal paced rate.</summary>
-	public void TrimAfterGameClose() => Allocator.EndRelaxedRetention();
+	/// <summary>Release bulk unload scratch space and let empty host and device blocks expire at the normal paced rate.</summary>
+	public void TrimAfterGameClose()
+	{
+		Allocator.EndRelaxedRetention();
+		TrimUnusedPipelineParts();
+
+		lock ( due ) Trim( due );
+		lock ( garbage )
+		{
+			Trim( garbage );
+			Trim( destroyedThisFrame );
+			Trim( waitingForLists );
+		}
+
+		static void Trim<T>( List<T> items )
+		{
+			const int spare = 64;
+			if ( items.Capacity > spare && items.Count <= items.Capacity / 4 )
+				items.Capacity = Math.Max( items.Count, spare );
+		}
+	}
 
 	int LargestDeviceLocalHeap()
 	{

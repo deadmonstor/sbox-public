@@ -19,6 +19,7 @@ public sealed partial class TileJob
 	internal CachedField? Field;
 	internal ulong AreaHash;
 	internal int TrianglesUsed, TrianglesRejected;
+	internal NavBuildCache.Entry? ToCache;
 
 	// Apron: a tile around is not built with this one. Around: those tiles' edge points with their frames.
 	// KeepSolid: a tile around is still to be built or holds its own spans.

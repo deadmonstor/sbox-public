@@ -495,8 +495,23 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 
 	SurfaceShaders surfaces;
 
+	readonly object manifestLock = new();
+
+	internal void SetPipelineManifestScope( string scope )
+	{
+		lock ( manifestLock )
+		{
+			if ( !Gpu.SetPipelineManifestScope( scope ) ) return;
+			Shaders.LoadModuleManifest();
+			surfaces?.LoadManifest();
+		}
+	}
+
 	/// <summary>Write the surface pipeline manifest beside the pipeline cache if it changed (<see cref="SurfacePipelineManifest"/>).</summary>
-	internal bool SavePipelineManifest() => (surfaces?.Manifest?.Save() ?? false) | Shaders.SaveModuleManifest();
+	internal bool SavePipelineManifest()
+	{
+		lock ( manifestLock ) return (surfaces?.Manifest?.Save() ?? false) | Shaders.SaveModuleManifest();
+	}
 
 	/// <summary>What the surface pipeline manifest held and did, for reports.</summary>
 	internal string PipelineManifestReport => surfaces?.Manifest is not { } m ? "surface pipeline manifest: off" : $"surface pipeline manifest: {m.Loaded} read, {m.Replayed} made ahead, {m.Dropped} dropped, {m.Recorded} recorded";
@@ -2167,7 +2182,11 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 	public GpuTexture LoadedMaterialTexture( string material, string variable )
 	{
 		GpuMaterial loaded;
-		lock ( sharedMaterials ) sharedMaterials.TryGetValue( material, out loaded );
+		lock ( sharedMaterials )
+		{
+			sharedMaterials.TryGetValue( material, out loaded );
+			if ( materialLives.TryGetValue( material, out var life ) ) life.UnusedSinceClose = false;
+		}
 		loaded ??= UnheldMaterial( material );
 		return MaterialTexture( loaded, variable ) ?? FileTexture( material, loaded, variable );
 	}
@@ -2249,8 +2268,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 		path ??= "";
 		lock ( sharedMaterials )
 		{
-			// Asked for by something other than a model's draws: kept for good, and the textures it reads held by it (not
-			// pinned), so a reload that replaces them lets them go
+			// A pinned material holds its textures without pinning them, so a reload can replace them.
 			var life = LifeOf( path );
 			life.Pinned = true;
 			if ( sharedMaterials.TryGetValue( path, out var material ) ) return material;
@@ -2288,13 +2306,14 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 	//
 	// Material and texture lifetimes: a model's draws hold their materials (ModelMaterial), and a material made for them holds
 	// the textures it read by path; once a freed model's materials are held by nothing they go, and textures nothing holds
-	// with them. What's asked for any other way (LoadMaterial, LoadTexture, a material made elsewhere) is pinned and stays.
+	// with them. Direct loads pin their contents independently of model holds.
 	//
 
 	sealed class ContentLife
 	{
 		public int Holders;
 		public bool Pinned;
+		public bool UnusedSinceClose;
 
 		// A material's: the textures it and its .shader material read, as made or last reloaded from the file
 		public List<string> Textures;
@@ -2330,6 +2349,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 	ContentLife LifeOf( string path )
 	{
 		if ( !materialLives.TryGetValue( path, out var life ) ) materialLives[path] = life = new ContentLife();
+		life.UnusedSinceClose = false;
 		return life;
 	}
 
@@ -2494,16 +2514,51 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 		}
 	}
 
+	/// <summary>Mark file materials pinned at disconnect. A menu lookup clears the mark.</summary>
+	internal void MarkGameMaterials()
+	{
+		lock ( sharedMaterials )
+		{
+			foreach ( var (path, life) in materialLives )
+				life.UnusedSinceClose = life.Pinned && path.Length > 0 && !twoSidedMaterials.ContainsKey( path );
+		}
+	}
+
+	/// <summary>Give back unused material pins whose files went away with the game's mounts.</summary>
+	internal void ReleaseUnusedGameMaterials()
+	{
+		List<string> candidates = null;
+		lock ( sharedMaterials )
+		{
+			foreach ( var (path, life) in materialLives )
+				if ( life.UnusedSinceClose && life.Holders == 0 ) (candidates ??= new()).Add( path );
+		}
+
+		// Resolve against the remaining mounts outside the lock. A failed lookup isn't evidence of an unmount.
+		foreach ( var path in candidates ?? [] )
+		{
+			var failures = Content.ResolveFailures;
+			if ( replacedMaterials.ContainsKey( path ) || Content.Find( path ) is not null || failures != Content.ResolveFailures ) continue;
+			ReleaseMaterialHold( path, gamePin: true );
+		}
+	}
+
 	/// <summary>A freed model no longer draws with the material at <paramref name="path"/>: unheld and unpinned, it goes, and its textures nothing else holds.</summary>
-	public void ReleaseModelMaterial( string path )
+	public void ReleaseModelMaterial( string path ) => ReleaseMaterialHold( path, gamePin: false );
+
+	void ReleaseMaterialHold( string path, bool gamePin )
 	{
 		if ( string.IsNullOrEmpty( path ) ) return;
 		ContentLife textures;
 		IStreamDependent released;
 		lock ( sharedMaterials )
 		{
-			if ( !materialLives.TryGetValue( path, out var life ) || life.Holders == 0 ) return;
-			if ( --life.Holders > 0 || life.Pinned ) return;
+			if ( !materialLives.TryGetValue( path, out var life ) ) return;
+			if ( gamePin )
+			{
+				if ( !life.UnusedSinceClose || life.Holders != 0 ) return;
+			}
+			else if ( life.Holders == 0 || --life.Holders > 0 || life.Pinned ) return;
 			materialLives.Remove( path );
 			released = sharedMaterials.GetValueOrDefault( path ) as IStreamDependent;
 			// GPU-driven records and surface fallbacks are released at the next frame's start
@@ -5677,6 +5732,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 	BufferHandle vertexCacheBuffer;
 	int vertexCacheCapacity;
 	ulong vertexCacheFrame = ulong.MaxValue;
+	long vertexCacheLastUseTicks;
 
 	// This frame's vertices so far (its high-water mark at its end), how many went in the next slot's region, and whether
 	// any did (the next frame waits for this one then)
@@ -5700,7 +5756,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 	ulong vertexCacheLowFrame;
 	long vertexCacheLowTicks;
 
-	/// <summary>The vertex cache, or an invalid handle before anything was skinned.</summary>
+	/// <summary>The vertex cache, or an invalid handle before first use or after idle release.</summary>
 	internal BufferHandle VertexCacheBuffer => vertexCacheBuffer;
 
 	/// <summary>
@@ -5714,6 +5770,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 			if ( Gpu.FrameNumber != vertexCacheFrame )
 			{
 				vertexCacheFrame = Gpu.FrameNumber;
+				vertexCacheLastUseTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 				var needed = Math.Max( vertexCacheTotal, vertices );
 				var shrink = ShrinkVertexCache( needed );
 				if ( vertexCacheOverflowed || needed > vertexCacheCapacity || shrink ) Gpu.WaitForEarlierFrames();
@@ -5789,6 +5846,23 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 		return true;
 	}
 
+	void FreeIdleVertexCache()
+	{
+		lock ( vertexCacheLock )
+		{
+			if ( !vertexCacheBuffer.IsValid || Gpu.FrameNumber - vertexCacheFrame <= VertexCacheShrinkFrames ) return;
+			if ( System.Diagnostics.Stopwatch.GetElapsedTime( vertexCacheLastUseTicks ).TotalSeconds < VertexCacheShrinkSeconds ) return;
+
+			Gpu.WaitForEarlierFrames();
+			Gpu.SetBindlessBuffer( ShaderAbi.BindlessVertexCache, Defaults.Storage );
+			Gpu.Destroy( vertexCacheBuffer );
+			vertexCacheBuffer = default;
+			vertexCacheCapacity = vertexCacheTotal = 0;
+			vertexCacheOverflowed = false;
+			vertexCacheLowTicks = 0;
+		}
+	}
+
 	void MakeVertexCache( int capacity )
 	{
 		var buffer = Gpu.CreateBuffer( new BufferInfo { Size = (long)capacity * VertexCacheStride * Gpu.FramesInFlight, Usage = BufferUsage.Storage, Name = "Borealis vertex cache" } );
@@ -5807,6 +5881,27 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 
 	BufferHandle vertexIds;
 	int vertexIdCount;
+	int vertexIdUsers;
+
+	internal void HoldVertexIds()
+	{
+		lock ( vertexCacheLock ) vertexIdUsers++;
+	}
+
+	internal void ReleaseVertexIds()
+	{
+		lock ( vertexCacheLock )
+		{
+			if ( --vertexIdUsers != 0 ) return;
+
+			gpuDrivenTables?.ReleaseVertexIds();
+			foreach ( var buffer in narrowerVertexIds ) Gpu.Destroy( buffer );
+			narrowerVertexIds.Clear();
+			if ( vertexIds.IsValid ) Gpu.Destroy( vertexIds );
+			vertexIds = default;
+			Volatile.Write( ref vertexIdCount, 0 );
+		}
+	}
 
 	/// <summary>
 	/// 0, 1, 2 ... as floats, one per vertex (native's <c>SCENESYSTEMVB_INSTANCE_VERTEX_ID</c>): bound at an offset, it gives
@@ -5820,7 +5915,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 	/// <summary>
 	/// <see cref="VertexIds"/>, numbering at least <paramref name="count"/> vertices (up to <see cref="VertexIdLimit"/>): a
 	/// model whose vertex-cache draws reach further widens it as it loads, to the next power of two. A narrower buffer it
-	/// replaces is kept, as draws recorded before may bind it, and goes with the device.
+	/// replaces is kept until the last model using vertex IDs is freed, as earlier draws may still bind it.
 	/// </summary>
 	internal BufferHandle VertexIdsFor( int count )
 	{
@@ -6069,6 +6164,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
 		{
 			FreeRetiredVisibility();
 			if ( GpuDrivenFrame % 60 == 0 ) FreeIdleVisibility();
+			FreeIdleVertexCache();
 			FreeUnheldModels();
 			morphs?.BeginFrame();
 			surfaces?.Records.BeginFrame();

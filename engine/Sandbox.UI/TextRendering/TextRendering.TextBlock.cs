@@ -169,30 +169,34 @@ public static partial class TextRendering
 
 		List<GPUBoxInstance> _instances;
 		readonly object _instancesLock = new();
+		volatile int _instanceGeneration = -1;
+
+		/// <summary>Whether its glyph instances are built (<see cref="PrepareInstances"/>), for tests.</summary>
+		internal bool HasInstances => _instanceGeneration == GpuFontGlyphCache.Generation;
 
 		/// <summary>
 		/// Build the block's glyph instances and tiles (<see cref="GpuFontText.Build"/>: its glyphs' outlines encoded the first
 		/// time each is used) if they aren't yet. <see cref="Upload"/> does on its first draw; a text renderer does as its text is
 		/// set, so a view first drawing it (an envmap capture face, on the render thread) doesn't. Any thread.
 		/// </summary>
-		/// <summary>Whether its glyph instances are built (<see cref="PrepareInstances"/>), for tests.</summary>
-		internal bool HasInstances => System.Threading.Volatile.Read( ref _instances ) is not null;
-
 		internal void PrepareInstances()
 		{
-			if ( System.Threading.Volatile.Read( ref _instances ) is not null ) return;
+			if ( HasInstances ) return;
 			lock ( _instancesLock )
 			{
-				if ( _instances is not null ) return;
+				var generation = GpuFontGlyphCache.Generation;
+				if ( _instanceGeneration == generation ) return;
 				EnsureLayout();
 				var instances = new List<GPUBoxInstance>();
 				GpuFontText.Build( Layout, BlockOrigin, GpuFontText.Options.For( _scope ), instances );
 				_tiles = GpuFontText.Bin( instances, (int)Size.x, (int)Size.y );
-				System.Threading.Volatile.Write( ref _instances, instances );
+				_instances = instances;
+				_instanceGeneration = generation;
 			}
 		}
 		List<uint> _tiles;
 		GpuFontText.Placement _placement;
+		int _placementGeneration = -1;
 
 		/// <summary>
 		/// The block's glyph instances in this frame's shared text buffers, for a quad that composites them per
@@ -200,13 +204,14 @@ public static partial class TextRendering
 		/// </summary>
 		internal GpuFontText.Placement Upload()
 		{
-			if ( _placement.Frame == UIHost.FrameCount() )
+			if ( _placement.Frame == UIHost.FrameCount() && _placementGeneration == GpuFontGlyphCache.Generation )
 				return _placement;
 
 			EnsureLayout();
 			PrepareInstances();
 
 			_placement = GpuFontText.Upload( _instances, _tiles, (int)Size.x, (int)Size.y );
+			_placementGeneration = _instanceGeneration;
 
 			// Evicted by Tick while a command list still held us: back in the cache so it can evict us again
 			if ( CacheKey != 0 && !Dictionary.ContainsKey( CacheKey ) ) Dictionary.TryAdd( CacheKey, this );

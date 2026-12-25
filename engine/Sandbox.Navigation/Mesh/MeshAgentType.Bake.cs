@@ -17,7 +17,7 @@ internal sealed partial class MeshAgentType
 	// The most a record takes: coordinates, counts and hash, then a byte and six indices of up to three
 	// bytes per polygon, and three numbers of up to five bytes per vertex
 	internal const int MostEmptyBytes = 28;
-	internal static long MostBytes( Tile tile ) => MostEmptyBytes + tile.Polys.Length * 19L + tile.Verts.Length * 15L;
+	static int MostBytes( Poly[] polys, Vector3[] verts ) => MostEmptyBytes + polys.Length * 19 + verts.Length * 15;
 
 	// How many records the tiles and hashes, both in the order of y, then x, make: one per tile, and one
 	// per hash that no tile has.
@@ -46,7 +46,7 @@ internal sealed partial class MeshAgentType
 			{
 				if ( tile == null ) continue;
 				tiles[count++] = tile;
-				most += MostBytes( tile );
+				most += MostBytes( tile.Polys, tile.Verts );
 			}
 		}
 		Array.Sort( tiles, static ( a, b ) => a.Y != b.Y ? a.Y.CompareTo( b.Y ) : a.X.CompareTo( b.X ) );
@@ -98,7 +98,7 @@ internal sealed partial class MeshAgentType
 			// Both in the order of y, then x
 			for ( ; next < hashes.Length && (hashes[next].Y, hashes[next].X).CompareTo( (tile.Y, tile.X) ) < 0; next++ ) WriteEmpty( output, hashes[next].X, hashes[next].Y, hashes[next].Hash, ref lastX, ref lastY );
 			ulong hash = next < hashes.Length && hashes[next].Y == tile.Y && hashes[next].X == tile.X ? hashes[next++].Hash : 0;
-			WriteTile( output, tile, hash, ref lastX, ref lastY );
+			WriteTile( output, settings, tile.X, tile.Y, tile.Polys, tile.Verts, hash, ref lastX, ref lastY );
 		}
 		for ( ; next < hashes.Length; next++ ) WriteEmpty( output, hashes[next].X, hashes[next].Y, hashes[next].Hash, ref lastX, ref lastY );
 	}
@@ -117,27 +117,27 @@ internal sealed partial class MeshAgentType
 		output.Advance( at + 8 );
 	}
 
-	void WriteTile( IBufferWriter<byte> output, Tile tile, ulong hash, ref long lastX, ref long lastY )
+	internal static void WriteTile( IBufferWriter<byte> output, in NavSettings settings, int x, int y, Poly[] polys, Vector3[] verts, ulong hash, ref long lastX, ref long lastY )
 	{
 		double perCell = 1.0 / settings.CellSize, perHeight = 1.0 / settings.CellHeight;
-		var to = output.GetSpan( (int)MostBytes( tile ) );
+		var to = output.GetSpan( MostBytes( polys, verts ) );
 		int at = 0;
-		PutSigned( to, ref at, tile.X - lastX );
-		PutSigned( to, ref at, tile.Y - lastY );
-		lastX = tile.X;
-		lastY = tile.Y;
+		PutSigned( to, ref at, x - lastX );
+		PutSigned( to, ref at, y - lastY );
+		lastX = x;
+		lastY = y;
 
-		Put( to, ref at, (ulong)tile.Polys.Length * 2 + (hash != 0 ? 1u : 0u) );
-		Put( to, ref at, (ulong)tile.Verts.Length );
+		Put( to, ref at, (ulong)polys.Length * 2 + (hash != 0 ? 1u : 0u) );
+		Put( to, ref at, (ulong)verts.Length );
 		if ( hash != 0 )
 		{
 			BinaryPrimitives.WriteUInt64LittleEndian( to[at..], hash );
 			at += 8;
 		}
 
-		foreach ( ref readonly var poly in tile.Polys.AsSpan() ) to[at++] = (byte)(poly.VertCount - 3 | poly.Area << 2);
+		foreach ( ref readonly var poly in polys.AsSpan() ) to[at++] = (byte)(poly.VertCount - 3 | poly.Area << 2);
 		int last = 0;
-		foreach ( ref readonly var poly in tile.Polys.AsSpan() )
+		foreach ( ref readonly var poly in polys.AsSpan() )
 		{
 			for ( int j = 0; j < poly.VertCount; j++ )
 			{
@@ -147,8 +147,7 @@ internal sealed partial class MeshAgentType
 		}
 
 		// The same number for a cell as the builder makes of it: from its place in the world
-		long cellX = (long)tile.X * settings.TileSize, cellY = (long)tile.Y * settings.TileSize;
-		var verts = tile.Verts;
+		long cellX = (long)x * settings.TileSize, cellY = (long)y * settings.TileSize;
 		long before = 0;
 		foreach ( var v in verts )
 		{

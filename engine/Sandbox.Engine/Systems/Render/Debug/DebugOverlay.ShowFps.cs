@@ -41,7 +41,7 @@ internal static partial class DebugOverlay
 		// The panel's text as glyph instances, built when the numbers, the level or the size change and handed to the painter
 		// as they are every other frame: walking a layout's glyphs costs far more than drawing them
 		static readonly List<GPUBoxInstance> _text = new( 256 );
-		static (int Refresh, int Level, float ScreenHeight) _textBuiltFor;
+		static (int Refresh, int Level, float ScreenHeight, int GlyphGeneration) _textBuiltFor;
 
 		// Our own hold on each layout. The text cache drops one that isn't drawn through it for two frames, and making it again
 		// allocates; these are only used when the text is built, a few times a second
@@ -77,7 +77,7 @@ internal static partial class DebugOverlay
 			var graphHeight = level >= 4 ? MathF.Round( GraphHeight * scale ) + pad : 0;
 			var panel = new Rect( margin, margin, MathF.Round( pad * 2 + adv * (labelChars + valueChars + unitChars) ), pad * 2 + line * rows + graphHeight );
 
-			var builtFor = (readout.Refreshes, level, Screen.Height);
+			var builtFor = (readout.Refreshes, level, Screen.Height, GpuFontGlyphCache.Generation);
 			if ( builtFor != _textBuiltFor )
 			{
 				_textBuiltFor = builtFor;

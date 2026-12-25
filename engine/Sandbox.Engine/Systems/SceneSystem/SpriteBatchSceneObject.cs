@@ -259,48 +259,6 @@ internal sealed class SpriteBatchSceneObject : SceneCustomObject
 		return Volatile.Read( ref _drawSplitPublished ) == RenderSync.Epoch ? Volatile.Read( ref _drawHeld ) : current;
 	}
 
-	// Buffers a frame handed over may still draw with, kept until the next hand-over (that frame has been
-	// joined by then), then disposed (DisposeRetired)
-	static readonly List<(long Epoch, GpuBuffer Buffer)> _retired = new();
-
-	/// <summary>Dispose <paramref name="buffer"/> once no frame handed over can use it.</summary>
-	static void Retire( GpuBuffer buffer )
-	{
-		if ( buffer is null ) return;
-		if ( !RenderSync.Overlapping )
-		{
-			buffer?.Dispose();
-			return;
-		}
-
-		_retired.Add( (RenderSync.Epoch, buffer) );
-	}
-
-	/// <summary>On the main thread, before the batches upload: dispose what <see cref="Retire"/> kept once no frame can use it.</summary>
-	internal static void DisposeRetired()
-	{
-		if ( _retired.Count == 0 ) return;
-		var epoch = RenderSync.Epoch;
-		var overlapping = RenderSync.Overlapping;
-		int kept = 0;
-		for ( int i = 0; i < _retired.Count; i++ )
-		{
-			var retired = _retired[i];
-			if ( overlapping && retired.Epoch >= epoch )
-			{
-				_retired[kept++] = retired;
-				continue;
-			}
-
-			retired.Buffer?.Dispose();
-		}
-
-		_retired.RemoveRange( kept, _retired.Count - kept );
-	}
-
-	/// <summary>For the tests: buffers waiting for <see cref="DisposeRetired"/>.</summary>
-	internal static int RetiredCount => _retired.Count;
-
 	/// <summary>For the tests: the sprite buffer a draw on this thread reads, and the sprites it draws.</summary>
 	internal (GpuBuffer Sprites, int SpriteCount) DrawnForTests => (ForDrawing().Sprites, ForDrawing().SpriteCount);
 
@@ -350,14 +308,18 @@ internal sealed class SpriteBatchSceneObject : SceneCustomObject
 		ForWriting().SpriteCount = 0;
 		_commandList.Reset();
 
-		// A frame handed over may still draw the batch
-		Retire( SpriteAtomicCounter );
-		Retire( VertexBuffer );
-		Retire( IndexBuffer );
-		Retire( SpriteBuffer );
-		Retire( SpriteBufferOut );
-		Retire( GPUSortingBuffer );
-		Retire( GPUDistanceBuffer );
+		SpriteAtomicCounter.Dispose();
+		VertexBuffer.Dispose();
+		IndexBuffer.Dispose();
+		DisposeSpriteBuffers();
+	}
+
+	void DisposeSpriteBuffers()
+	{
+		SpriteBuffer.Dispose();
+		SpriteBufferOut.Dispose();
+		GPUSortingBuffer.Dispose();
+		GPUDistanceBuffer.Dispose();
 	}
 
 	/// <summary>
@@ -381,11 +343,7 @@ internal sealed class SpriteBatchSceneObject : SceneCustomObject
 	{
 		CurrentBufferSize = (int)System.Numerics.BitOperations.RoundUpToPowerOf2( (uint)allocationSize );
 
-		// A frame handed over may still draw with the old ones
-		Retire( SpriteBuffer );
-		Retire( SpriteBufferOut );
-		Retire( GPUSortingBuffer );
-		Retire( GPUDistanceBuffer );
+		DisposeSpriteBuffers();
 
 		SpriteBuffer = new( CurrentBufferSize );
 		SpriteBufferOut = new( CurrentBufferSize );

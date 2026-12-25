@@ -16,6 +16,7 @@ internal sealed partial class PackageLoader : IDisposable
 	bool FastHotloadEnabled => HotloadManager.hotload_fast;
 
 	private List<LoadedAssembly> Loaded { get; set; } = new();
+	readonly object assemblyOwner = new();
 	private LoadContext LoadContext { get; set; }
 	private ILHotload ILHotload { get; set; }
 	internal HotloadManager HotloadManager { get; private set; }
@@ -101,6 +102,7 @@ internal sealed partial class PackageLoader : IDisposable
 
 		HotloadManager.Dispose();
 		HotloadManager = null;
+		PackageManager.AssemblyResolver.RemoveAssemblies( assemblyOwner );
 	}
 
 
@@ -458,7 +460,7 @@ internal sealed partial class PackageLoader : IDisposable
 			// The runtime treats code from a sandboxed context as untrusted: everything but the local assemblies built without the access check
 			var sandboxed = !PackageManager.ActivePackages.Any( x => x.Package == package && PackageManager.ActivePackage.IsUncheckedLocalAssembly( x, assemblyName ) );
 
-			PackageManager.AssemblyResolver.AddAssembly( dllBytes, assemblyName );
+			PackageManager.AssemblyResolver.AddAssembly( dllBytes, assemblyName, assemblyOwner );
 			using ( ProfileScope.Open( "Package.LoadAssemblyImage" ) )
 			{
 				loaded.Assembly = LoadContext.LoadWithEmbeds( dllBytes, false, sandboxed );

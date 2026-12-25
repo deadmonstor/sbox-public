@@ -1,6 +1,7 @@
 ﻿using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -135,6 +136,8 @@ public class CodeArchive
 	/// How many bytes this archive unpacked to, 0 if it wasn't read from any.
 	/// </summary>
 	internal int UnpackedSize { get; private set; }
+
+	internal byte[] UnpackedHash { get; private set; }
 
 	/// <summary>
 	/// Serialize to a byte array
@@ -285,6 +288,9 @@ public class CodeArchive
 
 		// Preserve the sender's tree order and parse options, including for a subsequent rebuild.
 		InitializeSources( sources, parseOptions );
+
+		// Hash the original tree order, file map and configuration, not the sender's gzip encoding.
+		UnpackedHash = SHA256.HashData( bs.ToSpan() );
 	}
 }
 

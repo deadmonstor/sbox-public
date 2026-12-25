@@ -325,6 +325,13 @@ public sealed partial class ScriptSystem
 		DetachNetworkFiles();
 		Module.Dispose();
 		UnregisterAssembly();
+		if ( _scriptReferences is not null )
+		{
+			foreach ( var references in _scriptReferences.GetLiveItems() )
+			{
+				references.Clear();
+			}
+		}
 		_libraries.Clear();
 		_commandDocuments.Clear();
 		_recentDocuments.Clear();

@@ -10,7 +10,7 @@ public sealed partial class SceneSpriteSystem : GameObjectSystem<SceneSpriteSyst
 {
 	private readonly record struct SystemOffset( IBatchedParticleSpriteRenderer System, int Offset, int ParticleCount );
 
-	private readonly record struct ParticleResult( Guid Id, ulong Group, IBatchedParticleSpriteRenderer System, int Offset, int Count, int SplotCount, BBox Bounds );
+	private readonly record struct ParticleResult( Guid Id, ulong Group, int Offset, int Count, int SplotCount, BBox Bounds );
 
 	/// <summary>Carries the data needed to configure a new <see cref="SpriteBatchSceneObject"/> from the original component state.</summary>
 	private readonly record struct RenderGroupConfig( InstanceGroupFlags Flags, RenderOptions RenderOptions, IReadOnlySet<uint> Tags );
@@ -45,11 +45,14 @@ public sealed partial class SceneSpriteSystem : GameObjectSystem<SceneSpriteSyst
 
 		if ( result.SpriteCount == 0 ) return;
 
-		_particleProcessingResults[i] = new ParticleResult( particleSystemID, rendergroup, systemInfo.System, systemInfo.Offset, result.SpriteCount, result.SplotCount, result.Bounds );
+		_particleProcessingResults[i] = new ParticleResult( particleSystemID, rendergroup, systemInfo.Offset, result.SpriteCount, result.SplotCount, result.Bounds );
 	}
 
 	public override void Dispose()
 	{
+		_systemOffsets.Clear();
+		_allSprites.Clear();
+
 		if ( _sharedSprites != null )
 		{
 			if ( _sharedSprites.Length <= ShrinkSprites ) ArrayPool<SpriteBatchSceneObject.SpriteData>.Shared.Return( _sharedSprites );
@@ -100,6 +103,8 @@ public sealed partial class SceneSpriteSystem : GameObjectSystem<SceneSpriteSyst
 
 	internal unsafe void UpdateParticleSprites()
 	{
+		_systemOffsets.Clear();
+
 		var spriteRenderers = Scene.Query<IBatchedParticleSpriteRenderer>();
 
 		// Calculate total size needed and ensure shared block is large enough
@@ -137,7 +142,6 @@ public sealed partial class SceneSpriteSystem : GameObjectSystem<SceneSpriteSyst
 		else ShrinkSharedSprites( totalParticles );
 
 		// Calculate write offsets for each particle system	
-		_systemOffsets.Clear();
 		int currentOffset = 0;
 
 		foreach ( var particleSystem in spriteRenderers )
@@ -198,7 +202,7 @@ public sealed partial class SceneSpriteSystem : GameObjectSystem<SceneSpriteSyst
 		// Register buffers to corresponding render groups
 		for ( int i = 0; i < systemCount; i++ )
 		{
-			var (id, rendergroup, system, offset, count, splotCount, bounds) = _particleProcessingResults[i];
+			var (id, rendergroup, offset, count, splotCount, bounds) = _particleProcessingResults[i];
 			if ( count == 0 )
 				continue;
 
@@ -210,6 +214,7 @@ public sealed partial class SceneSpriteSystem : GameObjectSystem<SceneSpriteSyst
 			// Create render group if needed
 			if ( !RenderGroups.ContainsKey( rendergroup ) )
 			{
+				var system = _systemOffsets[i].System;
 				var particleRenderer = (ParticleRenderer)system;
 				CreateRenderGroup( rendergroup, BuildConfig( system, (GameTags)particleRenderer.Tags, particleRenderer.RenderOptions ) );
 			}
@@ -295,9 +300,6 @@ public sealed partial class SceneSpriteSystem : GameObjectSystem<SceneSpriteSyst
 
 		UpdateSpriteRenderers();
 		UpdateParticleSprites();
-
-		// What batches replaced or destroyed while a frame handed over could still draw with it
-		SpriteBatchSceneObject.DisposeRetired();
 
 		LitBounds = null;
 		foreach ( var rg in RenderGroups )

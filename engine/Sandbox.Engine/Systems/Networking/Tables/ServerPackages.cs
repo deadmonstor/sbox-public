@@ -123,10 +123,19 @@ internal class ServerPackages
 			}
 		}
 
+		internal ResourceListing StartListing( StringTable.Entry entry, CancellationToken token )
+		{
+			// Local projects and Workshop overlays can change files without replacing the mount.
+			if ( resourcesLoaded || activePackage is not { FileSystem: { } files, Package: not LocalPackage, NetworkAssets: null } )
+				return new( entry );
+
+			return new( entry, files, Task.Run( () => ResourceLoader.ListFiles( files ), token ) );
+		}
+
 		/// <summary>
 		/// Loads this package's deferred resources once their script types are available, preserving ownership.
 		/// </summary>
-		internal async Task LoadResources( CancellationToken token = default )
+		internal async Task LoadResources( CancellationToken token = default, ResourceListing listing = default )
 		{
 			if ( resourcesLoaded || activePackage?.FileSystem is null )
 				return;
@@ -134,7 +143,11 @@ internal class ServerPackages
 			await _resourceLoadSem.WaitAsync( token );
 			try
 			{
-				if ( resourcesLoaded )
+				token.ThrowIfCancellationRequested();
+				if ( resourcesLoaded || activePackage?.FileSystem is not { } fileSystem )
+					return;
+
+				if ( listing.Entry is { } entry && Current.ReadyDownload( entry ) != this )
 					return;
 
 				// The package may have been mounted for a caller that reloads later, which leaves its files queued.
@@ -145,8 +158,18 @@ internal class ServerPackages
 				LoadingScreen.Title = $"Loading {activePackage.Package.Title ?? ident}";
 				// Addon resources are part of the game's content, not individual cloud assets.
 				var sourcePackage = string.Equals( activePackage.Package.TypeName, "addon", StringComparison.OrdinalIgnoreCase ) ? null : activePackage.Package;
-				await ResourceLoader.LoadAllGameResourceAsync( activePackage.FileSystem, new() { Token = token, SourcePackage = sourcePackage } );
-				FontManager.Instance.LoadAll( activePackage.FileSystem );
+				await ResourceLoader.LoadAllGameResourceAsync( fileSystem, new()
+				{
+					Token = token,
+					SourcePackage = sourcePackage,
+					PreEnumeratedFiles = listing.FileSystem == fileSystem ? listing.Files : null
+				} );
+
+				token.ThrowIfCancellationRequested();
+				if ( activePackage?.FileSystem != fileSystem )
+					return;
+
+				FontManager.Instance.LoadAll( fileSystem );
 				resourcesLoaded = true;
 			}
 			finally
@@ -268,8 +291,7 @@ internal class ServerPackages
 		{
 			if ( entries.Length == 0 ) return !token.IsCancellationRequested;
 
-			LoadingScreen.Title = "Checking Packages";
-			await LoadingScreen.ReserveDownloads( entries.Select( entry => entry.Name ), token );
+			_ = LoadingScreen.ReserveDownloads( entries.Select( entry => entry.Name ), token );
 
 			LoadingScreen.Title = "Installing Packages";
 			await entries.ForEachTaskAsync( async entry =>
@@ -285,7 +307,6 @@ internal class ServerPackages
 		catch ( OperationCanceledException ) when ( token.IsCancellationRequested ) { return false; }
 		finally
 		{
-			// Stop queued size checks that outlived the loading screen's initial wait.
 			session.Cancel();
 		}
 
@@ -322,16 +343,66 @@ internal class ServerPackages
 		await DownloadAndMount( ident, token, reloadResources );
 	}
 
+	internal readonly record struct ResourceListing( StringTable.Entry Entry, BaseFileSystem FileSystem = null, Task<List<string>> Files = null )
+	{
+		// ResourceLoader propagates failures for the mount we still need. Observe discarded listings too.
+		internal async ValueTask WaitAsync()
+		{
+			if ( Files is Task { IsCompletedSuccessfully: false } task )
+				await task.ConfigureAwait( ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing );
+		}
+	}
+
+	PackageDownload ReadyDownload( StringTable.Entry entry )
+	{
+		if ( StringTable.Entries.GetValueOrDefault( entry.Name ) != entry || !entry.Read<PackageInfo>().ResourcesReady )
+			return null;
+
+		return Get( entry.Name );
+	}
+
 	/// <summary>
 	/// Deserializes packages deferred during the initial handshake, after the script snapshot is published.
 	/// </summary>
-	internal async Task LoadResources()
+	internal async Task LoadResources( CancellationToken token = default )
 	{
-		foreach ( var entry in ClientRequirements.ToArray() )
+		var entries = ClientRequirements.ToArray();
+		if ( entries.Length == 0 ) return;
+
+		using var session = CancellationTokenSource.CreateLinkedTokenSource( token, _cancellation.Token );
+		token = session.Token;
+		const int lookahead = 4;
+		var listings = new Queue<ResourceListing>( lookahead );
+		int next = 0;
+
+		try
 		{
-			if ( entry.Read<PackageInfo>().ResourcesReady && Get( entry.Name ) is { } download )
+			while ( next < entries.Length || listings.Count > 0 )
 			{
-				await download.LoadResources();
+				token.ThrowIfCancellationRequested();
+				while ( next < entries.Length && listings.Count < lookahead )
+				{
+					var entry = entries[next++];
+					listings.Enqueue( ReadyDownload( entry )?.StartListing( entry, token ) ?? new ResourceListing( entry ) );
+				}
+
+				var listing = listings.Peek();
+				await listing.WaitAsync();
+				token.ThrowIfCancellationRequested();
+				listings.Dequeue();
+
+				if ( Get( listing.Entry.Name ) is { } download )
+					await download.LoadResources( token, listing );
+			}
+		}
+		catch ( OperationCanceledException ) when ( token.IsCancellationRequested ) { }
+		finally
+		{
+			if ( listings.Count > 0 )
+			{
+				session.Cancel();
+				foreach ( var listing in listings )
+					await listing.WaitAsync();
 			}
 		}
 	}

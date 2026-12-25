@@ -134,6 +134,8 @@ internal sealed partial class MeshAgentType
 			return;
 		}
 
+		job.ToCache?.Publish();
+		job.ToCache = null;
 		Interlocked.Add( ref TrianglesUsed, job.TrianglesUsed );
 		Interlocked.Add( ref TrianglesRejected, job.TrianglesRejected );
 

@@ -4,12 +4,15 @@ using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using System.Runtime.Loader;
 
 namespace Sandbox;
 
 public sealed partial class ScriptSystem
 {
 	private readonly HashSet<TypeLibrary> _libraries = new();
+	[SkipHotload]
+	private WeakHashSet<Dictionary<string, Assembly>> _scriptReferences;
 	private Assembly[] _registeredAssemblies = [];
 	// Registration can throw before the hotloader sees the new assembly. Keep its actual outgoing generation.
 	private Assembly[] _watchedAssemblies = [];
@@ -170,6 +173,20 @@ public sealed partial class ScriptSystem
 		}
 	}
 
+	// Breen 1.0.18 starts unloading each image immediately, but its resolver can still be
+	// needed for lazy bindings and migration. Keep only weak references to past generations.
+	private void TrackScriptAssembly( Assembly assembly )
+	{
+		var context = AssemblyLoadContext.GetLoadContext( assembly );
+		if ( context.GetType().Assembly != typeof( Breen.ScriptModule ).Assembly ) return;
+
+		var field = context.GetType().GetField( "<references>P", BindingFlags.Instance | BindingFlags.NonPublic );
+		if ( field?.GetValue( context ) is Dictionary<string, Assembly> references )
+		{
+			(_scriptReferences ??= new()).Add( references );
+		}
+	}
+
 	private void RemoveRegisteredAssemblies()
 	{
 		foreach ( var library in _libraries )
@@ -211,6 +228,7 @@ public sealed partial class ScriptSystem
 			TypeDescription.SetIdentityAssemblyName( assembly, _registeredAssemblies[0].GetName().Name );
 			// An exception during registration can still leave some types visible to a library.
 			_registeredAssemblies = [.. _registeredAssemblies, assembly];
+			TrackScriptAssembly( assembly );
 		}
 		foreach ( var library in _libraries )
 		{
@@ -236,6 +254,7 @@ public sealed partial class ScriptSystem
 	{
 		RemoveRegisteredAssemblies();
 		_registeredAssemblies = [incoming];
+		TrackScriptAssembly( incoming );
 		_publishingAssembly = true;
 		try
 		{

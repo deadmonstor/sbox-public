@@ -23,7 +23,7 @@ internal static class CodeArchiveCacheKey
 		typeof( AdhocWorkspace ).Module.ModuleVersionId
 	];
 
-	internal static string Create( byte[] archive, string assemblyName, bool whitelist, bool allowUnsafe, bool fastHotload, bool upgradeSource, IReadOnlyList<PortableExecutableReference> references, IReadOnlyDictionary<string, string> absolutePaths = null, bool optimize = false )
+	internal static string Create( byte[] archive, string assemblyName, bool whitelist, bool allowUnsafe, bool fastHotload, bool upgradeSource, IReadOnlyList<PortableExecutableReference> references, IReadOnlyDictionary<string, string> absolutePaths = null, bool optimize = false, byte[] unpackedHash = null )
 	{
 		using var inputs = new MemoryStream();
 		using var writer = new BinaryWriter( inputs );
@@ -33,7 +33,7 @@ internal static class CodeArchiveCacheKey
 		writer.Write( fastHotload );
 		writer.Write( upgradeSource );
 		writer.Write( optimize );
-		writer.Write( SHA256.HashData( archive ) );
+		writer.Write( unpackedHash ?? SHA256.HashData( archive ) );
 
 		foreach ( var version in toolchain )
 			writer.Write( version.ToByteArray() );

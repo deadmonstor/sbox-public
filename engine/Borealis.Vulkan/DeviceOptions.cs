@@ -165,6 +165,9 @@ public sealed class DeviceOptions
 	/// <see cref="Device.PrewarmRecordedShaders"/> loads the game cache and the remaining recorded shaders.</summary>
 	public bool DeferRecordedShaders { get; init; }
 
+	/// <summary>Initial name for per-application prewarm manifests. Null keeps them beside the shared driver cache.</summary>
+	public string PipelineManifestScope { get; init; }
+
 	/// <summary>Part of the adapter's name to prefer, or null for the first discrete GPU.</summary>
 	public string PreferredAdapter { get; init; }
 

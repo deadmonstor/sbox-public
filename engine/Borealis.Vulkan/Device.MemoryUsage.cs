@@ -47,6 +47,14 @@ public enum MemoryCategory : byte
 	Count
 }
 
+/// <summary>
+/// A live texture or buffer and its backing allocation. Index and generation identify the handle within its kind.
+/// Heap is -1 for external images. Texture describes an image; Usage and Location describe a buffer, whose requested
+/// location can differ from its actual heap. Bytes is the allocation size, including alignment.
+/// </summary>
+public readonly record struct VramResource( bool IsTexture, uint Index, uint Generation, string Name, long Bytes,
+	int Heap, bool DeviceLocal, bool Fallback, MemoryCategory Category, TextureInfo Texture, BufferUsage Usage, MemoryLocation Location );
+
 public sealed unsafe partial class Device
 {
 	/// <summary>Whether process usage and budget come from VK_EXT_memory_budget.</summary>
@@ -58,6 +66,33 @@ public sealed unsafe partial class Device
 	/// </summary>
 	public MemoryHeapBudget GetDeviceLocalUsage( Span<long> categories, out long fallbackBytes ) =>
 		Allocator.DeviceLocalUsage( categories, out fallbackBytes );
+
+	/// <summary>Snapshot live resource allocations across all heaps. Excludes retired resources awaiting a GPU fence.</summary>
+	public VramResource[] ListResourceMemory()
+	{
+		var textures = Textures.AllWithHandles();
+		var buffers = Buffers.AllWithHandles();
+		var resources = new VramResource[textures.Count + buffers.Count];
+		int i = 0;
+		foreach ( var (index, generation, record) in textures )
+		{
+			var block = record.External ? null : record.Memory.Block;
+			resources[i++] = new( true, index, generation, record.Info.Name ?? "", block is null ? 0 : (long)record.Memory.Size,
+				block is null ? -1 : Allocator.HeapOf( block ), block?.DeviceLocal ?? false, block?.Fallback ?? false,
+				CategoryOf( record.Info ), record.Info, default, default );
+		}
+
+		foreach ( var (index, generation, record) in buffers )
+		{
+			var block = record.Memory.Block;
+			var info = new BufferInfo { Name = record.Name, Usage = record.Usage, Memory = record.Location };
+			resources[i++] = new( false, index, generation, record.Name ?? "", block is null ? 0 : (long)record.Memory.Size,
+				block is null ? -1 : Allocator.HeapOf( block ), block?.DeviceLocal ?? false, block?.Fallback ?? false,
+				CategoryOf( info ), default, record.Usage, record.Location );
+		}
+
+		return resources;
+	}
 
 	internal static MemoryCategory CategoryOf( in BufferInfo info )
 	{
@@ -77,7 +112,7 @@ public sealed unsafe partial class Device
 	internal static MemoryCategory CategoryOf( in TextureInfo info )
 	{
 		var name = info.Name ?? "";
-		if ( name.StartsWith( "ShadowPool", StringComparison.Ordinal ) ) return MemoryCategory.Shadows;
+		if ( name == "Shadow Cube" || name.StartsWith( "ShadowPool", StringComparison.Ordinal ) ) return MemoryCategory.Shadows;
 		if ( name.StartsWith( "Borealis visibility", StringComparison.Ordinal ) ) return MemoryCategory.VisibilityTextures;
 		if ( name.StartsWith( "Borealis ", StringComparison.Ordinal ) && name.Contains( "fog_rt", StringComparison.Ordinal ) ) return MemoryCategory.Volumetrics;
 		if ( (info.Usage & TextureUsage.DepthTarget) != 0 || name == "Borealis Depth Chain" ) return MemoryCategory.Depth;

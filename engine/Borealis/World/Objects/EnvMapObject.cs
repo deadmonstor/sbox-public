@@ -162,9 +162,11 @@ public sealed class EnvMapObject : RenderObject
 	/// </summary>
 	internal override bool SizeCulled => false;
 
-	void UpdateBounds()
+	void UpdateBounds() => LocalBounds = InfluenceBounds( projectionBounds, feathering );
+
+	internal static BBox InfluenceBounds( in BBox projectionBounds, float feathering )
 	{
 		var feather = MathF.Max( feathering, 0 );
-		LocalBounds = new BBox( projectionBounds.Mins - feather, projectionBounds.Maxs + feather );
+		return new BBox( projectionBounds.Mins - feather, projectionBounds.Maxs + feather );
 	}
 }

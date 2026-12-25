@@ -35,8 +35,6 @@ partial class Compiler
 
 	internal void UpdateFromArchive( CodeArchive archive, byte[] originalBytes )
 	{
-		// An incoming archive controls its original tree order and file map. Re-serializing normalizes
-		// those details, so identify its compile with the exact bytes that were deserialized.
 		SetArchive( archive, originalBytes );
 		MarkForRecompile();
 	}
@@ -89,7 +87,7 @@ partial class Compiler
 	/// <summary>
 	/// Build and load the assembly.
 	/// </summary>
-	internal async Task BuildAsync()
+	internal async Task BuildAsync( CancellationToken token )
 	{
 		Assert.True( IsBuilding, $"{nameof( PreBuild )} must be called first" );
 
@@ -123,9 +121,11 @@ partial class Compiler
 
 			// Both archives must use the same policy and resolved references, in the same order.
 			var refs = await BuildReferencesAsync( archive );
+			token.ThrowIfCancellationRequested();
 			var paths = received is null && UseAbsoluteSourcePaths ? archive.FileMap : null;
 			string Key( byte[] source ) => CodeArchiveCacheKey.Create( source, AssemblyName, whitelist,
-				archive.Configuration.Unsafe, fastHotload, received is not null, refs, paths, optimize );
+				archive.Configuration.Unsafe, fastHotload, received is not null, refs, paths, optimize,
+				received?.Bytes is not null ? archive.UnpackedHash : null );
 
 			CompilerOutput candidate = null;
 			byte[] checksum = null;
@@ -188,7 +188,7 @@ partial class Compiler
 				var committed = TrimBuildMemory is null ? 0 : GC.GetGCMemoryInfo().TotalCommittedBytes;
 				try
 				{
-					await Task.Run( () => BuildInternal( refs, output, received is not null, whitelist, fastHotload, optimize, runtime ) );
+					await Task.Run( () => BuildInternal( refs, output, received is not null, whitelist, fastHotload, optimize, runtime, token ), token );
 				}
 				finally
 				{
@@ -200,6 +200,7 @@ partial class Compiler
 					}
 				}
 
+				token.ThrowIfCancellationRequested();
 				TrimBuildMemory?.Invoke( "compiling game code", committed );
 			}
 
@@ -248,6 +249,10 @@ partial class Compiler
 				await Task.Run( () => local.Store( output ) );
 			}
 		}
+		catch ( OperationCanceledException ) when ( token.IsCancellationRequested )
+		{
+			throw;
+		}
 		catch ( System.Exception e )
 		{
 			output.Exception = e;
@@ -257,7 +262,10 @@ partial class Compiler
 		{
 			Output = output;
 
-			_compileTcs.SetResult( output );
+			if ( token.IsCancellationRequested )
+				_compileTcs.SetCanceled( token );
+			else
+				_compileTcs.SetResult( output );
 
 			log.Trace( "Build Finished" );
 		}
@@ -343,7 +351,7 @@ partial class Compiler
 		return archive;
 	}
 
-	async Task BuildInternal( IReadOnlyList<PortableExecutableReference> refs, CompilerOutput output, bool receivedArchive, bool whitelist, bool fastHotload, bool optimize, bool runtime )
+	async Task BuildInternal( IReadOnlyList<PortableExecutableReference> refs, CompilerOutput output, bool receivedArchive, bool whitelist, bool fastHotload, bool optimize, bool runtime, CancellationToken token )
 	{
 		var committed = TrimBuildMemory is null ? 0 : GC.GetGCMemoryInfo().TotalCommittedBytes;
 		var archive = output.Archive;
@@ -390,7 +398,7 @@ partial class Compiler
 			compiler = source;
 			try
 			{
-				compiler = await CodeUpgrader.CodeUpgrade.UpgradeAsync( source );
+				compiler = await CodeUpgrader.CodeUpgrade.UpgradeAsync( source, token );
 			}
 			catch ( Exception e ) when ( e is not OperationCanceledException )
 			{
@@ -427,6 +435,7 @@ partial class Compiler
 		IReadOnlyDictionary<SyntaxTree, SyntaxTree> hotloadOriginalTrees;
 
 		{
+			token.ThrowIfCancellationRequested();
 			using var scope = Profile?.Invoke( "Compiler.RunGenerators" );
 			var processor = RunGenerators( compiler, modifiedSyntaxTrees, output, fastHotload );
 
@@ -447,6 +456,7 @@ partial class Compiler
 		// user code. No tree is exempt, including the compiler-extra one.
 		if ( whitelist )
 		{
+			token.ThrowIfCancellationRequested();
 			using var scope = Profile?.Invoke( "Compiler.CheckAccess" );
 			RunAccessWalker( compiler, output );
 
@@ -458,6 +468,7 @@ partial class Compiler
 		}
 
 		// The generator and access walker have finished. Release their working space before emit.
+		token.ThrowIfCancellationRequested();
 		TrimBuildMemory?.Invoke( "game code generation and checks", committed );
 
 		using ( var xmlStream = runtime ? null : new System.IO.MemoryStream() )
@@ -467,7 +478,7 @@ partial class Compiler
 			var emitOptions = new EmitOptions()
 				.WithDebugInformationFormat( DebugInformationFormat.Embedded );
 
-			var result = compiler.Emit( peStream: peStream, xmlDocumentationStream: xmlStream, options: emitOptions );
+			var result = compiler.Emit( peStream: peStream, xmlDocumentationStream: xmlStream, options: emitOptions, cancellationToken: token );
 			if ( !runtime ) BuildResult = result;
 
 			output.Successful = result.Success;

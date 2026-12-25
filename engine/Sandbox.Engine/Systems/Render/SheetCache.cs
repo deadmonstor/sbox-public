@@ -17,6 +17,7 @@ internal sealed class SheetCache
 	readonly List<(ushort[] Rows, int Row, int Height)> writes = new();
 	int row;
 	volatile int generation;
+	bool gameActive, hasMenuRows;
 
 	/// <summary>Changes whenever previously returned rows can be reused for a different sheet.</summary>
 	public int Generation => generation;
@@ -25,6 +26,7 @@ internal sealed class SheetCache
 	{
 		placed.Clear();
 		row = 0;
+		hasMenuRows = false;
 		generation++;
 	}
 
@@ -42,7 +44,11 @@ internal sealed class SheetCache
 		object key = string.IsNullOrEmpty( texture.ResourcePath ) || texture.MadeAtRunTime ? sheet : texture.ResourcePath.ToLowerInvariant();
 		lock ( gate )
 		{
-			if ( placed.TryGetValue( key, out var known ) ) return known;
+			if ( placed.TryGetValue( key, out var known ) )
+			{
+				if ( !gameActive && known.w > 0 ) hasMenuRows = true;
+				return known;
+			}
 
 			var rows = sheet.CacheRows( Width, out var sequences );
 			var height = sequences * TextureSheet.RowsPerSequence;
@@ -55,6 +61,7 @@ internal sealed class SheetCache
 				ResetPlacements();
 			}
 
+			if ( !gameActive ) hasMenuRows = true;
 			writes.Add( (rows, row, height) );
 
 			var data = new Vector4( (row + 0.5f) / Height, Width, 1.0f / Height, sequences );
@@ -79,6 +86,22 @@ internal sealed class SheetCache
 		get
 		{
 			lock ( gate ) return writes.Count > 0;
+		}
+	}
+
+	internal void SetGameActive( bool active )
+	{
+		lock ( gate ) gameActive = active;
+	}
+
+	// Static decals can keep their rows across a game without asking for them again.
+	internal bool TryClearGameRows()
+	{
+		lock ( gate )
+		{
+			if ( gameActive || hasMenuRows || writes.Count > 0 || row == 0 ) return false;
+			ResetPlacements();
+			return true;
 		}
 	}
 

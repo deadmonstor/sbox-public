@@ -8,10 +8,22 @@ namespace Sandbox;
 /// <summary>
 /// Glyph outlines as quadratic Béziers in em space (y down), each glyph with Lengyel's bands listing the curves a
 /// horizontal or vertical ray can cross. Everything is appended into three growing GPU buffers that sbox/ui/text.slangh
-/// reads, so a glyph is encoded once per process and shared by every text block.
+/// reads, so a glyph is encoded once per atlas and shared by every text block.
 /// </summary>
-internal static class GpuFontGlyphCache
+internal sealed class GpuFontGlyphCache
 {
+	static volatile GpuFontGlyphCache _current = new( 0 );
+	internal static GpuFontGlyphCache Current => _current;
+	internal static int Generation => _current._generation;
+
+	readonly int _generation;
+
+	GpuFontGlyphCache( int generation ) => _generation = generation;
+
+	// A worker building text finishes against the atlas it started with. Recorded draws keep their
+	// own references to the old GPU buffers, so don't dispose them or overwrite their contents.
+	internal static void StartNewAtlas() => _current = new( Generation + 1 );
+
 	internal struct Glyph
 	{
 		public Vector4 Bounds; // em: min x, min y, max x, max y
@@ -29,27 +41,28 @@ internal static class GpuFontGlyphCache
 	[ConVar( "text_band_density", ConVarFlags.None, Min = 0.25f, Max = 8f, Help = "Bands per glyph relative to its curve count. Higher is fewer curves walked per pixel for more memory. Only affects glyphs encoded after the change." )]
 	static float BandDensity { get; set; } = 2f;
 
-	static readonly object _lock = new();
+	readonly object _lock = new();
 	// Keyed by the typeface object, so a reloaded font never collides with a stale entry
-	static readonly ConditionalWeakTable<SKTypeface, TypefaceGlyphs> _typefaces = new();
-	static readonly List<Vector2> _curves = new(); // 3 points per curve
-	static readonly List<uint> _bands = new();
-	static readonly List<Glyph> _table = new();
-	static GpuBuffer<Vector2> _curveBuffer;
-	static GpuBuffer<uint> _bandBuffer;
-	static GpuBuffer<Glyph> _tableBuffer;
-	static readonly Dictionary<IntPtr, int> _curvesUploaded = new();
-	static readonly Dictionary<IntPtr, int> _bandsUploaded = new();
-	static readonly Dictionary<IntPtr, int> _tableUploaded = new();
+	readonly ConditionalWeakTable<SKTypeface, TypefaceGlyphs> _typefaces = new();
+	readonly List<Vector2> _curves = new(); // 3 points per curve
+	readonly List<uint> _bands = new();
+	readonly List<Glyph> _table = new();
+	GpuBuffer<Vector2> _curveBuffer;
+	GpuBuffer<uint> _bandBuffer;
+	GpuBuffer<Glyph> _tableBuffer;
+	readonly Dictionary<IntPtr, int> _curvesUploaded = new();
+	readonly Dictionary<IntPtr, int> _bandsUploaded = new();
+	readonly Dictionary<IntPtr, int> _tableUploaded = new();
 
 	/// <summary>
 	/// A colour glyph's layers from COLR v0, which v1 fonts like Segoe UI Emoji still carry: outline glyphs
 	/// stacked in order, each with a CPAL colour or null for the text colour. Null for a plain glyph.
 	/// </summary>
-	internal static (ushort Glyph, Color? Color)[] GetLayers( SKTypeface typeface, ushort glyphId ) => ForTypeface( typeface ).GetLayers( glyphId );
+	internal static (ushort Glyph, Color? Color)[] GetLayers( SKTypeface typeface, ushort glyphId ) => Current.ForTypeface( typeface ).GetLayers( glyphId );
 
-	internal static TypefaceGlyphs ForTypeface( SKTypeface typeface ) => _typefaces.GetValue( typeface, static face => new TypefaceGlyphs( face ) );
+	internal TypefaceGlyphs ForTypeface( SKTypeface typeface ) => _typefaces.GetValue( typeface, static face => new TypefaceGlyphs( face ) );
 
+	// A process-wide typeface can keep its dependent value alive. Don't let that value reference the atlas.
 	internal sealed class TypefaceGlyphs( SKTypeface typeface )
 	{
 		readonly ColorTable _colors = ColorTable.Load( typeface );
@@ -61,16 +74,16 @@ internal static class GpuFontGlyphCache
 			lock ( _colors ) return _colors.Get( glyphId );
 		}
 
-		internal Glyph Get( ushort glyphId )
+		internal Glyph Get( GpuFontGlyphCache atlas, ushort glyphId )
 		{
 			if ( _glyphs.TryGetValue( glyphId, out var glyph ) ) return glyph;
 
 			// Publish the glyph only after its curves, bands and table entry have all been appended.
-			lock ( _lock )
+			lock ( atlas._lock )
 			{
 				if ( _glyphs.TryGetValue( glyphId, out glyph ) ) return glyph;
 
-				glyph = Encode( typeface, glyphId );
+				glyph = atlas.Encode( typeface, glyphId );
 				_glyphs[glyphId] = glyph;
 				return glyph;
 			}
@@ -79,27 +92,72 @@ internal static class GpuFontGlyphCache
 
 	class ColorTable
 	{
+		static readonly List<WeakReference<ColorTable>> _shared = new();
+
 		byte[] _colr, _cpal;
 		int _baseCount, _baseOffset, _layerOffset, _colorOffset;
 		readonly Dictionary<ushort, (ushort, Color?)[]> _layers = new();
 		public bool IsEmpty => _baseCount == 0;
 
-		static ushort U16( byte[] b, int o ) => (ushort)(b[o] << 8 | b[o + 1]);
-		static int U32( byte[] b, int o ) => b[o] << 24 | b[o + 1] << 16 | b[o + 2] << 8 | b[o + 3];
+		static ushort U16( ReadOnlySpan<byte> b, int o ) => (ushort)(b[o] << 8 | b[o + 1]);
+		static int U32( ReadOnlySpan<byte> b, int o ) => b[o] << 24 | b[o + 1] << 16 | b[o + 2] << 8 | b[o + 3];
+
+		// COLR v1 fonts can carry megabytes of paint graphs beyond the v0 records we use.
+		static unsafe byte[] ReadLayers( SKTypeface typeface, uint tag )
+		{
+			Span<byte> header = stackalloc byte[14];
+			fixed ( byte* p = header )
+			{
+				if ( !typeface.TryGetTableData( tag, 0, header.Length, (IntPtr)p ) ) return null;
+			}
+
+			int bases = U16( header, 2 ), layers = U16( header, 12 );
+			if ( bases == 0 || layers == 0 ) return null;
+
+			int size = typeface.GetTableSize( tag );
+			int baseOffset = U32( header, 4 ), layerOffset = U32( header, 8 );
+			if ( baseOffset < header.Length || baseOffset > size - bases * 6 ||
+				layerOffset < header.Length || layerOffset > size - layers * 4 ) return null;
+
+			var bytes = GC.AllocateUninitializedArray<byte>( Math.Max( baseOffset + bases * 6, layerOffset + layers * 4 ) );
+			fixed ( byte* p = bytes )
+			{
+				return typeface.TryGetTableData( tag, 0, bytes.Length, (IntPtr)p ) ? bytes : null;
+			}
+		}
 
 		public static ColorTable Load( SKTypeface typeface )
 		{
-			var table = new ColorTable();
-			if ( (!typeface.TryGetTableData( 0x434F4C52, out table._colr ) && !typeface.TryGetTableData( 0x434F4C58, out table._colr )) || !typeface.TryGetTableData( 0x4350414C, out table._cpal ) || table._colr.Length < 14 || table._cpal.Length < 14 )
+			var colr = ReadLayers( typeface, 0x434F4C52 ) ?? ReadLayers( typeface, 0x434F4C58 );
+			if ( colr is null || !typeface.TryGetTableData( 0x4350414C, out var cpal ) || cpal.Length < 14 )
+				return new ColorTable();
+
+			// Several faces can use the same color layers. Compare the tables, not the family name:
+			// a reloaded font can change either the glyphs or the palette.
+			lock ( _shared )
+			{
+				for ( int i = _shared.Count - 1; i >= 0; i-- )
+				{
+					if ( !_shared[i].TryGetTarget( out var other ) )
+					{
+						_shared.RemoveAt( i );
+						continue;
+					}
+
+					if ( other._cpal.AsSpan().SequenceEqual( cpal ) && other._colr.AsSpan().SequenceEqual( colr ) )
+						return other;
+				}
+
+				var table = new ColorTable { _colr = colr, _cpal = cpal };
+				table._baseCount = U16( table._colr, 2 );
+				table._baseOffset = U32( table._colr, 4 );
+				table._layerOffset = U32( table._colr, 8 );
+
+				// Palette 0: the colour records start where its first index points
+				table._colorOffset = U32( table._cpal, 8 ) + U16( table._cpal, 12 ) * 4;
+				_shared.Add( new( table ) );
 				return table;
-
-			table._baseCount = U16( table._colr, 2 );
-			table._baseOffset = U32( table._colr, 4 );
-			table._layerOffset = U32( table._colr, 8 );
-
-			// Palette 0: the colour records start where its first index points
-			table._colorOffset = U32( table._cpal, 8 ) + U16( table._cpal, 12 ) * 4;
-			return table;
+			}
 		}
 
 		public (ushort, Color?)[] Get( ushort glyphId )
@@ -140,13 +198,17 @@ internal static class GpuFontGlyphCache
 		}
 	}
 
-	public static Glyph Get( SKTypeface typeface, ushort glyphId ) => ForTypeface( typeface ).Get( glyphId );
+	public static Glyph Get( SKTypeface typeface, ushort glyphId )
+	{
+		var atlas = Current;
+		return atlas.ForTypeface( typeface ).Get( atlas, glyphId );
+	}
 
 	/// <summary>
 	/// Upload anything this context hasn't uploaded yet and point the shader at the buffers. Only ever appends,
 	/// so a dispatch already recorded against the old contents still reads what it expects.
 	/// </summary>
-	public static void Bind( RenderAttributes attributes )
+	public void Bind( RenderAttributes attributes )
 	{
 		Upload();
 		attributes.Set( "GlyphCurves", _curveBuffer );
@@ -154,7 +216,7 @@ internal static class GpuFontGlyphCache
 		attributes.Set( "GlyphTable", _tableBuffer );
 	}
 
-	public static void Bind( Sandbox.Rendering.PaintAttributes attributes )
+	public void Bind( Sandbox.Rendering.PaintAttributes attributes )
 	{
 		Upload();
 		attributes.Set( "GlyphCurves", (GpuBuffer)_curveBuffer );
@@ -162,7 +224,7 @@ internal static class GpuFontGlyphCache
 		attributes.Set( "GlyphTable", (GpuBuffer)_tableBuffer );
 	}
 
-	static void Upload()
+	void Upload()
 	{
 		lock ( _lock )
 		{
@@ -199,7 +261,7 @@ internal static class GpuFontGlyphCache
 	// Encoding
 	//
 
-	static Glyph Encode( SKTypeface typeface, ushort glyphId )
+	Glyph Encode( SKTypeface typeface, ushort glyphId )
 	{
 		var curves = new List<Vector2>();
 		var upem = typeface.UnitsPerEm;
@@ -284,7 +346,7 @@ internal static class GpuFontGlyphCache
 	}
 
 	/// <summary>The encoded buffers as the shader sees them, for tests that walk a band like GpuFontRay does.</summary>
-	internal static (IReadOnlyList<Vector2> Curves, IReadOnlyList<uint> Bands) EncodedForTests => (_curves, _bands);
+	internal static (IReadOnlyList<Vector2> Curves, IReadOnlyList<uint> Bands) EncodedForTests => (Current._curves, Current._bands);
 
 	static void ExtractCurves( SKPath path, float scale, List<Vector2> curves )
 	{
@@ -363,7 +425,7 @@ internal static class GpuFontGlyphCache
 		AddCubic( curves, mid, p123, p23, p3, depth + 1 );
 	}
 
-	static readonly List<float> _crossings = new();     // scratch, only touched under _lock
+	readonly List<float> _crossings = new();     // scratch, only touched under _lock
 	static readonly IComparer<Vector2> ByX = Comparer<Vector2>.Create( ( a, b ) => a.x.CompareTo( b.x ) );
 
 	/// <summary>
@@ -371,7 +433,9 @@ internal static class GpuFontGlyphCache
 	/// Decoration lines skipping ink break around these. Like Skia's intercepts: the outline's crossings of
 	/// the band's two edges, paired up along each edge.
 	/// </summary>
-	internal static void Intercepts( in Glyph glyph, float top, float bottom, List<Vector2> spans )
+	internal static void Intercepts( in Glyph glyph, float top, float bottom, List<Vector2> spans ) => Current.GetIntercepts( glyph, top, bottom, spans );
+
+	internal void GetIntercepts( in Glyph glyph, float top, float bottom, List<Vector2> spans )
 	{
 		const int segments = 8;
 		int start = spans.Count;

@@ -280,7 +280,7 @@ public class AssemblyDiskCacheTest
 	}
 
 	/// <summary>
-	/// Received archives are keyed by their original bytes and the receiving compiler's own policy.
+	/// Received archives are keyed by their unpacked payload and the receiving compiler's own policy.
 	/// </summary>
 	[TestMethod]
 	public async Task ReceivedArchiveUsesItsOwnInputs()
@@ -307,7 +307,11 @@ public class AssemblyDiskCacheTest
 
 		var other = original.ToArray();
 		other[9] = 3; // A different gzip OS field decompresses to exactly the same archive.
-		Assert.AreNotEqual( received.CacheKey, (await Receive( other )).CacheKey );
+		Assert.AreEqual( received.Version, (await Receive( other )).Version );
+
+		File.WriteAllText( Path.Combine( root.FullName, "Game.cs" ), "public class Edited {}" );
+		var edited = await Build( cache );
+		Assert.AreNotEqual( received.CacheKey, (await Receive( edited.GetArchiveBytes() )).CacheKey );
 	}
 
 	/// <summary>

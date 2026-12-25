@@ -46,6 +46,18 @@ public partial class Panel
 	/// </summary>
 	internal PanelRecording.Subtree SubtreeRecording;
 
+	// Even hidden subtrees can have their own command lists. Layer hashes include glyph indices,
+	// which can name different outlines in the next atlas.
+	internal void DiscardPaintRecordings()
+	{
+		SubtreeRecording = null;
+		if ( _paintCache.Layer is { } layer ) layer.Cache = default;
+		if ( _children is null ) return;
+
+		foreach ( var child in _children )
+			child?.DiscardPaintRecordings();
+	}
+
 	/// <summary>
 	/// Panels whose subtree is worth keeping: ones with children, or drawing of their own beyond a CSS box. The root is kept whole.
 	/// </summary>

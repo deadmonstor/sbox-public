@@ -121,7 +121,7 @@ internal sealed unsafe class MemoryAllocator : IDisposable
 	/// </summary>
 	bool Relaxed( int heap, ulong adding = 0 ) => RelaxedSpareSeconds > 0 && !heapPressured[heap] && heapSpareBytes[heap] + (long)adding <= Math.Min( (long)RelaxedSpareBytes, HeapBudget( heap ) / 20 );
 
-	int HeapOf( MemoryBlock block ) => (int)properties.Type( block.TypeIndex ).heapIndex;
+	internal int HeapOf( MemoryBlock block ) => (int)properties.Type( block.TypeIndex ).heapIndex;
 
 	// Under the lock: each heap's pressure from its usage now, with blocks queued for the driver's free since its last sample
 	// (those queued before it, it counted) and less those freed since

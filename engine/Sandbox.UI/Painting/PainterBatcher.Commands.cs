@@ -384,6 +384,13 @@ internal partial class PainterBatcher
 		ClearClips();
 	}
 
+	internal void EndRecording()
+	{
+		// Subtree replay has copied the textures it needs into the current recording.
+		_previousTextures.Clear();
+		_previousGeneration = -1;
+	}
+
 	internal void ClearClips()
 	{
 		DrawClips.Clear();

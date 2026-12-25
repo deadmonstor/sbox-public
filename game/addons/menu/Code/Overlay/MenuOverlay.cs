@@ -81,6 +81,7 @@ public partial class MenuOverlay : RootPanel
 	public override void Tick()
 	{
 		base.Tick();
+		LoadingRoot.Instance?.UpdateVisibility();
 
 		// The deck spends most of its time living in the menu page, and goes with it if the page is
 		// torn down (the avatar editor swaps the scene) - bring a new one back

@@ -359,13 +359,31 @@ internal sealed partial class SceneBridge
 		RenderCaptureFace( MirrorContent.Gpu, s.Camera, s.View, s.Size, i, faceTarget, parallel: FacesInDrawing, quick: s.Quick, deferPipelines: s.DeferPipelines );
 	}
 
-	// The spread capture is done: its camera keeps no world alive meanwhile, and waits for the next
-	void EndSpreadCapture()
-	{
-		spread.Camera.World = null;
-		spreadCameras.Push( spread.Camera );
-		spread = null;
-	}
+ 	void EndSpreadCapture()
+ 	{
+ 		ReturnSpreadCamera( spread.Camera );
+ 		spread = null;
+ 	}
+ 
+ 	void ReturnSpreadCamera( SceneCamera camera )
+ 	{
+ 		camera.World = null;
+ 		spreadCameras.Push( camera );
+ 	}
+ 
+ 	void ForgetCaptures( SceneWorld world )
+ 	{
+ 		if ( spread?.Camera.World == world ) EndSpreadCapture();
+ 
+ 		for ( int i = queuedSpreads.Count; i > 0; i-- )
+ 		{
+ 			var queued = queuedSpreads.Dequeue();
+ 			if ( queued.Camera.World == world ) ReturnSpreadCamera( queued.Camera );
+ 			else queuedSpreads.Enqueue( queued );
+ 		}
+ 
+ 		if ( captureWorld == world ) FreeCaptureFaces( null );
+ 	}
 
 	/// <summary>One face of a capture: the camera's view turned to it, 90 degrees, no UI, into <paramref name="faceTarget"/>.</summary>
 	void RenderCaptureFace( BackendDevice device, SceneCamera camera, ViewSetup view, int size, int i, ViewTarget faceTarget, bool parallel = false, bool quick = false, bool deferPipelines = false )

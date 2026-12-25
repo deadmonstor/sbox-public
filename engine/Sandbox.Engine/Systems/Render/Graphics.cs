@@ -236,23 +236,43 @@ public static partial class Graphics
 	internal static bool DeferGameShaders => !Application.IsEditor && !Application.IsStandalone && !Application.IsUnitTest && !Application.IsBenchmark;
 	static bool gameShadersPending;
 
-	internal static void WarmGameShaders()
+	internal static void WarmGameShaders( string ident )
 	{
-		if ( !gameShadersPending || _borealisVulkan is null ) return;
-		gameShadersPending = false;
+		if ( !DeferGameShaders || _borealisVulkan is null ) return;
+
+		var game = Package.TryParseIdentParts( ident, out var parts ) ? Package.FormatIdent( parts.org, parts.package ) : ident;
+		var key = game.ToLowerInvariant();
+		if ( key.Length > 100 || key.Any( c => !char.IsAsciiLetterOrDigit( c ) && c is not ('.' or '-' or '_') ) )
+			key = $"{key.FastHash():x8}";
+
+		_borealisVulkan.Services.SetPipelineManifestScope( $"game-{key}" );
 		_borealisVulkan.Device.PrewarmRecordedShaders();
+
+		if ( !gameShadersPending ) return;
+		gameShadersPending = false;
 		_borealisVulkan.Services.Surfaces.Warm();
+	}
+
+	internal static void UseMenuPipelineManifest()
+	{
+		if ( DeferGameShaders ) _borealisVulkan?.Services.SetPipelineManifestScope( "menu" );
 	}
 
 	internal static void MarkGameShaders()
 	{
-		if ( DeferGameShaders ) _borealisVulkan?.Services.Surfaces.MarkWarmedPrograms();
+		if ( !DeferGameShaders || _borealisVulkan is null ) return;
+		_borealisVulkan.Services.MarkGameMaterials();
+		_borealisVulkan.Services.Surfaces.MarkWarmedPrograms();
+		UseMenuPipelineManifest();
 	}
 
 	internal static void ReleaseGameShaders()
 	{
 		if ( !DeferGameShaders || _borealisVulkan is null ) return;
+		_borealisVulkan.Services.ReleaseUnusedGameMaterials();
 		_borealisVulkan.Services.Surfaces.ReleaseUnusedPrograms();
+		Borealis.ShaderRuntime.PrecompiledSurfaceShaders.Clear();
+		_borealisVulkan.Device.ReleaseGamePipelineCache();
 		gameShadersPending = true;
 	}
 

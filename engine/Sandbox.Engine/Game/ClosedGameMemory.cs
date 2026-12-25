@@ -31,9 +31,25 @@ internal static class ClosedGameMemory
 	internal const double MenuIdleSeconds = 2;
 
 	static int closeVersion;
+	static int? trimGlyphs;
+
+	internal static void BeforeFrame()
+	{
+		if ( trimGlyphs is not { } version ) return;
+		trimGlyphs = null;
+		if ( !StillInMenu( version ) ) return;
+
+		// Placements use indices into this frame's glyph buffers. Swap them between frames, before even the overlay records.
+		BorealisVulkanRenderBackend.JoinRenderThread();
+		GpuFontText.TrimAfterGameClose();
+	}
 
 	/// <summary>Cancel a pending cleanup as soon as a new load starts, even if that load later fails.</summary>
-	internal static void GameLoading() => closeVersion++;
+	internal static void GameLoading()
+	{
+		closeVersion++;
+		if ( Enabled ) BorealisVulkanRenderBackend.SetGameActiveForSheets( true );
+	}
 
 	/// <summary>Not on a dedicated server, in a terminal, a test, a benchmark or the editor.</summary>
 	static bool Enabled => !Application.IsDedicatedServer && !Application.IsHeadless && !Application.IsUnitTest && !Application.IsBenchmark && !Application.IsEditor;
@@ -84,6 +100,7 @@ internal static class ClosedGameMemory
 		BorealisVulkanRenderBackend.Breadcrumb( "game closed to the menu, version:", closeVersion );
 		BorealisVulkanWindow.RemakeAfterClose();
 		if ( !Enabled ) return;
+		BorealisVulkanRenderBackend.SetGameActiveForSheets( false );
 		Graphics.MarkGameShaders();
 		_ = ReturnLater( closeVersion );
 	}
@@ -102,8 +119,13 @@ internal static class ClosedGameMemory
 			// Waiting for the streaming pool's idle timeout can miss every collection after a close.
 			if ( step == 0 )
 			{
+				CallbackBatch.ClearPool();
 				Borealis.Content.ContentBuffers.Clear();
+				Package.ReleaseGameCache();
+				BorealisVulkanRenderBackend.TrimStagingAfterGameClose();
+				BorealisVulkanRenderBackend.ReleaseGameSheets();
 				Graphics.ReleaseGameShaders();
+				trimGlyphs = close;
 			}
 
 			// A single spawn icon opens the entire baked ZIP directory. Let a worker

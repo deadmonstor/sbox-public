@@ -348,6 +348,8 @@ internal partial class NetworkSystem
 
 		// Reset local state without publishing it through a type library that may already be gone.
 		IsDisconnected = true;
+		UninstallGameTables?.Invoke();
+		UninstallGameTables = null;
 		Connection.Local.State = Connection.ChannelState.Unconnected;
 		Sandbox.Diagnostics.DevTools.NetworkLog.Session( "Ended: left", Connection.Local, ends: true );
 
@@ -369,6 +371,7 @@ internal partial class NetworkSystem
 
 		_connectionLookup.Clear();
 		_connections.Clear();
+		Connection.ReleaseDecodeBuffer();
 	}
 
 	internal void OnSceneLoaded()

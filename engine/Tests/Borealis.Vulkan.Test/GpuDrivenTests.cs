@@ -3076,7 +3076,11 @@ public class GpuDrivenTests : RenderGpuTest
 		using var backend = new BackendDevice( Device ) { GpuDrivenGeometry = true };
 		using var lods = new Borealis.Backend.Lods.LodStore( Device, backend.GpuDrivenTables, new Borealis.Backend.Lods.LodConfig(), 1 );
 		lods.BeginFrame();
+		Assert.AreEqual( 0L, lods.Bytes );
+		lods.CountChanges = true;
+		lods.BeginFrame();
 		Assert.AreEqual( 1u << 12, lods.Table.Records );
+		lods.CountChanges = false;
 
 		// Grown as a map's records grow it
 		var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
@@ -3098,6 +3102,15 @@ public class GpuDrivenTests : RenderGpuTest
 		Assert.AreEqual( 1, lods.TableShrinks );
 		lods.BeginFrame();
 		Assert.AreEqual( 1, lods.TableShrinks, "once" );
+
+		for ( int i = 0; i < BackendDevice.IdleVisibilityFrames; i++ ) lods.BeginFrame();
+		Assert.AreEqual( (-1, 0u), lods.Table );
+		Assert.IsFalse( lods.State.IsValid );
+		Assert.AreEqual( 0L, lods.Bytes );
+		lods.CountChanges = true;
+		lods.BeginFrame();
+		Assert.IsTrue( lods.State.IsValid );
+		Assert.AreEqual( 1u << 12, lods.Table.Records );
 		Assert.AreEqual( 0, Device.ValidationErrors );
 		Device.WaitIdle();
 	}

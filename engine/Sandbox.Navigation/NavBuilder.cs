@@ -42,11 +42,17 @@ public sealed class NavBuilder
 	/// </summary>
 	public void Build( TileJob job ) => Build( job, job.Vertices.Span, job.Indices.Span, job.HasGeometry );
 
+	/// <summary>
+	/// As <see cref="Build(TileJob)"/>, reusing the result of matching builds from triangles.
+	/// Seam work still runs against the current mesh. The cache can be shared by builders.
+	/// </summary>
+	public void Build( TileJob job, NavBuildCache? cache ) => Build( job, job.Vertices.Span, job.Indices.Span, job.HasGeometry, cache );
+
 	internal void Build( TileJob job, ReadOnlySpan<Vector3> vertices, ReadOnlySpan<int> indices ) => Build( job, vertices, indices, true );
 
-	void Build( TileJob job, ReadOnlySpan<Vector3> vertices, ReadOnlySpan<int> indices, bool hasGeometry )
+	void Build( TileJob job, ReadOnlySpan<Vector3> vertices, ReadOnlySpan<int> indices, bool hasGeometry, NavBuildCache? cache = null )
 	{
-		var status = Run( job, vertices, indices, hasGeometry, out var tile, out string? error );
+		var status = Run( job, vertices, indices, hasGeometry, cache, out var tile, out string? error );
 
 		// A build from a kept field that fails goes back to geometry; if the field was not the reason, that
 		// build fails as well and says why.
@@ -58,7 +64,7 @@ public sealed class NavBuilder
 		job.Complete( status, tile, error );
 	}
 
-	TileJobStatus Run( TileJob job, ReadOnlySpan<Vector3> vertices, ReadOnlySpan<int> indices, bool hasGeometry, out Tile? tile, out string? error )
+	TileJobStatus Run( TileJob job, ReadOnlySpan<Vector3> vertices, ReadOnlySpan<int> indices, bool hasGeometry, NavBuildCache? cache, out Tile? tile, out string? error )
 	{
 		tile = null;
 		var mesh = job.Owner;
@@ -75,6 +81,13 @@ public sealed class NavBuilder
 			if ( seamQuery == null || seamMesh != mesh ) (seamQuery, seamMesh) = (new NavQuery( mesh ), mesh);
 			foreach ( var task in job.Seams ) Links.Judge( task, job.SeamState!, mesh, seamQuery, config );
 			if ( job.SeamsOnly ) return TileJobStatus.Unchanged;
+		}
+
+		NavBuildCache.Key key = default;
+		if ( cache != null )
+		{
+			if ( !hasGeometry || !job.NeedsGeometry || indices.IsEmpty || !cache.Accepts( mesh.Codec ) ) cache = null;
+			else if ( cache.TryRestore( this, job, config, out key, out tile ) ) return TileJobStatus.Built;
 		}
 
 		ref var frame = ref Frame;
@@ -161,6 +174,7 @@ public sealed class NavBuilder
 				}
 			}
 		}
+		if ( cache != null ) job.ToCache = cache.Capture( this, key, job, tile );
 		return TileJobStatus.Built;
 	}
 
@@ -429,20 +443,11 @@ public sealed class NavBuilder
 		{
 			CopyFieldTo( unpacked, originZ );
 			int size = unpacked.ByteSize;
-			if ( raw.Length < size ) raw = new byte[size + size / 2];
-			if ( packed.Length < size ) packed = new byte[size + size / 2];
-			unpacked.WriteTo( raw );
-			int written;
-			try
-			{
-				written = codec.Compress!( raw.AsSpan( 0, size ), packed.AsSpan( 0, size ) );
-			}
-			catch ( Exception e )
-			{
-				error = $"The codec threw while compressing: {e.Message}";
-				return null;
-			}
-			if ( written > 0 && written < size ) return new CachedField { Size = unpacked.Size, OriginZ = originZ, SpanCount = unpacked.SpanCount, Packed = packed.AsSpan( 0, written ).ToArray(), Checksum = Fnv.Checksum( raw.AsSpan( 0, size ) ) };
+			var bytes = Scratch( size );
+			unpacked.WriteTo( bytes );
+			var compressed = Compress( codec, bytes, out error );
+			if ( error != null ) return null;
+			if ( compressed != null ) return new CachedField { Size = unpacked.Size, OriginZ = originZ, SpanCount = unpacked.SpanCount, Packed = compressed, Checksum = Fnv.Checksum( bytes ) };
 		}
 
 		var plain = new CachedField();
@@ -451,25 +456,51 @@ public sealed class NavBuilder
 	}
 
 	// The arrays of a kept field. Null when the codec does not hand back the field it was given, or throws.
-	CachedField? Unpack( CachedField cached, in NavCodec codec, int fieldSize )
+	internal CachedField? Unpack( CachedField cached, in NavCodec codec, int fieldSize )
 	{
 		if ( cached.Packed == null ) return cached;
 		if ( codec.IsNone ) return null;
 
-		int size = cached.ByteSize;
+		var bytes = Scratch( cached.ByteSize );
+		if ( !Decompress( codec, cached.Packed, bytes, cached.Checksum ) ) return null;
+		return unpacked.Parse( bytes ) && unpacked.Size == fieldSize && unpacked.SpanCount == cached.SpanCount ? unpacked : null;
+	}
+
+	internal Span<byte> Scratch( int size )
+	{
 		if ( raw.Length < size ) raw = new byte[size + size / 2];
+		return raw.AsSpan( 0, size );
+	}
+
+	internal byte[]? Compress( in NavCodec codec, ReadOnlySpan<byte> bytes, out string? error )
+	{
+		error = null;
+		if ( packed.Length < bytes.Length ) packed = new byte[bytes.Length + bytes.Length / 2];
+		int written;
 		try
 		{
-			if ( codec.Decompress!( cached.Packed, raw.AsSpan( 0, size ) ) != size ) return null;
+			written = codec.Compress!( bytes, packed.AsSpan( 0, bytes.Length ) );
+		}
+		catch ( Exception e )
+		{
+			error = $"The codec threw while compressing: {e.Message}";
+			return null;
+		}
+		return written > 0 && written < bytes.Length ? packed.AsSpan( 0, written ).ToArray() : null;
+	}
+
+	internal static bool Decompress( in NavCodec codec, byte[] compressed, Span<byte> bytes, ulong checksum )
+	{
+		try
+		{
+			if ( codec.Decompress!( compressed, bytes ) != bytes.Length ) return false;
 		}
 		catch ( Exception )
 		{
-			return null;
+			return false;
 		}
 
 		// The stages index by what the field says. They get it only when it is, byte for byte, what was packed.
-		var bytes = raw.AsSpan( 0, size );
-		if ( Fnv.Checksum( bytes ) != cached.Checksum ) return null;
-		return unpacked.Parse( bytes ) && unpacked.Size == fieldSize && unpacked.SpanCount == cached.SpanCount ? unpacked : null;
+		return Fnv.Checksum( bytes ) == checksum;
 	}
 }

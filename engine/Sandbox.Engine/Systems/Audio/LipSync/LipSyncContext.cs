@@ -1,20 +1,24 @@
 using NativeEngine;
 using System.Collections.Concurrent;
+using System.Threading;
 
 namespace Sandbox;
 
 /// <summary>
 /// One OVR lipsync analysis. It has to follow a single stream of audio, it keeps a history of what it heard.
-/// Created and released on the main thread, processed and destroyed on the mix thread.
+/// Requested and released on the main thread, created serially off-thread, processed on the mix thread.
 /// </summary>
 internal sealed class LipSyncContext
 {
-	/// <summary>
-	/// Released contexts, destroyed at the start of the next mix so none goes while <see cref="Process"/> uses it.
-	/// </summary>
-	static readonly ConcurrentQueue<uint> _destructionQueue = new();
+	const int MaxIdleContexts = 4;
+	static readonly ConcurrentQueue<uint> _idle = new();
+	static readonly ConcurrentQueue<LipSyncContext> _destructionQueue = new();
+	static Task _lastCreation;
+	static int _generation;
 
-	readonly uint _handle;
+	readonly int _owner = _generation;
+	Task _creation;
+	uint? _handle;
 
 	// Volatile so the mix thread stops using it without a lock
 	volatile bool _released;
@@ -32,33 +36,89 @@ internal sealed class LipSyncContext
 
 	public LipSyncContext()
 	{
-		OVRLipSyncGlobal.ovrLipSync_CreateContextEx(
-			out _handle,
-			OVRLipSync.ContextProvider.Enhanced_with_Laughter,
-			VoiceManager.SampleRate,
-			true );
-
 		VisemesReadOnly = Array.AsReadOnly( Visemes );
 	}
 
+	internal bool Prepare()
+	{
+		if ( _released ) return true;
+		if ( _creation is not null ) return _creation.IsCompleted;
+		if ( _lastCreation is not { IsCompleted: false } && _idle.TryDequeue( out var handle ) )
+		{
+			_handle = handle;
+			_creation = Task.CompletedTask;
+			return true;
+		}
+
+		using var flow = ExecutionContext.SuppressFlow();
+		_creation = _lastCreation = (_lastCreation ?? Task.CompletedTask).ContinueWith(
+			static ( _, state ) => ((LipSyncContext)state).Create(), this, TaskScheduler.Default );
+		return false;
+	}
+
+	void Create()
+	{
+		if ( _released ) return;
+		if ( _idle.TryDequeue( out var handle ) )
+		{
+			_handle = handle;
+			return;
+		}
+
+		var result = OVRLipSyncGlobal.ovrLipSync_CreateContextEx(
+			out handle, OVRLipSync.ContextProvider.Enhanced_with_Laughter, VoiceManager.SampleRate, true );
+		if ( result == OVRLipSync.Result.Success )
+			_handle = handle;
+		else
+			Log.Warning( result );
+	}
+
 	/// <summary>
-	/// Stop analysing and destroy it at the start of the next mix. Anything still holding it reads the last weights.
+	/// Stop analysing. Anything still holding this object reads the last weights.
 	/// </summary>
 	public void Release()
 	{
 		if ( _released ) return;
 
 		_released = true;
-		_destructionQueue.Enqueue( _handle );
+		if ( _creation is not null ) _destructionQueue.Enqueue( this );
 	}
 
-	/// <summary>
-	/// Called by the mixing thread at the start of each mix, so no context is destroyed while it's being processed.
-	/// </summary>
+	internal static bool PendingRelease => !_destructionQueue.IsEmpty;
+
+	// Only after both creation and the last mix can a handle be reset for another stream.
 	internal static void DrainDestructionQueue()
 	{
-		while ( _destructionQueue.TryDequeue( out var handle ) )
-			OVRLipSyncGlobal.ovrLipSync_DestroyContext( handle );
+		while ( _destructionQueue.TryDequeue( out var context ) )
+		{
+			if ( !context._creation.IsCompleted )
+			{
+				_destructionQueue.Enqueue( context );
+				return;
+			}
+			if ( context._handle is not { } handle ) continue;
+
+			if ( context._owner == _generation && _idle.Count < MaxIdleContexts &&
+				OVRLipSyncGlobal.ovrLipSync_ResetContext( handle ) == OVRLipSync.Result.Success )
+				_idle.Enqueue( handle );
+			else
+				OVRLipSyncGlobal.ovrLipSync_DestroyContext( handle );
+		}
+	}
+
+	internal static void Clear( bool shutdown = false )
+	{
+		if ( _lastCreation is null ) return;
+		if ( shutdown ) _lastCreation.GetAwaiter().GetResult();
+		if ( _lastCreation.IsCompleted ) _lastCreation = null;
+
+		lock ( Audio.MixingThread.LockObject )
+		{
+			_generation++;
+			DrainDestructionQueue();
+			while ( _idle.TryDequeue( out var handle ) )
+				OVRLipSyncGlobal.ovrLipSync_DestroyContext( handle );
+		}
 	}
 
 	/// <summary>
@@ -66,7 +126,7 @@ internal sealed class LipSyncContext
 	/// </summary>
 	internal unsafe void Process( Audio.MixBuffer buffer )
 	{
-		if ( _released ) return;
+		if ( _released || _creation is not { IsCompletedSuccessfully: true } || _handle is not { } handle ) return;
 		if ( buffer is null || buffer.IsDisposed ) return;
 
 		fixed ( float* pData = buffer.Buffer )
@@ -80,7 +140,7 @@ internal sealed class LipSyncContext
 			};
 
 			var r = OVRLipSyncGlobal.ovrLipSync_ProcessFrameEx(
-				_handle,
+				handle,
 				(IntPtr)pData,
 				Audio.AudioEngine.MixBufferSize,
 				OVRLipSync.AudioDataType.F32_Mono,

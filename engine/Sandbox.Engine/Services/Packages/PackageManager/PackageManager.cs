@@ -271,15 +271,24 @@ internal static partial class PackageManager
 	/// </summary>
 	internal static ActivePackage Find( string packageIdent, bool exactName = false )
 	{
-		if ( Project.FindByIdent( packageIdent ) is { } project )
+		var valid = Package.TryParseIdentParts( packageIdent, out var parsed );
+		if ( valid && Project.FindByIdent( parsed.org, parsed.package ) is { } project )
 		{
 			var local = project.Package;
 			return ActivePackages.FirstOrDefault( x => x.Package == local );
 		}
 
-		return ActivePackages.FirstOrDefault( x => x.Package is not LocalPackage && (exactName
-			? string.Equals( x.Package.FullIdent, packageIdent, StringComparison.OrdinalIgnoreCase )
-			: x.Package.IsNamed( packageIdent )) );
+		if ( !valid && !exactName ) return null;
+
+		foreach ( var active in ActivePackages )
+		{
+			if ( active.Package is LocalPackage ) continue;
+			if ( exactName ? string.Equals( active.Package.FullIdent, packageIdent, StringComparison.OrdinalIgnoreCase )
+				: active.Package.IsNamed( parsed.org, parsed.package ) )
+				return active;
+		}
+
+		return null;
 	}
 
 	/// <summary>

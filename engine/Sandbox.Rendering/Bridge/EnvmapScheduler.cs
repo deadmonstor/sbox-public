@@ -70,9 +70,6 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 	/// </summary>
 	public static bool FacesInDrawing { get; set; } = true;
 
-	// Probes captured at least once: their later captures (bounces, refreshes) wait behind first ones
-	readonly ConditionalWeakTable<EnvmapProbe, object> captured = new();
-
 	// Probes whose last capture was quick (SceneBridge.QuickCapture): each gets a full one once every probe has its first
 	readonly ConditionalWeakTable<EnvmapProbe, object> quick = new();
 
@@ -107,7 +104,8 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 		// Behind a loading screen nothing's on screen, and a probe's OnLoad waits for its first capture: every dirty probe
 		// is needed, one a frame as native. So it is without a camera to see from: none, or one not enabled yet (or any
 		// more), whose scene camera isn't made. The camera the window shows: a disabled main camera is still the scene's Camera
-		var camera = BorealisVulkanRenderBackend.ShownCamera( scene ) ?? scene.Camera;
+		var shown = BorealisVulkanRenderBackend.ShownCamera( scene );
+		var camera = shown ?? scene.Camera;
 		if ( bridge is not null )
 		{
 			// Once a frame, whichever scenes run: what the last frame's drawing spent on faces comes off the credit now the
@@ -140,11 +138,10 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 			// shown sees (Pick), as the screen waits only for them. The rest are captured once it's gone: captured behind it, each
 			// asked for pipelines of its own faces' targets that the screen then waited for as well (cold Construct on an
 			// RX 5700 XT: 130 pipelines asked for behind the screen, which went after its waits' caps with 124 still pending)
-			var revealing = Enabled && BorealisVulkanRenderBackend.Revealing == scene;
-			var start = System.Diagnostics.Stopwatch.GetTimestamp();
-			if ( revealing && camera is { IsValid: true } )
+			if ( Enabled && BorealisVulkanRenderBackend.Revealing == scene )
 			{
-				while ( System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds < RevealBudgetMs && RevealNext( scene, camera ) is { } next ) Capture( next );
+				var start = System.Diagnostics.Stopwatch.GetTimestamp();
+				while ( System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds < RevealBudgetMs && RevealNext( scene, shown ) is { } next ) Capture( next );
 				return;
 			}
 
@@ -152,7 +149,7 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 			{
 				if ( !envmap.Dirty ) continue;
 				Capture( envmap );
-				if ( !revealing || System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds >= RevealBudgetMs ) break;
+				break;
 			}
 
 			return;
@@ -183,7 +180,8 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 		// While the faces waiting fit the credit. Without a bridge (tests) a capture renders whole as it starts: one a frame
 		while ( (anyDirty || quickCount > 0) && (bridge is null || bridge.QueuedFaces * bridge.FaceMs < credit) && Next( scene, camera ) is { } next )
 		{
-			Capture( next, spread: true );
+			lastCost = Capture( next, spread: true );
+			credit -= lastCost;
 			if ( bridge is null || credit <= 0 ) break;
 		}
 
@@ -210,17 +208,14 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 	internal EnvmapProbe Next( Scene scene, CameraComponent camera )
 	{
 		var seen = Pick( scene, camera );
-		if ( seen is not null && !captured.TryGetValue( seen, out _ ) ) return seen;
+		if ( seen is { HasCapture: false } ) return seen;
 		return NearestFirstCapture( scene, camera.WorldPosition ) ?? seen ?? NearestQuick( scene, camera.WorldPosition );
 	}
 
 	/// <summary>
-	/// The probe to capture next behind a loaded scene's screen (<see cref="BorealisVulkanRenderBackend.Revealing"/>): only one
-	/// the camera about to be shown sees (<see cref="Pick"/>), what the screen waits for
-	/// (<see cref="BorealisVulkanRenderBackend.EnvmapsUncaptured"/>); null once none is dirty. Never one it doesn't see, as
-	/// <see cref="Next"/> gives after the seen ones' first captures.
+	/// Only the first captures and bounces the screen waits for (<see cref="BorealisVulkanRenderBackend.EnvmapsUncaptured"/>).
 	/// </summary>
-	internal EnvmapProbe RevealNext( Scene scene, CameraComponent camera ) => Pick( scene, camera );
+	internal EnvmapProbe RevealNext( Scene scene, CameraComponent camera ) => Pick( scene, camera, revealing: true );
 
 	/// <summary>Whether any of <paramref name="scene"/>'s probes is dirty.</summary>
 	static bool AnyDirty( Scene scene )
@@ -264,7 +259,7 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 		var count = probes?.Count ?? 0;
 		for ( int i = 0; i < count; i++ )
 		{
-			if ( probes[i] is not EnvmapProbe { Dirty: true } envmap || !envmap.IsValid || captured.TryGetValue( envmap, out _ ) ) continue;
+			if ( probes[i] is not EnvmapProbe { Dirty: true, HasCapture: false } envmap || !envmap.IsValid ) continue;
 			var distance = eye.DistanceSquared( envmap.WorldPosition );
 			if ( distance >= bestDistance ) continue;
 			best = envmap;
@@ -281,22 +276,22 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 		var count = probes?.Count ?? 0;
 		for ( int i = 0; i < count; i++ )
 		{
-			if ( probes[i] is EnvmapProbe { Dirty: true } envmap && envmap.IsValid && !captured.TryGetValue( envmap, out _ ) ) return true;
+			if ( probes[i] is EnvmapProbe { Dirty: true, HasCapture: false } envmap && envmap.IsValid ) return true;
 		}
 
 		return false;
 	}
 
 	/// <summary>
-	/// The dirty probe <paramref name="camera"/> needs most: of those whose influence its frustum touches, the largest on
-	/// screen, a first capture counting four times a refresh; null when it sees none.
+	/// The largest visible dirty probe on screen, first captures before bounces and refreshes.
 	/// </summary>
-	internal EnvmapProbe Pick( Scene scene, CameraComponent camera )
+	internal EnvmapProbe Pick( Scene scene, CameraComponent camera, bool revealing = false )
 	{
-		var frustum = camera.GetFrustum();
-		var eye = camera.WorldPosition;
+		var frustum = BorealisVulkanRenderBackend.ProbeFrustum( camera );
+		var eye = camera?.WorldPosition ?? default;
 		EnvmapProbe best = null;
-		var bestScore = 0f;
+		var bestCoverage = 0f;
+		var bestIsFirst = false;
 
 		// Every probe each frame, most of them clean: whether it's dirty first, then whether it's still valid
 		var probes = scene.EnvmapProbeList;
@@ -305,14 +300,18 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 		{
 			if ( probes[i] is not EnvmapProbe { Dirty: true } envmap || !envmap.IsValid ) continue;
 
-			if ( !envmap.InfluenceIn( frustum, out var center, out var radius ) ) continue;
+			if ( revealing && !envmap.NeedsRevealCapture ) continue;
+			var first = !envmap.HasCapture;
+			if ( !first && bestIsFirst ) continue;
+			if ( !envmap.InfluenceIn( frustum, out var bounds ) ) continue;
 
-			var distance = eye.Distance( center ) - radius;
+			var radius = bounds.Extents.Length;
+			var distance = eye.Distance( bounds.Center ) - radius;
 			var coverage = distance <= 1 ? 1000f : radius / distance;
-			var score = coverage * (captured.TryGetValue( envmap, out _ ) ? 1 : 4);
-			if ( score <= bestScore ) continue;
+			if ( best is not null && first == bestIsFirst && coverage <= bestCoverage ) continue;
 			best = envmap;
-			bestScore = score;
+			bestCoverage = coverage;
+			bestIsFirst = first;
 		}
 
 		return best;
@@ -337,7 +336,7 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 	internal static float FirstCaptureFit( float frameMs, float drawnMs ) => frameMs <= 0 ? float.MaxValue : FirstCaptureFrameMs - Math.Max( frameMs - drawnMs, 0 );
 
 	/// <summary>Count <paramref name="envmap"/> as captured: its next capture is a refresh. For tests.</summary>
-	internal void MarkCaptured( EnvmapProbe envmap ) => captured.AddOrUpdate( envmap, null );
+	internal void MarkCaptured( EnvmapProbe envmap ) => envmap.MarkCaptured();
 
 	/// <summary>Count <paramref name="envmap"/>'s last capture as quick: it's refined once every probe has its first. For tests.</summary>
 	internal void MarkQuick( EnvmapProbe envmap ) => SetQuick( envmap, true );
@@ -353,11 +352,11 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 		else if ( quick.Remove( envmap ) && quickCount > 0 ) quickCount--;
 	}
 
-	void Capture( EnvmapProbe envmap, bool spread = false )
+	float Capture( EnvmapProbe envmap, bool spread = false )
 	{
 		var start = System.Diagnostics.Stopwatch.GetTimestamp();
 		var spreads = spread && SpreadFaces;
-		var isQuick = bridge is not null && spreads && QuickFirstCaptures && !captured.TryGetValue( envmap, out _ );
+		var isQuick = bridge is not null && spreads && QuickFirstCaptures && !envmap.HasCapture;
 		if ( bridge is not null )
 		{
 			bridge.SpreadCaptureMs = spreads ? Math.Max( credit, 0 ) : -1;
@@ -378,11 +377,9 @@ internal sealed class EnvmapScheduler( SceneBridge bridge )
 		}
 
 		var ms = (float)System.Diagnostics.Stopwatch.GetElapsedTime( start ).TotalMilliseconds;
-		captured.AddOrUpdate( envmap, null );
 		SetQuick( envmap, isQuick );
-		lastCost = ms;
-		credit -= ms;
 		Captures++;
 		CaptureMs += ms;
+		return ms;
 	}
 }

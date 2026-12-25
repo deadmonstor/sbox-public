@@ -1,3 +1,4 @@
+using Sandbox.Rendering;
 using System.Diagnostics;
 
 namespace Sandbox.UI;
@@ -5,6 +6,9 @@ namespace Sandbox.UI;
 public partial class RootPanel
 {
 	readonly PanelRecording _recording = new();
+	int _glyphGeneration = GpuFontGlyphCache.Generation;
+
+	PaintCommandList CreateCommandList() => UIHost.CreateCommands( $"UI Root: {GetType().Name}" );
 
 	/// <summary>Frames this root kept its last recording instead of recording again.</summary>
 	internal int RecordingReplays => _recording.Replays;
@@ -31,6 +35,18 @@ public partial class RootPanel
 	{
 		using var cpu = CpuBuildCommands.Start();
 		ThreadSafe.AssertIsMainThread();
+
+		if ( _glyphGeneration != GpuFontGlyphCache.Generation )
+		{
+			// Reset keeps a second recording for the render thread, even on roots now drawing nothing.
+			// Leave that list intact for any frame already holding it.
+			var commands = CreateCommandList();
+			commands.Enabled = PanelCommandList.Enabled;
+			PanelCommandList = commands;
+			_recording.Clear();
+			DiscardPaintRecordings();
+			_glyphGeneration = GpuFontGlyphCache.Generation;
+		}
 
 		var world = WorldMatrix;
 		var key = new PanelRecording.RootKey( PanelBounds, ScaleToScreen, opacity, world, RenderedManually,

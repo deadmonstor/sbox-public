@@ -17,6 +17,7 @@ public readonly ref partial struct Painter
 		int _commandStart;
 		PainterBatcher.Target _target;
 		Context _nested;
+		readonly bool _ownsBatcher;
 
 		public State State;
 		internal bool HasState;
@@ -36,6 +37,7 @@ public readonly ref partial struct Painter
 
 		internal Context( PaintCommandList commandList ) : this( new PainterBatcher( commandList ) )
 		{
+			_ownsBatcher = true;
 			commandList.RegisterResource( this );
 		}
 
@@ -162,6 +164,7 @@ public readonly ref partial struct Painter
 				}
 				finally
 				{
+					if ( _ownsBatcher ) Batcher.EndRecording();
 					ClearState();
 					Batcher.RestoreScopeDepth( _start );
 					Batcher.Destination = _target;

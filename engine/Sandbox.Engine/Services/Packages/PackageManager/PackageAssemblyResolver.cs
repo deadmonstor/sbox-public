@@ -18,6 +18,7 @@ sealed class PackageAssemblyResolver : IAssemblyImageResolver
 
 	ConcurrentDictionary<string, AssemblyDefinition> Assemblies = new( StringComparer.OrdinalIgnoreCase );
 	readonly object packageResolveLock = new();
+	readonly Dictionary<string, object> imageOwners = new( StringComparer.OrdinalIgnoreCase );
 
 	// Added assemblies are only read by hotload, so they're parsed when it first asks rather than on load
 	readonly ConcurrentDictionary<string, byte[]> Unparsed = new( StringComparer.OrdinalIgnoreCase );
@@ -49,13 +50,15 @@ sealed class PackageAssemblyResolver : IAssemblyImageResolver
 			assm.Dispose();
 
 		loadedImages.Clear();
+		Unparsed.Clear();
+		imageOwners.Clear();
 		Assemblies = null;
 	}
 
 	// Streamed assemblies may not exist in an active package filesystem, but hotload still needs
 	// their Cecil definitions to resolve dependencies. Package assemblies are always named after
 	// their file, and only package.* names are ungated by the compiler, so anything else is rejected.
-	internal void AddAssembly( byte[] bytes, string expectedName )
+	internal void AddAssembly( byte[] bytes, string expectedName, object owner = null )
 	{
 		ObjectDisposedException.ThrowIf( Assemblies is null, this );
 
@@ -72,7 +75,28 @@ sealed class PackageAssemblyResolver : IAssemblyImageResolver
 			throw new InvalidDataException( $"Assembly '{name}' does not match package '{expectedName}'" );
 		}
 
-		Unparsed[name] = bytes;
+		lock ( packageResolveLock )
+		{
+			Unparsed[name] = bytes;
+			imageOwners[name] = owner;
+		}
+	}
+
+	internal void RemoveAssemblies( object owner )
+	{
+		lock ( packageResolveLock )
+		{
+			// A replacement loader may already have published a different build under the same name.
+			foreach ( var (name, current) in imageOwners )
+			{
+				if ( current != owner ) continue;
+
+				imageOwners.Remove( name );
+				Unparsed.TryRemove( name, out _ );
+				if ( Assemblies.TryRemove( name, out var assembly ) )
+					assembly.Dispose();
+			}
+		}
 	}
 
 	void ParseUnparsed( string name )

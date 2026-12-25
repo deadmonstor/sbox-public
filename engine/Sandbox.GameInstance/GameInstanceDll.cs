@@ -28,7 +28,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 	/// </summary>
 	bool gameLoadStarted;
 
-	private bool _isAssemblyLoadingPaused;
+	private int _assemblyLoadingPauses;
 
 	// Nothing but the engine has been added to the type library since it was last built
 	bool typeLibraryEngineOnly;
@@ -409,19 +409,8 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 	/// </summary>
 	private DisposeAction PauseLoadingAssemblies()
 	{
-		if ( _isAssemblyLoadingPaused )
-		{
-			// Don't unpause after this scope if we're already paused
-
-			return default;
-		}
-
-		_isAssemblyLoadingPaused = true;
-
-		return new DisposeAction( () =>
-		{
-			_isAssemblyLoadingPaused = false;
-		} );
+		_assemblyLoadingPauses++;
+		return new DisposeAction( () => _assemblyLoadingPauses-- );
 	}
 
 	public void FinishLoadingAssemblies()
@@ -536,7 +525,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			// We may have got new assemblies in the network update,
 			// so finish loading them now before running updates
 			//
-			if ( !_isAssemblyLoadingPaused )
+			if ( _assemblyLoadingPauses == 0 )
 			{
 				FinishLoadingAssemblies();
 			}
@@ -701,7 +690,6 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 		try
 		{
 			PreJitEngine();
-			Graphics.WarmGameShaders();
 			await DoLoadGamePackageAsync( ident, flags, solo, token );
 			token.ThrowIfCancellationRequested();
 
@@ -721,6 +709,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			}
 
 			launch.End( cancelled ? "cancel" : "fail", message );
+			Graphics.UseMenuPipelineManifest();
 
 			// A new package load waits for this one, but a replacement connection can already be joining.
 			var joiningReplacement = cancelled && flags.Contains( GameLoadingFlags.Host ) && Networking.IsJoining;
@@ -770,6 +759,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 		// session we're on is the one we're joining, so that stays.
 		Api.Activity.LoadStage( "teardown" );
 		LeaveGame( disconnect: !flags.Contains( GameLoadingFlags.Remote ) );
+		Graphics.WarmGameShaders( ident );
 
 		if ( !Application.IsDedicatedServer && !Application.IsStandalone )
 		{

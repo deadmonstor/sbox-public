@@ -1,3 +1,4 @@
+using MenuProject;
 using MenuProject.Overlay.Overlays;
 using Sandbox;
 
@@ -11,12 +12,29 @@ public sealed class LoadingRoot : RootPanel
 {
 	public static LoadingRoot Instance;
 
+	LoadingOverlay _overlay;
+	RealTimeSince _sinceVisible;
+
 	public LoadingRoot()
 	{
 		// Only the loading screen itself takes the mouse, and only while it's up
 		Style.PointerEvents = PointerEvents.None;
 		Style.ZIndex = 1000;
+	}
 
-		AddChild<LoadingOverlay>();
+	// The root keeps its place between the menu and the platform. The screen itself is only
+	// needed while loading and through its 0.35s fade.
+	internal void UpdateVisibility()
+	{
+		if ( LoadingView.IsVisible )
+		{
+			_sinceVisible = 0;
+			_overlay ??= AddChild<LoadingOverlay>();
+		}
+		else if ( _overlay is not null && _sinceVisible > 1 )
+		{
+			_overlay.Delete( true );
+			_overlay = null;
+		}
 	}
 }

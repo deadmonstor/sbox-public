@@ -211,7 +211,7 @@ internal partial class PainterBatcher
 		if ( target.GammaOutput.HasValue ) attributes.Set( "UIGammaOutput", target.GammaOutput.Value );
 		attributes.SetCombo( "D_POLYGON_POINTS", _polygonPointTable.Count > 0 ? 1 : 0 );
 		foreach ( var table in _tables ) table.Bind( _frameIndex, attributes );
-		GpuFontGlyphCache.Bind( attributes );
+		GpuFontGlyphCache.Current.Bind( attributes );
 		attributes.Set( "InstanceOffset", offset );
 		attributes.SetCombo( "D_BLENDMODE", (int)_blendMode );
 		attributes.SetCombo( "D_WORLDPANEL", target.WorldPanelCombo );

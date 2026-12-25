@@ -118,12 +118,25 @@ public sealed class ShaderLibrary : IDisposable
 		this.gpu = gpu;
 		Files = files;
 		this.reader = reader;
-		if ( gpu.PartManifestEnabled && gpu.PipelineCachePath is { } cache ) moduleManifest = new ShaderModuleManifest( Path.Combine( Path.GetDirectoryName( cache ) ?? ".", "shader-modules.txt" ) );
+		LoadModuleManifest();
 	}
 
 	// Replay recorded modules before the device builds the pipeline parts that use them.
-	readonly ShaderModuleManifest moduleManifest;
+	volatile ShaderModuleManifest moduleManifest;
 	readonly List<Task> modulesAhead = new();
+
+	internal void LoadModuleManifest()
+	{
+		if ( !gpu.PartManifestEnabled || gpu.PipelineManifestFolder is not { } folder ) return;
+		moduleManifest?.Save();
+		var next = new ShaderModuleManifest( Path.Combine( folder, "shader-modules.txt" ) );
+		lock ( files )
+		{
+			moduleManifest = next;
+			if ( next.Loaded == 0 ) return;
+			foreach ( var file in files.Values ) MakeRecordedModules( file.Shader );
+		}
+	}
 
 	/// <summary>Save a changed module manifest beside the pipeline cache. Returns true on a write.</summary>
 	public bool SaveModuleManifest() => moduleManifest?.Save() ?? false;
@@ -140,27 +153,29 @@ public sealed class ShaderLibrary : IDisposable
 	/// <summary>Preload recorded modules for this compiled file on a worker.</summary>
 	void MakeRecordedModules( ShaderFile shader )
 	{
-		if ( shader is null || moduleManifest?.Take( shader.Name ) is not { } entries ) return;
+		var manifest = moduleManifest;
+		if ( shader is null || manifest?.Take( shader.Name ) is not { } entries ) return;
 		var task = Task.Run( () =>
 		{
 			foreach ( var entry in entries )
 			{
+				if ( manifest != moduleManifest ) return;
 				try
 				{
 					var program = shader[entry.Type];
 					var bytecode = program?.LoadCombo( entry.Static ).Dynamic( entry.Dynamic )?.Shader;
 					if ( bytecode is null )
 					{
-						moduleManifest.Drop( shader.Name, entry );
+						manifest.Drop( shader.Name, entry );
 						continue;
 					}
 
 					Module( bytecode, $"{shader.Name} {entry.Type}" );
-					System.Threading.Interlocked.Increment( ref moduleManifest.Made );
+					System.Threading.Interlocked.Increment( ref manifest.Made );
 				}
 				catch ( Exception e ) when ( e is KeyNotFoundException or InvalidDataException or IndexOutOfRangeException )
 				{
-					moduleManifest.Drop( shader.Name, entry );
+					manifest.Drop( shader.Name, entry );
 				}
 				catch ( Exception e ) when ( e is GpuException or ArgumentException or ObjectDisposedException )
 				{

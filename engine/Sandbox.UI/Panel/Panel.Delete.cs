@@ -187,6 +187,10 @@ public partial class Panel
 		{
 			Log.Error( e );
 		}
+ 		finally
+ 		{
+ 			MarkStylesRebuilt();
+ 		}
 	}
 
 

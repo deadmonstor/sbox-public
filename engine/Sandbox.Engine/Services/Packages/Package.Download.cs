@@ -49,12 +49,25 @@ public partial class Package
 		public ulong Crc;
 	}
 
-	/// <summary>
-	/// Returns the manifest files the download cache permits.
-	/// </summary>
-	static ManifestSchema.File[] DownloadableFiles( IRevision revision )
+	internal readonly record struct FileCheck( ManifestSchema.File[] Entries, string[] Resolved, long DownloadSize );
+
+	static Task<FileCheck> CheckFiles( ManifestSchema manifest, bool sizing, CancellationToken token )
 	{
-		return revision.Manifest?.Files?.Where( file => AssetDownloadCache.IsLegalDownload( file.Path ) ).ToArray() ?? [];
+		return Task.Run( () =>
+		{
+			var entries = manifest.Files?.Where( file => AssetDownloadCache.IsLegalDownload( file.Path ) ).ToArray() ?? [];
+			var resolved = new string[entries.Length];
+			Parallel.For( 0, entries.Length, i => resolved[i] = AssetDownloadCache.ResolveCached( entries[i].Path, Convert.ToUInt64( entries[i].Crc, 16 ) ) );
+
+			long size = 0;
+			if ( sizing )
+			{
+				for ( int i = 0; i < entries.Length; i++ )
+					if ( resolved[i] is null ) size += TextureWebStreaming.DownloadSize( entries[i] );
+			}
+
+			return new FileCheck( entries, resolved, size );
+		}, token );
 	}
 
 	/// <summary>
@@ -75,16 +88,20 @@ public partial class Package
 			return item is { BytesTotal: > 0 } ? (long)item.BytesTotal - (long)item.BytesDownloaded : -1;
 		}
 
+		var screen = global::Sandbox.LoadingScreen.Changes;
 		await rev.DownloadManifestAsync( token );
-		if ( rev.Manifest == null ) return -1;
+		if ( rev.Manifest is not { } manifest || screen != global::Sandbox.LoadingScreen.Changes ) return -1;
+		token.ThrowIfCancellationRequested();
 
-		var entries = DownloadableFiles( rev );
+		var reservations = global::Sandbox.LoadingScreen.ReservedFiles;
+		if ( !reservations.TryGetValue( manifest, out var check ) )
+		{
+			// An install can still need this result after its progress reporting is cancelled.
+			check = CheckFiles( manifest, sizing: true, CancellationToken.None );
+			reservations.Add( manifest, check );
+		}
 
-		// A few file stats each - all at once, off the main thread, like the download's own check
-		return await Task.Run( () => entries
-			.AsParallel()
-			.Where( x => AssetDownloadCache.ResolveCached( x.Path, Convert.ToUInt64( x.Crc, 16 ) ) is null )
-			.Sum( x => TextureWebStreaming.DownloadSize( x ) ), token );
+		return (await check).DownloadSize;
 	}
 
 	/// <summary>
@@ -138,17 +155,14 @@ public partial class Package
 		// make sure manifest is downloaded
 		await rev.DownloadManifestAsync( token );
 
-		if ( rev.Manifest == null ) return false;
+		if ( rev.Manifest is not { } manifest ) return false;
 
-		// filter out files we're never going to download
-		var entries = DownloadableFiles( rev );
+		var (entries, resolved, _) = global::Sandbox.LoadingScreen.ReservedFiles.Remove( manifest, out var check )
+			? await check.WaitAsync( token )
+			: await CheckFiles( manifest, sizing: false, token );
+		token.ThrowIfCancellationRequested();
 
 		var downloadQueue = new ConcurrentBag<FileDownloadEntry>();
-
-		// Finding each file in the caches is a few file stats, so that runs for all of them at once off the main thread
-		var resolved = new string[entries.Length];
-		await Task.Run( () => Parallel.For( 0, entries.Length, i => resolved[i] = AssetDownloadCache.ResolveCached( entries[i].Path, Convert.ToUInt64( entries[i].Crc, 16 ) ) ), token );
-		token.ThrowIfCancellationRequested();
 
 		var loopSw = Stopwatch.StartNew();
 		for ( int i = 0; i < entries.Length; i++ )
@@ -347,7 +361,7 @@ public partial class Package
 				}
 			}
 
-			await Task.Delay( 16 );
+			await Task.WhenAny( task, Task.Delay( 16 ) );
 		}
 
 		// Wait for the cancelled workers to finish writing

@@ -33,6 +33,12 @@ public static class PrecompiledSurfaceShaders
 		lock ( shaders ) shaders[path] = (info.Length, info.LastWriteTimeUtc, shader);
 	}
 
+	/// <summary>Release cached archive records. Live programs keep their own references.</summary>
+	public static void Clear()
+	{
+		lock ( shaders ) shaders.Clear();
+	}
+
 	/// <summary>Whether a surface record has already been loaded and remains current.</summary>
 	public static bool Contains( string path )
 	{

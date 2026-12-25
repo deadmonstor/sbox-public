@@ -31,9 +31,23 @@ Found through search, but always present:
 Don't open the dev tools and screenshot it. Times are ms, memory MiB.
 `perf_overview` (start here: frame stats, what limits the frame rate, hitches, flagged issues,
 top CPU and GPU costs), `perf_frames`, `perf_cpu`, `perf_gpu`, `perf_memory` (`allocationSeconds`
-tracks allocations by type), `perf_vram` (the GPU allocator's blocks, emptiest first, and what
-holds the nearly empty ones), `perf_rendering`, `perf_network` (`seconds` records messages),
+tracks allocations by type), `perf_rendering`, `perf_network` (`seconds` records messages),
 `perf_ui`. The first GPU read takes about a second while timings warm up.
+
+`perf_vram` reports the largest device-local heap's usage, budget, allocator categories,
+cached empty blocks, slack, system fallback and texture streaming. The live resource lists span
+**all heaps** and exclude pending frees. Don't add them or streaming to the heap totals.
+`perf_vram_resources` filters by `heap` (use `DeviceLocal.Heap`), `kind` (including `cube`),
+`name`, `format`, `category`, `minDimension`, `minMiB` or `candidate` (`bc6h`, `oversized`,
+`lightmap`, `duplicate`). BC6H savings estimate mip payloads, not guaranteed VRAM savings.
+Matching paths and descriptors don't prove identical content.
+
+Start `perf_vram_monitor` (`action: "start"`, `seconds` up to 600) before loading a map.
+`status` and `stop` return sampled peaks and a timeline; spikes between samples can be missed.
+Take `perf_vram_capture` with a different `name` before loading, after settling and after
+disconnecting. The process keeps the last eight. Pass `capture` to `perf_vram_resources` for
+stable `offset`/`limit` paging. `perf_vram_compare` (`baseline`, `candidate`) shows heap deltas,
+added and removed handles, and growth or shrinkage by resource name.
 
 Profiler captures record every instrumented C# and C++ scope on every thread, with GC pauses and
 allocation samples. `profiler_capture` (`seconds` 0.05 to 10, default 1) returns a `CaptureId`,

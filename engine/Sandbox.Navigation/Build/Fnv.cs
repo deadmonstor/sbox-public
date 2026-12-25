@@ -10,7 +10,7 @@ internal static class Fnv
 	// the place count: a changed, missing, added or moved run of bytes gives another sum. It is sums and
 	// not a hash, so changes made to cancel pass: add d, take 2d and add d at three words of one lane,
 	// four apart, and both of its sums are what they were. It guards against a faulty codec, not
-	// against intent. Only compared within one process.
+	// against intent. Persistent records also cover the packed data and this sum with SHA-256.
 	public static ulong Checksum( ReadOnlySpan<byte> bytes )
 	{
 		var words = MemoryMarshal.Cast<byte, ulong>( bytes );

@@ -10,8 +10,12 @@ namespace Sandbox;
 
 public partial class Package
 {
-	static ConcurrentDictionary<string, Package> Packages = new( StringComparer.OrdinalIgnoreCase );
-	static ConcurrentDictionary<string, Package> PartialPackages = new( StringComparer.OrdinalIgnoreCase );
+	readonly record struct CachedPackage( Package Package, bool GameOnly );
+
+	static readonly ConcurrentDictionary<string, CachedPackage> Packages = new( StringComparer.OrdinalIgnoreCase );
+	static readonly ConcurrentDictionary<string, CachedPackage> PartialPackages = new( StringComparer.OrdinalIgnoreCase );
+
+	static bool IsGameRequest => (Game.InGame || global::Sandbox.LoadingScreen.IsVisible) && !Game.IsMenu;
 
 	static Package()
 	{
@@ -22,6 +26,32 @@ public partial class Package
 	{
 		Packages.Clear();
 		PartialPackages.Clear();
+	}
+
+	internal static void ReleaseGameCache()
+	{
+		var keep = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var active in PackageManager.ActivePackages )
+			keep.Add( active.Package.FullIdent );
+		foreach ( var project in Project.All )
+			keep.Add( project.Config.FullIdent );
+		foreach ( var favourite in AccountInformation.Favourites )
+			keep.Add( favourite.FullIdent );
+
+		Release( Packages );
+		Release( PartialPackages );
+
+		void Release( ConcurrentDictionary<string, CachedPackage> cache )
+		{
+			foreach ( var entry in cache )
+			{
+				if ( !entry.Value.GameOnly || keep.Contains( entry.Value.Package.FullIdent ) || Fetching.ContainsKey( entry.Key ) )
+					continue;
+
+				// A menu lookup or fresh response may have replaced the entry since enumeration.
+				cache.TryRemove( entry );
+			}
+		}
 	}
 
 	/// <summary>
@@ -184,10 +214,14 @@ public partial class Package
 		}
 
 		// A fetch already in flight for this ident answers everyone who asks meanwhile
-		var fetch = Fetching.GetOrAdd( packageIdent, _ => FetchFromBackendAsync( identString, packageIdent, ident.version ) );
+		var gameRequest = IsGameRequest;
+		var fetch = Fetching.GetOrAdd( packageIdent, _ => FetchFromBackendAsync( identString, packageIdent, ident.version, gameRequest ) );
 		try
 		{
 			var remote = await fetch;
+			if ( !gameRequest && remote is not null )
+				Packages.TryUpdate( packageIdent, new( remote, false ), new( remote, true ) );
+
 			return Project.FindByIdent( ident.org, ident.package )?.Package ?? remote;
 		}
 		finally
@@ -205,12 +239,12 @@ public partial class Package
 		if ( Backend.Package is null || !TryParseIdentParts( identString, out var ident ) )
 			return null;
 
-		return await FetchFromBackendAsync( identString, FormatIdent( ident.org, ident.package ), null ) as RemotePackage;
+		return await FetchFromBackendAsync( identString, FormatIdent( ident.org, ident.package ), null, IsGameRequest ) as RemotePackage;
 	}
 
 	static readonly ConcurrentDictionary<string, Task<Package>> Fetching = new( StringComparer.OrdinalIgnoreCase );
 
-	static async Task<Package> FetchFromBackendAsync( string identString, string packageIdent, int? version )
+	static async Task<Package> FetchFromBackendAsync( string identString, string packageIdent, int? version, bool gameRequest )
 	{
 		try
 		{
@@ -221,7 +255,7 @@ public partial class Package
 
 			var package = new RemotePackage();
 			package.UpdateFromDto( result );
-			Cache( package, false, version );
+			Cache( package, false, version, gameRequest );
 			return package;
 		}
 		catch ( Exception e ) when ( e is HttpRequestException or OperationCanceledException or System.IO.IOException )
@@ -279,13 +313,22 @@ public partial class Package
 	/// </summary>
 	internal static bool TryGetCachedRemote( string fullIdent, out Package package, bool allowPartial = true )
 	{
-		if ( Packages.TryGetValue( fullIdent, out package ) )
-			return true;
+		var cache = Packages;
+		if ( !cache.TryGetValue( fullIdent, out var cached ) )
+		{
+			cache = PartialPackages;
+			if ( !allowPartial || !cache.TryGetValue( fullIdent, out cached ) )
+			{
+				package = null;
+				return false;
+			}
+		}
 
-		if ( allowPartial && PartialPackages.TryGetValue( fullIdent, out package ) )
-			return true;
+		package = cached.Package;
+		if ( cached.GameOnly && !IsGameRequest )
+			cache.TryUpdate( fullIdent, new( package, false ), cached );
 
-		return false;
+		return true;
 	}
 
 	/// <summary>
@@ -316,18 +359,17 @@ public partial class Package
 	}
 
 	internal static void Cache( Package package, bool partial, long? version = null )
+		=> Cache( package, partial, version, IsGameRequest );
+
+	static void Cache( Package package, bool partial, long? version, bool gameRequest )
 	{
 		var fullIdent = version is { } v ? $"{package.FullIdent}#{v}" : package.FullIdent;
 
-		if ( partial )
-		{
-			PartialPackages[fullIdent] = package;
-		}
-		else
-		{
-			Packages[fullIdent] = package;
-			PartialPackages[fullIdent] = package;
-		}
+		// A game's full fetch must not replace the menu's partial result, or take ownership of a menu refresh.
+		var cache = partial ? PartialPackages : Packages;
+		cache.AddOrUpdate( fullIdent, static ( _, entry ) => entry,
+			static ( _, previous, entry ) => new CachedPackage( entry.Package, previous.GameOnly && entry.GameOnly ),
+			new CachedPackage( package, gameRequest ) );
 	}
 
 	/// <summary>
@@ -463,12 +505,12 @@ public partial class Package
 	{
 		if ( Packages.TryGetValue( packageIdent, out var p1 ) )
 		{
-			action( p1 );
+			action( p1.Package );
 		}
 
 		if ( PartialPackages.TryGetValue( packageIdent, out var p2 ) )
 		{
-			action( p2 );
+			action( p2.Package );
 		}
 	}
 

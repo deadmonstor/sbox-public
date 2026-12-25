@@ -163,6 +163,7 @@ internal sealed partial class BorealisVulkanRenderBackend : RenderBackend, IDisp
 			PipelineCacheFolder = pipelineCacheFolder,
 			PipelineCacheGeneration = Borealis.Slang.SlangCompiler.Version,
 			DeferRecordedShaders = frames && Graphics.DeferGameShaders,
+			PipelineManifestScope = frames && Graphics.DeferGameShaders ? "menu" : null,
 			Message = message,
 
 			InstanceExtensions = required?.InstanceExtensions,
@@ -385,6 +386,9 @@ internal sealed partial class BorealisVulkanRenderBackend : RenderBackend, IDisp
 		return best;
 	}
 
+	internal static Frustum? ProbeFrustum( CameraComponent camera ) =>
+		camera is { IsValid: true, SceneCamera: not null } ? camera.GetFrustum() : null;
+
 	/// <summary>
 	/// Whether any of <paramref name="scene"/>'s envmap probes waits for a capture: of those its shown camera sees
 	/// (<see cref="EnvmapProbe.InfluenceIn"/>), or of all of them without a camera.
@@ -392,10 +396,10 @@ internal sealed partial class BorealisVulkanRenderBackend : RenderBackend, IDisp
 	internal static bool EnvmapsUncaptured( Scene scene )
 	{
 		if ( !scene.IsValid() ) return false;
-		var frustum = ShownCamera( scene ) is { } camera ? camera.GetFrustum() : (Frustum?)null;
+		var frustum = ProbeFrustum( ShownCamera( scene ) );
 		foreach ( var envmap in scene.EnvmapProbes() )
 		{
-			if ( envmap.Dirty && (frustum is not { } seen || envmap.InfluenceIn( seen, out _, out _ )) ) return true;
+			if ( envmap.NeedsRevealCapture && envmap.InfluenceIn( frustum, out _ ) ) return true;
 		}
 
 		return false;

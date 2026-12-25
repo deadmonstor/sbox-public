@@ -235,16 +235,30 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 			contract = baseType;
 		}
 
-		var directMembers = GetExposedMembers( contract ).Where( IsPublicMember )
-			.Concat( members ).Concat( objectMethods ).Select( MemberKey ).ToHashSet();
-		var interfaceProperties = new HashSet<(MethodInfo Getter, MethodInfo Setter)>();
-		foreach ( var owner in type.GetInterfaces().Prepend( contract ) )
+		var interfaces = type.GetInterfaces();
+		HashSet<(string Name, bool IsStatic, MemberTypes Kind)> directMembers = null;
+		if ( interfaces.Length > 0 )
 		{
-			foreach ( var member in GetExposedMembers( owner, type ).Where( IsPublicMember ) )
+			directMembers = new( members.Count + objectMethods.Length );
+			foreach ( var member in members ) directMembers.Add( MemberKey( member ) );
+			foreach ( var method in objectMethods ) directMembers.Add( MemberKey( method ) );
+		}
+
+		HashSet<MemberInfo> known = null;
+		HashSet<(MethodInfo Getter, MethodInfo Setter)> interfaceProperties = null;
+		foreach ( var owner in interfaces.Prepend( contract ) )
+		{
+			InterfaceMapping? mapping = null;
+			foreach ( var member in GetExposedMembers( owner, type ) )
 			{
-				// A concrete public API wins over an interface member with the same name, as in C#.
-				// Explicit interface implementations remain available when there is no direct API.
-				if ( owner != contract && directMembers.Contains( MemberKey( member ) ) )
+				if ( !IsPublicMember( member ) ) continue;
+
+				// A direct API hides interface members by name even if its signature isn't script-safe.
+				if ( owner == contract )
+				{
+					directMembers?.Add( MemberKey( member ) );
+				}
+				else if ( directMembers.Contains( MemberKey( member ) ) )
 				{
 					continue;
 				}
@@ -257,19 +271,20 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 					info = owner.GetMemberWithSameMetadataDefinitionAs( info );
 				}
 
-				if ( IsScriptSafe( info ) && !members.Contains( info ) )
-				{
-					// ICollection<T> and IReadOnlyCollection<T> can expose the same Count implementation.
-					// Keep distinct explicit implementations, but don't offer the same property twice.
-					if ( owner.IsInterface && !type.IsInterface && !type.ContainsGenericParameters && info is PropertyInfo property )
-					{
-						var implementation = GetInterfacePropertyImplementation( type, owner, property );
-						if ( implementation != default && !interfaceProperties.Add( implementation ) )
-							continue;
-					}
+				if ( members.Count >= 16 ) known ??= new( members );
+				if ( (known?.Contains( info ) ?? members.Contains( info )) || !IsScriptSafe( info ) ) continue;
 
-					members.Add( info );
+				// ICollection<T> and IReadOnlyCollection<T> can expose the same Count implementation.
+				// Keep distinct explicit implementations, but don't offer the same property twice.
+				if ( owner.IsInterface && !type.IsInterface && !type.ContainsGenericParameters && info is PropertyInfo property )
+				{
+					var implementation = GetInterfacePropertyImplementation( type, owner, property, ref mapping );
+					if ( implementation != default && !(interfaceProperties ??= new()).Add( implementation ) )
+						continue;
 				}
+
+				known?.Add( info );
+				members.Add( info );
 			}
 		}
 
@@ -313,7 +328,7 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 	/// Identifies shared interface property implementations without exposing their concrete accessors.
 	/// Arrays implement generic collection counts through their length and do not provide interface maps.
 	/// </summary>
-	private static (MethodInfo Getter, MethodInfo Setter) GetInterfacePropertyImplementation( Type type, Type owner, PropertyInfo property )
+	private static (MethodInfo Getter, MethodInfo Setter) GetInterfacePropertyImplementation( Type type, Type owner, PropertyInfo property, ref InterfaceMapping? mapping )
 	{
 		if ( type.IsArray )
 		{
@@ -326,7 +341,7 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 			return default;
 		}
 
-		var map = type.GetInterfaceMap( owner );
+		var map = mapping ??= type.GetInterfaceMap( owner );
 		MethodInfo Target( MethodInfo accessor )
 		{
 			var index = Array.IndexOf( map.InterfaceMethods, accessor );

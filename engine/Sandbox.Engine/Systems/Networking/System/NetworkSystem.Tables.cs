@@ -27,6 +27,8 @@ internal partial class NetworkSystem
 	// Registration order is transmission order: package requirements must precede scripts that use them.
 	readonly List<StringTable> tables = new();
 
+	internal Action UninstallGameTables { private get; set; }
+
 	/// <summary>
 	/// String tables should all get installed at this point.
 	/// </summary>

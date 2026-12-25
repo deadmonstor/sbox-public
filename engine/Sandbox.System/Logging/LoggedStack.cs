@@ -44,14 +44,14 @@ internal sealed class LoggedStack
 	}
 
 	/// <summary>
-	/// Called when a game's assemblies unload: format every stack that references collectible assemblies, and stop
+ 	/// Called when a game's assemblies unload: format every stack containing a collectible method, and stop
 	/// tracking the ones that don't, so each stack is only checked once.
 	/// </summary>
 	internal static void FormatCollectibleStacks( AssemblyLoadContext context )
 	{
 		foreach ( var stack in Unformatted.Select( x => x.Key ).ToArray() )
 		{
-			if ( stack._trace?.GetFrames().Any( x => x.GetMethod()?.Module.Assembly.IsCollectible == true ) == true )
+ 			if ( stack._trace?.GetFrames().Any( x => x.GetMethod()?.IsCollectible == true ) == true )
 				stack.ToString();
 			else
 				Unformatted.Remove( stack );

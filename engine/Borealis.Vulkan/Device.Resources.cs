@@ -1255,6 +1255,7 @@ public sealed unsafe partial class Device
 		var started = System.Diagnostics.Stopwatch.GetTimestamp();
 
 		// Made ahead (QueueComputePipeline, or the part manifest; a builder making it now is waited for), else made here and recorded
+		var manifest = partManifest;
 		var line = ComputeLine( info );
 		var pipeline = line is null ? 0 : TakeComputeAhead( line );
 		if ( pipeline == 0 )
@@ -1265,7 +1266,7 @@ public sealed unsafe partial class Device
 		}
 
 		CountPipeline( started );
-		if ( line is not null ) partManifest?.Use( line, ShaderHash( info.Shader ) );
+		if ( line is not null ) manifest?.Use( line, ShaderHash( info.Shader ) );
 		SetName( VkObjectType.Pipeline, pipeline, info.Name );
 		if ( shaderStatistics ) KeepStatistics( pipeline, info.Name );
 
@@ -1308,7 +1309,15 @@ public sealed unsafe partial class Device
 		};
 
 		ulong pipeline;
-		using ( Enter( "vkCreateComputePipelines" ) ) using ( InCall( "vkCreateComputePipelines"u8, info.Name ) ) Vk.vkCreateComputePipelines( Vk.Device, Volatile.Read( ref pipelineCache ), 1, &create, null, &pipeline ).Check( $"vkCreateComputePipelines ({info.Name},{DescribeStage( "compute", info.Shader, info.Entry, info.Constants )})" );
+		pipelineCacheUse.EnterReadLock();
+		try
+		{
+			using ( Enter( "vkCreateComputePipelines" ) ) using ( InCall( "vkCreateComputePipelines"u8, info.Name ) ) Vk.vkCreateComputePipelines( Vk.Device, Volatile.Read( ref pipelineCache ), 1, &create, null, &pipeline ).Check( $"vkCreateComputePipelines ({info.Name},{DescribeStage( "compute", info.Shader, info.Entry, info.Constants )})" );
+		}
+		finally
+		{
+			pipelineCacheUse.ExitReadLock();
+		}
 		return pipeline;
 	}
 
@@ -1386,37 +1395,91 @@ public sealed unsafe partial class Device
 			Volatile.Write( ref pipelineCache, cache );
 		}
 
-		savedSize = CacheSize();
+		savedSize = CacheSize( pipelineCache );
 	}
 
 	// The cache's size when loaded or last saved: pipelines made from it (the part manifest's at load, say) don't grow it
 	nuint savedSize;
 
-	nuint CacheSize()
+	nuint CacheSize( ulong cache )
 	{
 		nuint size;
-		return Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, null ) == VkResult.Success ? size : 0;
+		return Vk.vkGetPipelineCacheData( Vk.Device, cache, &size, null ) == VkResult.Success && size <= PipelineCacheFile.MaxBytes ? size : 0;
 	}
 
 	readonly object pipelineCacheGate = new();
+	readonly ReaderWriterLockSlim pipelineCacheUse = new();
 	string pipelineCachePath;
 	string gameCachePath;
-	ulong menuPipelineCache;
+	(ulong Cache, string Path, nuint SavedSize, bool Loaded) menuPipelineCache;
+	int gameCacheVersion;
 
-	// The driver keeps a copy of the cache in host memory. Keep the menu's small cache
-	// separate from maps, and switch before replaying game pipelines. Workers already
-	// building pipelines can finish with the old handle, which lives until device shutdown.
+	// Keep the menu cache alive while workers finish creating pipelines with it.
 	void LoadGamePipelineCache()
 	{
 		lock ( pipelineCacheGate )
 		{
-			if ( gameCachePath is null ) return;
+			gameCacheVersion++;
+			if ( gameCachePath is null || menuPipelineCache.Cache != 0 ) return;
 			SaveCurrentPipelineCache();
-			var menu = pipelineCache;
+			var menu = (pipelineCache, pipelineCachePath, savedSize, PipelineCacheLoaded);
 			LoadPipelineCache( gameCachePath, null );
 			menuPipelineCache = menu;
 			pipelineCachePath = gameCachePath;
-			gameCachePath = null;
+		}
+	}
+
+	/// <summary>
+	/// Return to the menu cache and save and release the game's driver cache on a worker.
+	/// A new <see cref="PrewarmRecordedShaders"/> supersedes a pending release.
+	/// </summary>
+	public void ReleaseGamePipelineCache()
+	{
+		if ( gameCachePath is null ) return;
+		var version = Volatile.Read( ref gameCacheVersion );
+		Task.Run( () =>
+		{
+			if ( !TryLease() ) return;
+			try
+			{
+				lock ( pipelineCacheGate )
+				{
+					if ( version == gameCacheVersion && menuPipelineCache.Cache != 0 ) RestoreMenuPipelineCache();
+				}
+			}
+			finally
+			{
+				EndLease();
+			}
+		} );
+	}
+
+	void RestoreMenuPipelineCache()
+	{
+		var game = pipelineCache;
+		var gameSize = savedSize;
+
+		// Drain creates using the old handle, but let menu creates run during the file write.
+		pipelineCacheUse.EnterWriteLock();
+		try
+		{
+			(pipelineCache, pipelineCachePath, savedSize, PipelineCacheLoaded) = menuPipelineCache;
+			menuPipelineCache = default;
+		}
+		finally
+		{
+			pipelineCacheUse.ExitWriteLock();
+		}
+
+		try
+		{
+			partManifest?.Save();
+			var size = CacheSize( game );
+			if ( size != 0 && size != gameSize ) SavePipelineCacheData( game, gameCachePath, size );
+		}
+		finally
+		{
+			Vk.vkDestroyPipelineCache( Vk.Device, game, null );
 		}
 	}
 
@@ -1462,30 +1525,34 @@ public sealed unsafe partial class Device
 		if ( made == Volatile.Read( ref pipelinesSaved ) ) return false;
 
 		// Made from what the cache had (nothing new), or grown past what a file holds: looked at again once more are made
-		var size = CacheSize();
-		if ( size == savedSize || size == 0 || size > PipelineCacheFile.MaxBytes )
+		var size = CacheSize( pipelineCache );
+		if ( size == savedSize || size == 0 )
 		{
 			Volatile.Write( ref pipelinesSaved, made );
 			return false;
 		}
 
+		if ( !SavePipelineCacheData( pipelineCache, pipelineCachePath, size ) ) return false;
+		savedSize = size;
+		Volatile.Write( ref pipelinesSaved, made );
+		return true;
+	}
+
+	bool SavePipelineCacheData( ulong cache, string path, nuint size )
+	{
 		// Read into native memory: a map's cache runs to hundreds of MiB, which as a managed array went to the large object
 		// heap on every save
 		var data = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc( size );
 		try
 		{
 			// Grown since it was sized: the next save takes it whole
-			if ( Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, data ) != VkResult.Success ) return false;
-			if ( !PipelineCacheFile.Save( pipelineCachePath, new ReadOnlySpan<byte>( data, (int)size ), pipelineCacheGeneration ) ) return false;
+			if ( Vk.vkGetPipelineCacheData( Vk.Device, cache, &size, data ) != VkResult.Success ) return false;
+			return PipelineCacheFile.Save( path, new ReadOnlySpan<byte>( data, (int)size ), pipelineCacheGeneration );
 		}
 		finally
 		{
 			System.Runtime.InteropServices.NativeMemory.Free( data );
 		}
-
-		savedSize = size;
-		Volatile.Write( ref pipelinesSaved, made );
-		return true;
 	}
 
 	/// <summary>
@@ -1493,12 +1560,14 @@ public sealed unsafe partial class Device
 	/// </summary>
 	public byte[] GetPipelineCacheData()
 	{
-		var cache = Volatile.Read( ref pipelineCache );
-		nuint size;
-		Vk.vkGetPipelineCacheData( Vk.Device, cache, &size, null ).Check( "vkGetPipelineCacheData" );
-		var data = new byte[(int)size];
-		fixed ( byte* p = data ) Vk.vkGetPipelineCacheData( Vk.Device, cache, &size, p ).Check( "vkGetPipelineCacheData" );
-		return data;
+		lock ( pipelineCacheGate )
+		{
+			nuint size;
+			Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, null ).Check( "vkGetPipelineCacheData" );
+			var data = new byte[(int)size];
+			fixed ( byte* p = data ) Vk.vkGetPipelineCacheData( Vk.Device, pipelineCache, &size, p ).Check( "vkGetPipelineCacheData" );
+			return data;
+		}
 	}
 
 	void DestroyPipelineCache()
@@ -1509,7 +1578,7 @@ public sealed unsafe partial class Device
 		retiredPipelineLayouts.Clear();
 		Vk.vkDestroyDescriptorSetLayout( Vk.Device, emptySetLayout, null );
 		Vk.vkDestroyPipelineCache( Vk.Device, pipelineCache, null );
-		if ( menuPipelineCache != 0 ) Vk.vkDestroyPipelineCache( Vk.Device, menuPipelineCache, null );
+		if ( menuPipelineCache.Cache != 0 ) Vk.vkDestroyPipelineCache( Vk.Device, menuPipelineCache.Cache, null );
 	}
 
 	//

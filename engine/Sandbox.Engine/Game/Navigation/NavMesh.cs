@@ -336,15 +336,12 @@ public sealed partial class NavMesh : IDisposable
 		}
 
 		Retarget();
-		UpdateBounds( world );
-		var tiles = CalculateMinMaxTileCoords( Bounds );
-		UnloadOutside( Target, tiles );
-		MarkDirty( tiles );
+		QueueWorldTiles( world );
 
 		IsDirty = false;
 	}
 
-	// Scene load: the bake if there is one, then every tile of the bounds the bake does not cover
+	// Scene load keeps the tiles covered by the bake, including deliberately empty ones.
 	internal async Task<bool> Load( PhysicsWorld world )
 	{
 		if ( IsGenerating )
@@ -364,11 +361,8 @@ public sealed partial class NavMesh : IDisposable
 			bakeMissing = !string.IsNullOrEmpty( _bakedDataPath ) && bakedTiles is null;
 
 			Retarget();
-			UpdateBounds( world );
-
-			// Tiles the bake covers are finished, the ones it left empty on purpose included
 			var waiting = new List<(int X, int Y)>();
-			if ( !DeferGeneration ) MarkDirty( CalculateMinMaxTileCoords( Bounds ), waiting, bakedTiles, world );
+			QueueWorldTiles( world, waiting, loading: true );
 			await BuildTiles( world, waiting );
 		}
 		finally
@@ -405,12 +399,8 @@ public sealed partial class NavMesh : IDisposable
 
 			Retarget();
 			bakedTiles = null;
-			UpdateBounds( world );
-
-			var tiles = CalculateMinMaxTileCoords( Bounds );
-			UnloadOutside( Target, tiles );
 			var waiting = new List<(int X, int Y)>();
-			MarkDirty( tiles, waiting, world: world );
+			QueueWorldTiles( world, waiting );
 			await BuildTiles( world, waiting );
 		}
 		finally
@@ -429,28 +419,24 @@ public sealed partial class NavMesh : IDisposable
 	// Calls that take a box clamp to Bounds once those are custom or have been computed
 	private bool boundsKnown;
 
-	void UpdateBounds( PhysicsWorld world )
+	private BBox CalculateWorldBounds( PhysicsWorld world, List<(int Y, int Left, int Right)> rows )
 	{
-		if ( !CustomBounds ) Bounds = CalculateWorldBounds( world );
-		boundsKnown = true;
-	}
-
-	private BBox CalculateWorldBounds( PhysicsWorld world )
-	{
-		// Iterate over all bodies and create world bounds
 		BBox? result = null;
 		foreach ( var body in world.Bodies )
 		{
-			if ( !IsBodyRelevantForNavmesh( body ) )
-			{
-				continue;
-			}
+			if ( !IsBodyRelevantForNavmesh( body ) ) continue;
 
-			result = result == null ? body.GetBounds() : result.Value.AddBBox( body.GetBounds() );
+			var bounds = body.GetBounds().Grow( CellSize * 2 );
+			result = result?.AddBBox( bounds ) ?? bounds;
+			if ( rows is null ) continue;
+
+			var min = WorldPositionToTilePosition( bounds.Mins );
+			var max = WorldPositionToTilePosition( bounds.Maxs );
+			for ( int y = min.y; y <= max.y; y++ )
+				rows.Add( (y, min.x, max.x) );
 		}
 
-		// Grow the bounds a bit to make sure we don't have any precission issues with the edges
-		return result?.Grow( CellSize * 2.0f ) ?? new BBox( Vector3.Zero, Vector3.Zero );
+		return result ?? new BBox( Vector3.Zero, Vector3.Zero );
 	}
 
 	internal bool IsBodyRelevantForNavmesh( PhysicsBody body )
@@ -467,15 +453,22 @@ public sealed partial class NavMesh : IDisposable
 		if ( body.GameObject is { } go && (go.GetComponent<Npcs.BaseNpc>( true ) is not null || go.GetComponent<PlayerController>( true ) is not null) )
 			return false;
 
-		// Excluded by tags
-		if ( ExcludedBodies is not null && !ExcludedBodies.IsEmpty && body.Shapes.Any( shape => shape.Tags.HasAny( ExcludedBodies ) ) )
-			return false;
+		bool exclude = ExcludedBodies is { IsEmpty: false };
+		bool included = IncludedBodies is null or { IsEmpty: true };
+		if ( !exclude && included ) return true;
 
-		// Inlcuded by tags
-		if ( IncludedBodies is not null && !IncludedBodies.IsEmpty && !body.Shapes.Any( shape => shape.Tags.HasAny( IncludedBodies ) ) )
-			return false;
+		foreach ( var shape in body.Shapes )
+		{
+			var tags = shape.Tags;
+			if ( exclude && ExcludedBodies.AnyHasIn( tags ) ) return false;
+			if ( !included && IncludedBodies.AnyHasIn( tags ) )
+			{
+				if ( !exclude ) return true;
+				included = true;
+			}
+		}
 
-		return true;
+		return included;
 	}
 
 	/// <summary>

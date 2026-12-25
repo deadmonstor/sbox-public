@@ -21,9 +21,6 @@ internal sealed class SurfacePipelineManifest
 	/// <summary>Maximum number of pipeline requests retained across runs.</summary>
 	public const int MaxEntries = 20000;
 
-	/// <summary>Beside a pipeline cache file, or null without one.</summary>
-	public static string PathBeside( string pipelineCachePath ) => string.IsNullOrEmpty( pipelineCachePath ) ? null : Path.Combine( Path.GetDirectoryName( pipelineCachePath ) ?? "", "surface-pipelines.txt" );
-
 	/// <summary>
 	/// Inputs needed to replay a surface pipeline request. Specialized pipelines also carry their material features.
 	/// </summary>

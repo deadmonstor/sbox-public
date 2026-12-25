@@ -150,19 +150,15 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 	/// </summary>
 	public void Dispose()
 	{
-		RenderSync.Unregister( this );
-		lock ( source.InternalSceneObjects )
-		{
-			if ( source.Render == this ) source.Render = null;
-		}
-
-		World.ExcludeEverywhere();
-		DisposeMaps();
-
-		foreach ( var (probe, texture) in uncaptured ) MirrorContent.StopWaitingForCube( texture, probe );
-		uncaptured.Clear();
-
-		if ( MirrorContent.Gpu is { } held )
+ 		RenderSync.Unregister( this );
+ 		World.ExcludeEverywhere();
+ 		DisposeMaps();
+ 		RemoveObjects();
+ 
+ 		foreach ( var (probe, texture) in uncaptured ) MirrorContent.StopWaitingForCube( texture, probe );
+ 		uncaptured.Clear();
+ 
+ 		if ( MirrorContent.Gpu is { } held )
 		{
 			lock ( heldMaterials )
 			{
@@ -188,6 +184,32 @@ internal sealed partial class WorldRender : ISceneWorldRender, IAttributeSource,
 		}
 	}
 
+ 	void RemoveObjects()
+ 	{
+ 		// The world releases its models together, not through the idle mesh cache.
+ 		held.Clear();
+ 		idle.Clear();
+ 
+ 		lock ( source.InternalSceneObjects )
+ 		{
+ 			if ( source.Render == this ) source.Render = null;
+ 			foreach ( var sceneObject in source.InternalSceneObjects ) Remove( sceneObject );
+ 		}
+ 
+ 		// Destroyed objects have already left the scene. No next frame will apply their deferred removals.
+ 		lock ( gate )
+ 		{
+ 			(gone, going) = (going, gone);
+ 			made.Clear();
+ 			later.Clear();
+ 		}
+ 
+ 		foreach ( var sceneObject in going ) Remove( sceneObject );
+ 		going.Clear();
+ 		foreach ( var sceneObject in lingering ) Remove( sceneObject );
+ 		lingering.Clear();
+ 	}
+ 
 	/// <summary>
 	/// Whether the world's frame has been prepared at least once: a child view prepares only a world nothing's drawn yet.
 	/// </summary>

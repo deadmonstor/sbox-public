@@ -177,7 +177,7 @@ internal sealed partial class TextBlock : IDisposable
 	}
 
 	readonly List<GPUBoxInstance> Instances = new();
-	(int LayoutVersion, Vector2 Origin, GpuFontText.Options Options) instancesBuiltFor;
+	(int LayoutVersion, Vector2 Origin, GpuFontText.Options Options, int Atlas) instancesBuiltFor;
 
 	/// <summary>
 	/// Emit the text through Painter, drawn straight from the glyph outlines every frame. The instances are only
@@ -191,7 +191,7 @@ internal sealed partial class TextBlock : IDisposable
 		var options = GetOptions();
 		options.Opacity = opacity;
 
-		(int LayoutVersion, Vector2 Origin, GpuFontText.Options Options) builtFor = (Block.LayoutVersion, GetBlockOrigin( currentStyle, textrect ), options);
+		var builtFor = (Block.LayoutVersion, Origin: GetBlockOrigin( currentStyle, textrect ), options, GpuFontGlyphCache.Generation);
 		if ( !builtFor.Equals( instancesBuiltFor ) )
 		{
 			Instances.Clear();

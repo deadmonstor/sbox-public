@@ -405,13 +405,27 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 		return (ids, needed);
 	}
 
+	bool holdsVertexIds;
+
+	void PrepareVertexIds( long needed )
+	{
+		if ( needed <= 0 ) return;
+		if ( !holdsVertexIds )
+		{
+			device.HoldVertexIds();
+			holdsVertexIds = true;
+		}
+
+		_ = device.VertexIdsFor( (int)needed );
+	}
+
 	void Make( ModelFile file )
 	{
 		var gpu = device.Gpu;
 
 		// Grow the shared vertex ID buffer once for all of this model's draws.
 		var (modelIds, idsNeeded) = VertexIdsOf( file.Meshes );
-		if ( idsNeeded > 0 ) _ = device.VertexIdsFor( (int)idsNeeded );
+		PrepareVertexIds( idsNeeded );
 
 		for ( int m = 0; m < file.Meshes.Count; m++ )
 		{
@@ -534,7 +548,7 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 				if ( reach <= BackendDevice.VertexIdLimit ) needed = Math.Max( needed, reach );
 			}
 
-			if ( needed > 0 ) _ = device.VertexIdsFor( (int)needed );
+			PrepareVertexIds( needed );
 
 			// Pooled for GPU-driven draws as an animated mesh's are
 			var tables = device.GpuDrivenSkinned ? device.GpuDrivenTables : null;
@@ -807,6 +821,12 @@ public sealed class BackendModel : GpuMesh, IBackendGeometry, ISkinnedGeometry
 				if ( draws[m] is { } meshDraws ) Array.Clear( meshDraws );
 				if ( vertexCacheDraws[m] is { } cacheDraws ) Array.Clear( cacheDraws );
 				skinnedBuffers[m] = [];
+			}
+
+			if ( holdsVertexIds )
+			{
+				device.ReleaseVertexIds();
+				holdsVertexIds = false;
 			}
 		}
 

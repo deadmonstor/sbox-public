@@ -209,9 +209,10 @@ internal sealed class LodStore : IDisposable
 	BufferHandle table;
 	int tableSlot = -1;
 	long tableRecords;
-	// Tables it grew out of, with the frame they were retired in: freed once that frame's lists have been submitted
+	// Keep replaced and idle buffers until the lists that used them have been submitted.
 	readonly List<(BufferHandle Buffer, long Frame)> retired = new();
 	volatile bool cleared;
+	long lastActive;
 
 	// Workers hold the device through their final staging access, including after a shutdown timeout.
 	readonly WorkerLifetime lifetime;
@@ -219,7 +220,7 @@ internal sealed class LodStore : IDisposable
 	// Set as Dispose takes the last built ranges (under the gate): a build that ends after frees its staging itself
 	bool drained;
 
-	readonly BufferHandle state;
+	BufferHandle state;
 	readonly WeakReference<object>[] sliceOwners = new WeakReference<object>[StateSlices];
 	readonly bool[] sliceReady = new bool[StateSlices];
 	readonly List<int> sliceClears = new();
@@ -255,8 +256,6 @@ internal sealed class LodStore : IDisposable
 				lifetime.End( started );
 			}
 		};
-		GrowTable( null, 1 << 12 );
-		state = gpu.CreateBuffer( new BufferInfo { Size = StateHeaderBytes + (long)StateSlices * StateSliceBytes, Usage = BufferUsage.Storage | BufferUsage.CopyDestination | BufferUsage.CopySource, Name = "Borealis LOD levels" } );
 	}
 
 	/// <summary>Folder for chains cached by configuration and geometry. A null folder disables the disk cache.</summary>
@@ -283,6 +282,7 @@ internal sealed class LodStore : IDisposable
 	/// </summary>
 	public int SliceFor( object view )
 	{
+		if ( !cleared ) return -1;
 		lock ( sliceOwners )
 		{
 			var free = -1;
@@ -661,7 +661,10 @@ internal sealed class LodStore : IDisposable
 	}
 
 	/// <summary>Clear retired draw slots in this frame's upload, before recording can read them under their new draw.</summary>
-	internal void ClearDraws( List<uint> draws ) => drawClears.Add( draws );
+	internal void ClearDraws( List<uint> draws )
+	{
+		if ( cleared ) drawClears.Add( draws );
+	}
 
 	/// <summary>A draw record's LOD record: a draw record per level, with the base's geometry, materials and flags.</summary>
 	uint[] MakeRecord( uint draw, Entry entry )
@@ -738,6 +741,14 @@ internal sealed class LodStore : IDisposable
 			}
 
 			if ( scanned > kept ) ready.RemoveRange( kept, scanned - kept );
+
+			// Only published levels can be selected by culls. Keep their storage across short gaps between pages.
+			if ( levelRanges.Count > 0 || publish is not null || CountChanges ) lastActive = frame;
+			else if ( !cleared || frame - lastActive >= BackendDevice.IdleVisibilityFrames )
+			{
+				if ( cleared ) RetireBuffers();
+				return;
+			}
 		}
 
 		uploads?.Charge( UploadUse.Lods, budget );
@@ -752,6 +763,12 @@ internal sealed class LodStore : IDisposable
 		if ( publish is null && records.IsEmpty && cleared && !CountChanges && clears.Length == 0 && shrinkTo == 0 && drawClears.Count == 0 ) return;
 
 		using var zone = Zones.LodUpload.Start();
+		if ( !cleared )
+		{
+			GrowTable( null, 1 << 12 );
+			state = gpu.CreateBuffer( new BufferInfo { Size = StateHeaderBytes + (long)StateSlices * StateSliceBytes, Usage = BufferUsage.Storage | BufferUsage.CopyDestination | BufferUsage.CopySource, Name = "Borealis LOD levels" } );
+		}
+
 		var list = gpu.BeginCommandList( QueueType.Graphics, "LOD uploads" );
 		list.Barrier( PipelineStage.AllCommands, MemoryAccess.IndexRead | MemoryAccess.ShaderRead | MemoryAccess.ShaderWrite, PipelineStage.Transfer, MemoryAccess.TransferWrite | MemoryAccess.TransferRead );
 		if ( !cleared )
@@ -868,6 +885,31 @@ internal sealed class LodStore : IDisposable
 		{
 			foreach ( var (range, source) in meshletRequests ) store.Request( range, source );
 		}
+	}
+
+	void RetireBuffers()
+	{
+		cleared = false;
+		retired.Add( (table, frame) );
+		retired.Add( (state, frame) );
+		table = state = default;
+		tableSlot = -1;
+		tableRecords = 0;
+
+		foreach ( var buffer in counterRing )
+		{
+			if ( buffer.IsValid ) retired.Add( (buffer, frame) );
+		}
+		Array.Clear( counterRing );
+		Changes = default;
+
+		lock ( sliceOwners )
+		{
+			Array.Clear( sliceOwners );
+			Array.Clear( sliceReady );
+			sliceClears.Clear();
+		}
+		drawClears.Clear();
 	}
 
 	// Set as ranges are forgotten, when the table may cover more draw records with levels than are left
@@ -1111,7 +1153,7 @@ internal sealed class LodStore : IDisposable
 	}
 
 	/// <summary>Device memory it holds: the LOD table and the levels views keep.</summary>
-	public long Bytes => tableRecords * RecordBytes + StateHeaderBytes + (long)StateSlices * StateSliceBytes;
+	public long Bytes => state.IsValid ? tableRecords * RecordBytes + StateHeaderBytes + (long)StateSlices * StateSliceBytes : 0;
 
 	public void Dispose()
 	{

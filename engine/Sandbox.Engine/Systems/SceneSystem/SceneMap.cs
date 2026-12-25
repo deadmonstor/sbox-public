@@ -142,6 +142,35 @@ public sealed partial class SceneMap : IValid
 		loader.CreateEntities( entities ?? [] );
 	}
 
+	internal static string ResolveVpk( string vpk, out string fullVpk )
+	{
+		fullVpk = FileSystem.Mounted.GetFullPath( vpk );
+		if ( System.IO.File.Exists( fullVpk ) )
+			return vpk;
+
+		var fallback = "maps/" + System.IO.Path.GetFileName( vpk );
+		fullVpk = FileSystem.Mounted.GetFullPath( fallback );
+		if ( System.IO.File.Exists( fullVpk ) )
+			return fallback;
+
+		fullVpk = null;
+		return vpk;
+	}
+
+	internal static string PhysicsPath( string folder ) => $"{folder}/world_physics.vphys";
+
+	internal static AsyncResourceLoader PrefetchPhysics( string vpk )
+	{
+		var folder = System.IO.Path.ChangeExtension( vpk, null );
+		var path = PhysicsPath( folder );
+		if ( !NativeEngine.g_pResourceSystem.HandlesResource( path )
+			|| !FullFileSystem.FileExists( folder + "/world.vwrld_c", "GAME" )
+			|| !FullFileSystem.FileExists( path + "_c", "GAME" ) )
+			return null;
+
+		return AsyncResourceLoader.Load( path );
+	}
+
 	/// <summary>
 	/// Load the map: its VPK mounted for the resources loaded by path (its entities' models, materials and probe textures),
 	/// its world and its default entity lump read by Borealis.Source2. With a Borealis.Vulkan device the map's content is
@@ -153,11 +182,9 @@ public sealed partial class SceneMap : IValid
 		Assert.IsValid( sceneWorld );
 
 		MapFolder = System.IO.Path.ChangeExtension( map, null );
-		var vpk = MapFolder + ".vpk";
 
 		// The map's name is its path without maps/ at the start
-		map = System.IO.Path.ChangeExtension( map, null );
-		map = map.TrimStart( '\\', '/', ' ' );
+		map = MapFolder.TrimStart( '\\', '/', ' ' );
 		if ( map.StartsWith( "maps/" ) ) map = map[5..];
 
 		if ( string.IsNullOrWhiteSpace( map ) )
@@ -166,25 +193,14 @@ public sealed partial class SceneMap : IValid
 		MapName = map;
 		Origin = origin;
 
-		// The path as given, then under maps/
-		var fullVpk = FileSystem.Mounted.GetFullPath( vpk );
-		if ( fullVpk is null || !System.IO.File.Exists( fullVpk ) )
-		{
-			var fallback = "maps/" + System.IO.Path.GetFileName( vpk );
-			fullVpk = FileSystem.Mounted.GetFullPath( fallback );
-			if ( fullVpk is not null && System.IO.File.Exists( fullVpk ) )
-			{
-				vpk = fallback;
-				MapFolder = System.IO.Path.ChangeExtension( fallback, null );
-			}
-		}
-
-		if ( fullVpk is null || !System.IO.File.Exists( fullVpk ) )
+		var vpk = ResolveVpk( MapFolder + ".vpk", out var fullVpk );
+		if ( fullVpk is null )
 		{
 			Log.Warning( $"{this}: Unable to find {vpk} for map {MapName}. Has the map been compiled?" );
 			return false;
 		}
 
+		MapFolder = System.IO.Path.ChangeExtension( vpk, null );
 		var mountName = System.IO.Path.GetFileNameWithoutExtension( vpk );
 		using ( CpuMount.Start() ) EngineGlue.MountWorldVPK( mountName, vpk );
 

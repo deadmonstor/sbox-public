@@ -74,12 +74,23 @@ public sealed partial class NavMesh
 	// Loading a map overlaps tile geometry and builder scratch space with texture and model uploads.
 	internal static int TileBudget( int available, bool loadingGame ) => loadingGame ? Math.Min( available, 8 ) : available;
 
-	private static void RunBuild( TileJob job )
+	private static NavBuildCache loadCache;
+
+	private static NavBuildCache CreateLoadCache()
+	{
+		const int maxBytes = 64 * 1024 * 1024;
+		if ( !Application.IsUnitTest && EngineFileSystem.Root?.GetFullPath( "/.source2/navigation" ) is { } path )
+			return new NavBuildCache( maxBytes, cacheCodec, path );
+
+		return new NavBuildCache( maxBytes, cacheCodec );
+	}
+
+	private static void RunBuild( TileJob job, NavBuildCache cache )
 	{
 		using var cpu = CpuBuildTile.Start();
 		var epoch = Volatile.Read( ref builderEpoch );
 		if ( !builders.TryDequeue( out var builder ) ) builder = new NavBuilder();
-		try { builder.Build( job ); }
+		try { builder.Build( job, cache ); }
 		finally
 		{
 			if ( Volatile.Read( ref builderEpoch ) == epoch ) builders.Enqueue( builder );
@@ -116,6 +127,7 @@ public sealed partial class NavMesh
 	{
 		loadEnded = true;
 		TrimIdleBuilders();
+		if ( loadCache is not null ) _ = Task.Run( loadCache.Flush );
 	}
 
 	private static void TrimIdleBuilders()
@@ -212,15 +224,53 @@ public sealed partial class NavMesh
 		work.Mesh.Commit();
 	}
 
-	// A full rebuild of these tiles: the ones the mesh has outside them, from bounds that have since shrunk, go
-	private static void UnloadOutside( MeshWork work, RectInt tiles )
+	private void QueueWorldTiles( PhysicsWorld world, List<(int X, int Y)> waiting = null, bool loading = false )
 	{
-		var had = new (int X, int Y)[work.Mesh.GetStats().Tiles];
-		foreach ( var (x, y) in had.AsSpan( 0, work.Mesh.GetTiles( had ) ) )
+		bool deferred = loading && DeferGeneration;
+		var rows = CustomBounds || deferred ? null : new List<(int Y, int Left, int Right)>();
+		if ( !CustomBounds ) Bounds = CalculateWorldBounds( world, rows );
+		boundsKnown = true;
+		if ( deferred ) return;
+
+		var work = Target;
+		var tiles = CalculateMinMaxTileCoords( Bounds );
+		if ( !loading )
 		{
-			if ( x < tiles.Left || x > tiles.Right || y < tiles.Top || y > tiles.Bottom ) UnloadTile( work, x, y );
+			// Revisit old geometry even in gaps between the remaining bodies, including jobs still building it.
+			void Revisit( int x, int y )
+			{
+				if ( x < tiles.Left || x > tiles.Right || y < tiles.Top || y > tiles.Bottom ) UnloadTile( work, x, y );
+				else rows?.Add( (y, x, x) );
+			}
+
+			var had = new (int X, int Y)[work.Mesh.GetStats().Tiles];
+			foreach ( var (x, y) in had.AsSpan( 0, work.Mesh.GetTiles( had ) ) ) Revisit( x, y );
+			foreach ( var build in work.Builds )
+			{
+				if ( build.Job.NeedsGeometry ) Revisit( build.Job.X, build.Job.Y );
+			}
+			work.Mesh.Commit();
 		}
-		work.Mesh.Commit();
+
+		var baked = loading ? bakedTiles : null;
+		var source = waiting is null ? null : world;
+		if ( rows is null )
+		{
+			MarkDirty( tiles, waiting, baked, source );
+			return;
+		}
+
+		// Merge overlapping body spans in build order without walking the empty space between them.
+		work.RetireCompletedTiles();
+		rows.Sort();
+		for ( int i = 0; i < rows.Count; i++ )
+		{
+			var (y, left, right) = rows[i];
+			while ( i + 1 < rows.Count && rows[i + 1].Y == y && rows[i + 1].Left <= right + 1 )
+				right = Math.Max( right, rows[++i].Right );
+
+			MarkRow( work, y, left, right, waiting, baked, source );
+		}
 	}
 
 	private static void UnloadTile( MeshWork work, int x, int y )
@@ -288,15 +338,18 @@ public sealed partial class NavMesh
 
 		// Match the row order used by TakeJobs for generated links so progress follows the build.
 		for ( int y = tiles.Top; y <= tiles.Bottom; y++ )
+			MarkRow( work, y, tiles.Left, tiles.Right, waiting, baked, world );
+	}
+
+	private static void MarkRow( MeshWork work, int y, int left, int right, List<(int X, int Y)> waiting, RectInt? baked, PhysicsWorld world )
+	{
+		for ( int x = left; x <= right; x++ )
 		{
-			for ( int x = tiles.Left; x <= tiles.Right; x++ )
-			{
-				if ( baked is RectInt done && x >= done.Left && x <= done.Right && y >= done.Top && y <= done.Bottom ) continue;
-				work.Mesh.MarkDirty( x, y );
-				waiting?.Add( (x, y) );
-				if ( world is not null ) work.Worlds[(x, y)] = world;
-				if ( !work.Started ) work.FirstPass.Add( (x, y) );
-			}
+			if ( baked is RectInt done && x >= done.Left && x <= done.Right && y >= done.Top && y <= done.Bottom ) continue;
+			work.Mesh.MarkDirty( x, y );
+			waiting?.Add( (x, y) );
+			if ( world is not null ) work.Worlds[(x, y)] = world;
+			if ( !work.Started ) work.FirstPass.Add( (x, y) );
 		}
 	}
 
@@ -372,7 +425,8 @@ public sealed partial class NavMesh
 		}
 		UpdateGeneratedLinks( work );
 
-		var budget = TileBudget( jobs.Length, LoadingScreen.IsVisible && !Application.IsEditor && !Application.IsDedicatedServer && !Application.IsHeadless );
+		bool loadingGame = LoadingScreen.IsVisible && !Application.IsEditor && !Application.IsDedicatedServer && !Application.IsHeadless;
+		var budget = TileBudget( jobs.Length, loadingGame );
 		int taken = work.Abandoned ? 0 : work.Mesh.TakeJobs( jobs.AsSpan( 0, Math.Max( 0, budget - work.Builds.Count ) ) );
 
 		// Bodies are judged once per batch; a tag changed meanwhile counts from the next
@@ -397,7 +451,12 @@ public sealed partial class NavMesh
 
 			Interlocked.Increment( ref runningBuilds );
 			Interlocked.Exchange( ref lastBuildStart, System.Diagnostics.Stopwatch.GetTimestamp() );
-			var task = Task.Run( () => RunBuild( job ) );
+			NavBuildCache cache = null;
+			if ( loadingGame && bakedTiles is null && job.NeedsGeometry )
+			{
+				cache = loadCache ??= CreateLoadCache();
+			}
+			var task = Task.Run( () => RunBuild( job, cache ) );
 			work.Builds.Add( new TileBuild( job, task, vertices, indices ) );
 		}
 		relevantBodies.Clear();

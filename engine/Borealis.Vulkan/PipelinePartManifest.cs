@@ -81,13 +81,8 @@ internal sealed class PipelinePartManifest
 				}
 
 				lines[line] = used;
-				if ( entry.Shader == 0 ) unshaded.Add( entry );
-				else
-				{
-					if ( !byShader.TryGetValue( entry.Shader, out var list ) ) byShader[entry.Shader] = list = new();
-					list.Add( entry );
-					earlierShaders.Add( entry.Shader );
-				}
+				Index( entry );
+				if ( entry.Shader != 0 ) earlierShaders.Add( entry.Shader );
 
 				Loaded++;
 			}
@@ -105,7 +100,56 @@ internal sealed class PipelinePartManifest
 		}
 	}
 
-	/// <summary>The lines for parts made without a shader (vertex input, output), once.</summary>
+	void Index( Entry entry )
+	{
+		if ( entry.Shader == 0 ) unshaded.Add( entry );
+		else
+		{
+			if ( !byShader.TryGetValue( entry.Shader, out var list ) ) byShader[entry.Shader] = list = new();
+			list.Add( entry );
+		}
+	}
+
+	// Restore the consumed index in the same order as a save and reload. Compute pipelines weren't trimmed.
+	internal void RequeueGraphics()
+	{
+		lock ( gate )
+		{
+			unshaded.Clear();
+			foreach ( var (shader, entries) in byShader )
+			{
+				entries.RemoveAll( e => e.Kind != Compute );
+				if ( entries.Count == 0 ) byShader.Remove( shader );
+			}
+
+			int rank = 0;
+			foreach ( var line in linked ) Requeue( line );
+			foreach ( var (line, used) in lines )
+			{
+				if ( used != run ) Requeue( line );
+			}
+
+			void Requeue( string line )
+			{
+				// These lines are already validated. Decode the state and binding arrays only when queued.
+				var kind = line[0] switch
+				{
+					'P' => PipelineParts.PreRasterization,
+					'F' => PipelineParts.FragmentShader,
+					'V' => PipelineParts.VertexInput,
+					'O' => PipelineParts.FragmentOutput,
+					_ => PipelineParts.None,
+				};
+				if ( kind == PipelineParts.None ) return;
+				var shader = kind is PipelineParts.PreRasterization or PipelineParts.FragmentShader
+					? UInt128.Parse( line.AsSpan( 2, 32 ), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture )
+					: 0;
+				Index( new Entry( kind, shader, line, rank++ ) );
+			}
+		}
+	}
+
+	/// <summary>The lines for parts made without a shader (vertex input, output).</summary>
 	public List<Entry> TakeUnshaded()
 	{
 		lock ( gate )
@@ -117,7 +161,7 @@ internal sealed class PipelinePartManifest
 		}
 	}
 
-	/// <summary>The lines for parts made from a shader with this SPIR-V hash, once a run.</summary>
+	/// <summary>The pending lines for parts made from a shader with this SPIR-V hash.</summary>
 	public List<Entry> Take( UInt128 shader )
 	{
 		lock ( gate )
@@ -134,18 +178,19 @@ internal sealed class PipelinePartManifest
 		lock ( gate ) return [.. byShader.OrderBy( s => s.Value.Min( e => e.Rank ) ).Select( s => s.Key )];
 	}
 
-	/// <summary>Every shader a kept line names, for pruning their SPIR-V.</summary>
-	public HashSet<UInt128> Shaders()
+	/// <summary>Keep shared SPIR-V for inactive scopes without decoding their pipeline state or binding layouts.</summary>
+	internal static void CollectShaders( string folder, HashSet<UInt128> shaders )
 	{
-		string[] kept;
-		lock ( gate ) kept = [.. lines.Keys];
-		var shaders = new HashSet<UInt128>();
-		foreach ( var line in kept )
+		var file = Path.Combine( folder, "pipeline-parts.txt" );
+		if ( !File.Exists( file ) ) return;
+		using var reader = new StreamReader( file, Encoding.UTF8 );
+		if ( reader.ReadLine() is not { } header || !header.StartsWith( Header + "\t", StringComparison.Ordinal ) ) return;
+		while ( reader.ReadLine() is { } text )
 		{
-			if ( Describe( line, 0 ) is { } entry && entry.Shader != 0 ) shaders.Add( entry.Shader );
+			var line = text.AsSpan( text.IndexOf( '\t' ) + 1 );
+			if ( line.Length > 34 && line[0] is 'P' or 'F' or 'C' && line[1] == '\t' && line[34] == '\t'
+				&& Hash( line.Slice( 2, 32 ), out var shader ) ) shaders.Add( shader );
 		}
-
-		return shaders;
 	}
 
 	/// <summary>Whether an earlier run recorded parts made from a shader with this SPIR-V hash.</summary>
@@ -426,7 +471,7 @@ internal sealed class PipelinePartManifest
 		return text is "0" or "1";
 	}
 
-	static bool Hash( string text, out UInt128 value ) => UInt128.TryParse( text, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out value ) && text.Length == 32 && value != 0;
+	static bool Hash( ReadOnlySpan<char> text, out UInt128 value ) => UInt128.TryParse( text, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out value ) && text.Length == 32 && value != 0;
 
 	static bool ReadConstants( string text, out SpecializationConstant[] constants )
 	{

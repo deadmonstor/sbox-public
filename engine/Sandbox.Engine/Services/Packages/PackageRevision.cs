@@ -41,6 +41,22 @@ internal sealed class PackageRevision : Package.IRevision
 		return (_manifestDownload ??= DownloadManifestInternalAsync()).WaitAsync( token );
 	}
 
+	ManifestSchema ReadCachedManifest()
+	{
+		if ( !ServiceCache.TryReadDisk<ManifestSchema>( ManifestCacheKey, out var cached )
+			|| cached.Files is not { } files || files.LongLength != FileCount )
+			return null;
+
+		foreach ( ref readonly var file in files.AsSpan() )
+		{
+			if ( string.IsNullOrEmpty( file.Path ) || string.IsNullOrEmpty( file.Url ) || file.Size < 0
+				|| !ulong.TryParse( file.Crc, System.Globalization.NumberStyles.HexNumber, null, out _ ) )
+				return null;
+		}
+
+		return cached;
+	}
+
 	async Task DownloadManifestInternalAsync()
 	{
 		if ( string.IsNullOrEmpty( ManifestUrl ) )
@@ -51,21 +67,21 @@ internal sealed class PackageRevision : Package.IRevision
 
 		try
 		{
-			_manifest = await Utility.Web.DownloadJson<ManifestSchema>( ManifestUrl );
+			// Published revision IDs are immutable. Never reuse a manifest for an unversioned package.
+			if ( AssetVersionId > 0 )
+			{
+				_manifest = await Task.Run( ReadCachedManifest );
+				if ( _manifest is not null ) return;
+			}
 
-			// Revisions don't change, so this is good for installing offline later
-			if ( _manifest is not null && AssetVersionId > 0 )
-				ServiceCache.WriteDisk( ManifestCacheKey, _manifest );
+			var manifest = await Utility.Web.DownloadJson<ManifestSchema>( ManifestUrl );
+			if ( manifest is not null && AssetVersionId > 0 )
+				await ServiceCache.WriteDiskAsync( ManifestCacheKey, manifest );
+
+			_manifest = manifest;
 		}
 		catch ( System.Exception e )
 		{
-			if ( AssetVersionId > 0 && ServiceCache.TryReadDisk<ManifestSchema>( ManifestCacheKey, out var cached ) )
-			{
-				Log.Info( $"Manifest: Couldn't download, using the one we had for revision {AssetVersionId} ({e.Message})" );
-				_manifest = cached;
-				return;
-			}
-
 			Log.Warning( e, $"Manifest: Couldn't load manifest ({e.Message})" );
 		}
 		finally

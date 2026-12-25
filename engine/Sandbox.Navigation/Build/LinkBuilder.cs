@@ -82,15 +82,21 @@ internal sealed class HeldField
 	public long Bytes => 96 + 3 * 24 + Ends.Length * 2L + Rows.Length * 4L + Spans.Length * 4L;
 
 	// Into the arrays of one the mesh let go, when it hands one over.
-	public static HeldField From( SolidField solid, in FieldFrame frame, HeldField? spare )
+	public static HeldField Reserve( int size, int count, in FieldFrame frame, HeldField? spare )
 	{
-		int size = solid.Width, capacity = solid.Capacity;
 		var held = spare ?? new HeldField();
 		held.Frame = frame;
 		held.Size = size;
 		if ( held.Ends.Length != size * size ) held.Ends = new ushort[size * size];
 		if ( held.Rows.Length != size ) held.Rows = new int[size];
-		if ( held.Spans.Length < solid.SpanCount ) held.Spans = new uint[spare == null ? solid.SpanCount : solid.SpanCount + solid.SpanCount / 4];
+		if ( held.Spans.Length < count ) held.Spans = new uint[spare == null ? count : count + count / 4];
+		return held;
+	}
+
+	public static HeldField From( SolidField solid, in FieldFrame frame, HeldField? spare )
+	{
+		int size = solid.Width, capacity = solid.Capacity;
+		var held = Reserve( size, solid.SpanCount, frame, spare );
 		var spans = held.Spans.AsSpan( 0, solid.SpanCount );
 		int write = 0;
 		for ( int y = 0; y < size; y++ )

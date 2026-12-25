@@ -68,22 +68,31 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 	SceneCubemap _sceneObject;
 	Texture _dynamicTexture;
 	int _bouncesLeft;
-
-	/// <summary>
-	/// Whether <paramref name="frustum"/> touches this probe's influence, taken as a sphere around its bounds: anything visible
-	/// inside it can sample it. Its radius, and the sphere's centre in the world, are given back.
-	/// </summary>
-	internal bool InfluenceIn( Frustum frustum, out Vector3 center, out float radius )
-	{
-		var transform = WorldTransform;
-		center = transform.PointToWorld( Bounds.Center );
-		radius = Bounds.Size.Length * 0.5f * MathF.Max( MathF.Abs( transform.Scale.x ), MathF.Max( MathF.Abs( transform.Scale.y ), MathF.Abs( transform.Scale.z ) ) );
-		return frustum.IsInside( center, radius, true );
-	}
 	int _queuedFrames;
 	float _queuedTime;
+	int? _capturedLoad;
+	BBox _influenceBounds;
+
+	internal bool InfluenceIn( in Frustum? frustum, out BBox bounds )
+	{
+		bounds = _influenceBounds;
+		return frustum is not { } view || view.IsInside( bounds, partially: true );
+	}
 
 	public bool Dirty;
+	internal bool HasCapture => _capturedLoad.HasValue && (!LoadingScreen.IsVisible || _capturedLoad == LoadingScreen.Changes);
+
+	// Between a capture and the next tick Dirty is clear, even if another bounce is due.
+	internal bool NeedsRevealCapture => (Dirty && !HasCapture) || (Mode == EnvmapProbeMode.Realtime && HasPendingBounces);
+	bool HasPendingBounces => UpdateStrategy == CubemapDynamicUpdate.OnEnabled && _bouncesLeft > 0;
+
+	internal void MarkCaptured() => _capturedLoad = LoadingScreen.Changes;
+
+	internal void InvalidateCapture()
+	{
+		_capturedLoad = null;
+		Dirty = true;
+	}
 
 	[Property, EnumButtonGroup, WideMode( HasLabel = false )]
 	public EnvmapProbeMode Mode
@@ -94,6 +103,7 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 			if ( field == value ) return;
 
 			field = value;
+			_capturedLoad = null;
 			if ( value != EnvmapProbeMode.Realtime )
 				Dirty = false;
 			UpdateSceneObject();
@@ -352,6 +362,7 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 
 		_dynamicTexture?.Dispose();
 		_dynamicTexture = null;
+		_capturedLoad = null;
 	}
 
 	protected override async Task OnLoad( LoadingContext context )
@@ -394,6 +405,7 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 			bounds = new BBox( -Bounds.Maxs, -Bounds.Mins );
 		}
 
+		_influenceBounds = Borealis.EnvMapObject.InfluenceBounds( bounds, Feathering ).Transform( tx );
 		_sceneObject.Transform = tx;
 		_sceneObject.Projection = Projection;
 		_sceneObject.ContactHardening = ContactHardening;
@@ -501,10 +513,7 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 		if ( _sceneObject?.RequiresUpdate ?? false )
 			return true;
 
-		if ( UpdateStrategy == CubemapDynamicUpdate.OnEnabled && _bouncesLeft > 0 )
-			return true;
-
-		return false;
+		return HasPendingBounces;
 	}
 
 	void CreateTexture()
@@ -524,6 +533,7 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 							.WithFormat( ImageFormat.RGBA16161616F )
 							.Finish();
 		_dynamicTexture.Clear( Color.Transparent );
+		_capturedLoad = null;
 	}
 
 	internal void RenderCubemap()
@@ -535,6 +545,7 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 		}
 
 		RenderCubemap( _dynamicTexture, CubemapRendering.GGXFilterType.Fast, RenderExcludeTags );
+		MarkCaptured();
 	}
 
 	internal void RenderCubemap( Texture target, CubemapRendering.GGXFilterType filterType, TagSet excludeTags = null, Rendering.ISceneRenderer renderer = null )
@@ -554,7 +565,7 @@ public sealed partial class EnvmapProbe : Component, Component.ExecuteInEditor, 
 		_queuedFrames = 0;
 		_queuedTime = 0;
 
-		if ( _bouncesLeft > 0 && UpdateStrategy == CubemapDynamicUpdate.OnEnabled )
+		if ( HasPendingBounces )
 			_bouncesLeft--;
 
 		Dirty = false;

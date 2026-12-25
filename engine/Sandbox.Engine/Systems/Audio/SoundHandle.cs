@@ -295,6 +295,7 @@ public partial class SoundHandle : IValid, IDisposable
 	public float ElapsedTime => Time;
 
 	Task<bool> loading;
+	TaskCompletionSource<PcmClip> pendingSpeech;
 	float? seekBeforeLoad;
 	int _pendingSeekSample = -1;
 	int _lastSamplePosition;
@@ -346,7 +347,11 @@ public partial class SoundHandle : IValid, IDisposable
 	{
 		if ( Finished || IsFadingOut ) return;
 
-		if ( fadeTime > 0.0f )
+		if ( pendingSpeech is not null )
+		{
+			pendingSpeech.TrySetCanceled();
+		}
+		else if ( fadeTime > 0.0f )
 		{
 			TimeUntilFaded = fadeTime;
 			IsFadingOut = true;
@@ -409,6 +414,16 @@ public partial class SoundHandle : IValid, IDisposable
 
 		active.Add( this );
 		_CreatedTime = RealTime.Now;
+	}
+
+	internal static SoundHandle PlaySpeech( TaskCompletionSource<PcmClip> speech )
+	{
+		return new SoundHandle( null, null, 0 )
+		{
+			Name = "Sound Stream",
+			SampleRate = (int)AudioEngine.SamplingRate,
+			pendingSpeech = speech
+		};
 	}
 
 	// an empty soundhandle
@@ -492,6 +507,8 @@ public partial class SoundHandle : IValid, IDisposable
 
 		_destroyed = true;
 
+		pendingSpeech?.TrySetCanceled();
+		pendingSpeech = null;
 		DisposeSources();
 
 		Audio.MixingThread.QueueSamplerDisposal( sampler );
@@ -521,7 +538,29 @@ public partial class SoundHandle : IValid, IDisposable
 
 		// Local sounds include overlay UI and shared music, which outlive the scene.
 		if ( !ListenLocal && Scene?.IsSuspended == true ) return false;
+		if ( pendingSpeech is not null && !TryStartSpeech() ) return false;
 		UpdateFollower();
+		return true;
+	}
+
+	bool TryStartSpeech()
+	{
+		// Prepare both in parallel without advancing the speech clock or taking a mixer voice.
+		var speech = pendingSpeech.Task;
+		var ready = LipSync.Prepare();
+		if ( !speech.IsCompleted ) return false;
+		if ( !speech.IsCompletedSuccessfully )
+		{
+			if ( speech.Exception is { } error ) Log.Warning( error, "Speech synthesis failed" );
+			Finished = true;
+			Dispose();
+			return false;
+		}
+
+		if ( !ready ) return false;
+		pendingSpeech = null;
+		sampler = new AudioSampler( speech.Result );
+		if ( seekBeforeLoad is { } time ) Time = time;
 		return true;
 	}
 
@@ -544,13 +583,17 @@ public partial class SoundHandle : IValid, IDisposable
 
 	}
 
-	// Reused scratch list to avoid allocations in Shutdown/StopAll.
 	static readonly List<SoundHandle> _tickList = new();
+
+	static Utility.DisposeAction SnapshotActive()
+	{
+		_tickList.AddRange( active );
+		return new( static () => _tickList.Clear() );
+	}
 
 	internal static void StopAll( float fade, Mixer mixer = null )
 	{
-		_tickList.Clear();
-		_tickList.AddRange( active );
+		using var snapshot = SnapshotActive();
 		foreach ( var handle in _tickList )
 		{
 			if ( mixer is not null && handle.TargetMixer != mixer ) continue;
@@ -560,9 +603,8 @@ public partial class SoundHandle : IValid, IDisposable
 
 	internal static void Shutdown()
 	{
-		// Snapshot active so Dispose() can safely remove from the set during iteration.
-		_tickList.Clear();
-		_tickList.AddRange( active );
+		Speech.Synthesizer.Reset();
+		using var snapshot = SnapshotActive();
 		active.Clear();
 
 		foreach ( var handle in _tickList )
@@ -570,12 +612,13 @@ public partial class SoundHandle : IValid, IDisposable
 			if ( !handle.IsValid ) continue;
 			handle.Dispose();
 		}
+
+		LipSyncContext.Clear( shutdown: true );
 	}
 
 	internal static void StopAllWithParent( GameObject parent, float fade )
 	{
-		_tickList.Clear();
-		_tickList.AddRange( active );
+		using var snapshot = SnapshotActive();
 		foreach ( var handle in _tickList )
 		{
 			if ( handle.Parent != parent ) continue;
@@ -589,8 +632,7 @@ public partial class SoundHandle : IValid, IDisposable
 	{
 		var disposedAny = false;
 
-		_tickList.Clear();
-		_tickList.AddRange( active );
+		using var snapshot = SnapshotActive();
 		foreach ( var handle in _tickList )
 		{
 			if ( handle.SoundFile != file ) continue;
@@ -669,6 +711,8 @@ public partial class SoundHandle : IValid, IDisposable
 	internal Audio.VoiceState BuildVoiceState( Audio.VoiceFrameSnapshot snap, bool losingVoice )
 	{
 		var fadeVolume = FadeVolume();
+		var hasLipSync = LipSync.Enabled;
+		if ( hasLipSync && sampler is not null && !losingVoice ) LipSync.Prepare();
 
 		var isLocal = ListenLocal || Scene is null;
 		var sourceOffset = snap.AllModels.Count;
@@ -732,7 +776,7 @@ public partial class SoundHandle : IValid, IDisposable
 			LosingVoice = losingVoice,
 			SourceOffset = sourceOffset,
 			SourceCount = snap.AllModels.Count - sourceOffset,
-			HasLipSync = LipSync.Enabled,
+			HasLipSync = hasLipSync,
 			LipSync = LipSync,
 			Handle = this,
 			HasReverb = !isLocal,

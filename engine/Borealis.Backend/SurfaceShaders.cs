@@ -31,14 +31,30 @@ public sealed partial class SurfaceShaders : IDisposable
 	{
 		this.device = device;
 		Records = new SurfaceRecords( device.Gpu );
-		if ( !BackendDevice.HasSwitch( "-no-pipeline-manifest" ) ) Manifest = new SurfacePipelineManifest( SurfacePipelineManifest.PathBeside( device.Gpu.PipelineCachePath ) );
+		LoadManifest();
 	}
 
 	/// <summary>
 	/// The surface pipelines draws made, kept beside the device's pipeline cache and made again on workers as each program
 	/// compiles (<see cref="SurfacePipelineManifest"/>); null without a pipeline cache file or with <c>-no-pipeline-manifest</c>.
 	/// </summary>
-	internal SurfacePipelineManifest Manifest { get; }
+	internal volatile SurfacePipelineManifest Manifest;
+
+	internal void LoadManifest()
+	{
+		if ( BackendDevice.HasSwitch( "-no-pipeline-manifest" ) || device.Gpu.PipelineManifestFolder is not { } folder ) return;
+		Manifest?.Save();
+		var next = new SurfacePipelineManifest( Path.Combine( folder, "surface-pipelines.txt" ) );
+		lock ( programs )
+		{
+			Manifest = next;
+			if ( next.Loaded == 0 ) return;
+			foreach ( var (file, program) in programs )
+			{
+				if ( program is not null && next.Take( file, program ) is { Count: > 0 } requests ) program.Prewarm( requests, next );
+			}
+		}
+	}
 
 	/// <summary>
 	/// Prepares pipeline parts for observed material passes once their specialization values are known. Disable with
@@ -557,6 +573,13 @@ public sealed partial class SurfaceShaders : IDisposable
 	/// </summary>
 	public void Warm()
 	{
+		// A game's own surfaces arrive later, as its packages mount and materials load.
+		lock ( programs )
+		{
+			menuPrograms = new( programs.Keys, StringComparer.OrdinalIgnoreCase );
+			menuPrograms.UnionWith( compiling.Keys );
+		}
+
 		if ( !ConvertShaders || !CompileInBackground ) return;
 		var paths = new List<string>();
 		foreach ( var (key, surface) in DefaultSurfaces )
@@ -571,7 +594,6 @@ public sealed partial class SurfaceShaders : IDisposable
 		}
 
 		// Reflect material modules on the worker before a draw needs their feature rules.
-		warmedPaths = paths;
 		WarmingModules = Task.Run( () =>
 		{
 			foreach ( var path in paths )
@@ -585,28 +607,33 @@ public sealed partial class SurfaceShaders : IDisposable
 	/// <summary>The default surfaces' modules being read by <see cref="Warm"/>, for tests.</summary>
 	internal Task WarmingModules { get; private set; }
 
-	List<string> warmedPaths;
+	HashSet<string> menuPrograms;
+	HashSet<string> closingCompiles;
 
-	/// <summary>Mark completed default programs at disconnect. A menu draw clears the mark.</summary>
+	/// <summary>Mark programs acquired since the game started loading. A menu draw clears the mark.</summary>
 	public void MarkWarmedPrograms()
 	{
-		if ( warmedPaths is null ) return;
 		lock ( programs )
 		{
-			foreach ( var file in warmedPaths )
-				if ( programs.GetValueOrDefault( file ) is { } program ) program.UnusedSinceClose = true;
+			if ( menuPrograms is null ) return;
+			foreach ( var (file, program) in programs )
+				if ( program is not null ) program.UnusedSinceClose = !menuPrograms.Contains( file );
+
+			closingCompiles = compiling.Count == 0 ? null : new( compiling.Keys, StringComparer.OrdinalIgnoreCase );
+			closingCompiles?.ExceptWith( menuPrograms );
 		}
 	}
 
-	/// <summary>Retire default programs the menu hasn't used since the close, just as we retire a hotloaded program.</summary>
+	/// <summary>Retire game programs the menu hasn't used since the close, just as we retire a hotloaded program.</summary>
 	public void ReleaseUnusedPrograms()
 	{
-		if ( warmedPaths is null ) return;
 		lock ( programs )
 		{
-			foreach ( var file in warmedPaths )
+			closingCompiles = null;
+			menuPrograms = null;
+			foreach ( var (file, program) in programs )
 			{
-				if ( programs.GetValueOrDefault( file ) is not { UnusedSinceClose: true } program ) continue;
+				if ( program is not { UnusedSinceClose: true } ) continue;
 				programs.Remove( file );
 				layouts.Remove( file );
 				program.Stale = true;
@@ -997,7 +1024,8 @@ public sealed partial class SurfaceShaders : IDisposable
 						compiled = await (raw ? compiler.CompileRawAsync( path, priority ) : compiler.CompileSurfaceAsync( path, priority )).ConfigureAwait( false );
 					}
 					program = new SurfaceProgram( device, compiled ) { SourceFile = file };
-					if ( Manifest?.Take( file, program ) is { Count: > 0 } requests ) program.Prewarm( requests );
+					var manifest = Manifest;
+					if ( manifest?.Take( file, program ) is { Count: > 0 } requests ) program.Prewarm( requests, manifest );
 					if ( compiled.GpuDrivenError is { } gpuDrivenError ) Error?.Invoke( $"{file}: no GPU-driven passes, its draws go the CPU-driven way: {gpuDrivenError}" );
 				}
 			}
@@ -1014,6 +1042,7 @@ public sealed partial class SurfaceShaders : IDisposable
 				lock ( programs )
 				{
 					compiling.Remove( file );
+					if ( closingCompiles?.Remove( file ) == true && program is not null ) program.UnusedSinceClose = true;
 					priorities.Remove( file );
 					var changes = changedWhileCompiling.Remove( file, out var changed ) ? changed : [];
 
@@ -1749,11 +1778,12 @@ internal sealed class SurfaceProgram : IDisposable
 	}
 
 	/// <summary>Replays manifest requests for the program on workers. Drops requests that fail to build.</summary>
-	public void Prewarm( IReadOnlyList<SurfacePipelineManifest.Request> requests )
+	public void Prewarm( IReadOnlyList<SurfacePipelineManifest.Request> requests, SurfacePipelineManifest manifest = null )
 	{
+		manifest ??= device.Surfaces.Manifest;
 		lock ( pipelines )
 		{
-			if ( disposed ) return;
+			if ( disposed || manifest != device.Surfaces.Manifest ) return;
 			foreach ( var request in requests )
 			{
 				var r = request;
@@ -1779,16 +1809,16 @@ internal sealed class SurfaceProgram : IDisposable
 				var ahead = new Prewarming();
 				prewarming[key] = ahead;
 				builds.RemoveAll( b => b.IsCompleted );
-				builds.Add( ahead.Task = System.Threading.Tasks.Task.Run( () => MakeAhead( key, r, normals, ahead ) ) );
+				builds.Add( ahead.Task = System.Threading.Tasks.Task.Run( () => MakeAhead( key, r, normals, ahead, manifest ) ) );
 			}
 		}
 	}
 
-	void MakeAhead( PipelineKey key, SurfaceManifestRequest r, bool normals, Prewarming ahead )
+	void MakeAhead( PipelineKey key, SurfaceManifestRequest r, bool normals, Prewarming ahead, SurfacePipelineManifest manifest )
 	{
 		lock ( pipelines )
 		{
-			if ( disposed || pipelines.ContainsKey( key ) )
+			if ( disposed || manifest != device.Surfaces.Manifest || pipelines.ContainsKey( key ) )
 			{
 				building.Remove( key );
 				prewarming.Remove( key );
@@ -1809,7 +1839,7 @@ internal sealed class SurfaceProgram : IDisposable
 		}
 		catch ( Exception e ) when ( e is GpuException or InvalidOperationException or ArgumentException )
 		{
-			device.Surfaces.Manifest?.Drop( r, SourceFile );
+			manifest?.Drop( r, SourceFile );
 		}
 
 		lock ( pipelines )

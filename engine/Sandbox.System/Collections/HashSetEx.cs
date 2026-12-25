@@ -16,8 +16,9 @@ internal class HashSetEx<T> : IHotloadManaged
 	private readonly HashSet<T> _hashset = new( 16 );
 	private readonly List<T> _cachedList = new( 16 );
 
-	private bool _listInvalid;
-	private int _activeEnumerators;
+ 	private bool _listInvalid;
+ 	private bool _clearPending;
+ 	private int _activeEnumerators;
 
 	/// <summary>
 	/// Current number of unique items in the set.
@@ -86,13 +87,25 @@ internal class HashSetEx<T> : IHotloadManaged
 	/// <summary>
 	/// Remove all items from the set. If any enumerators are active, they won't be affected.
 	/// </summary>
-	public void Clear()
-	{
-		if ( _hashset.Count <= 0 ) return;
-
-		_hashset.Clear();
-		_listInvalid = true;
-	}
+ 	public void Clear()
+ 	{
+ 		_hashset.Clear();
+ 
+ 		if ( _activeEnumerators > 0 )
+ 		{
+ 			_clearPending = true;
+ 			return;
+ 		}
+ 
+ 		ClearCachedList();
+ 	}
+ 
+ 	private void ClearCachedList()
+ 	{
+ 		_cachedList.Clear();
+ 		_clearPending = false;
+ 		_listInvalid = _hashset.Count != 0;
+ 	}
 
 	/// <summary>
 	/// If any items were added / removed, and there are no active enumerators, synchronize
@@ -185,8 +198,9 @@ internal class HashSetEx<T> : IHotloadManaged
 		{
 			if ( _disposed ) return;
 
-			_disposed = true;
-			_set._activeEnumerators--;
+ 			_disposed = true;
+ 			if ( --_set._activeEnumerators == 0 && _set._clearPending )
+ 				_set.ClearCachedList();
 		}
 	}
 

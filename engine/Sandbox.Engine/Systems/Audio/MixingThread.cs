@@ -123,7 +123,7 @@ static class MixingThread
 
 		if ( now - _mixesSeenAt < IdleSeconds * System.Diagnostics.Stopwatch.Frequency ) return;
 		_notMixing = true;
-		if ( _samplerDisposalQueue.IsEmpty && _acousticModelDisposalQueue.IsEmpty && _binauralDisposalQueue.IsEmpty && _processorRemovalQueue.IsEmpty ) return;
+		if ( _samplerDisposalQueue.IsEmpty && _acousticModelDisposalQueue.IsEmpty && _binauralDisposalQueue.IsEmpty && _processorRemovalQueue.IsEmpty && !LipSyncContext.PendingRelease ) return;
 
 		// The lock keeps a mix that starts meanwhile from using what's disposed here
 		if ( !_lockObject.TryEnter() ) return;

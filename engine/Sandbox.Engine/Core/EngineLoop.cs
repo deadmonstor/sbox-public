@@ -221,6 +221,7 @@ internal static class EngineLoop
 	{
 		ThreadSafe.AssertIsMainThread();
 
+		ClosedGameMemory.BeforeFrame();
 		SteamNative.Runtime.RunCallbacks();
 
 		//
@@ -430,10 +431,13 @@ internal static class EngineLoop
 	}
 
 
+	internal static event Action OnPerformanceUpdate;
+
 	static void UpdatePerformance()
 	{
 		PerformanceStats.Frame();
 		Api.Performance.Frame();
+		OnPerformanceUpdate?.Invoke();
 	}
 
 

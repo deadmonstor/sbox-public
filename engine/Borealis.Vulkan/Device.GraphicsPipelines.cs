@@ -52,8 +52,8 @@ internal sealed class PipelinePart( PartKey key, uint kind, UInt128 shader, UInt
 	/// </summary>
 	public readonly UInt128 Shader = shader, Task = task;
 
-	/// <summary>Kept in the part manifest this run (<see cref="PipelinePartManifest"/>).</summary>
-	public bool Recorded;
+	/// <summary>Last manifest this part was linked for. Games can share the same part.</summary>
+	public int RecordedRevision;
 
 	/// <summary>Made from a guess (<see cref="Device.QueuePipelineParts"/>, speculative), and whether a pipeline has linked it since.</summary>
 	public bool Guessed, GuessUsed;
@@ -281,7 +281,7 @@ public sealed unsafe partial class Device
 		// When the shader parts are already made, linking (and making any uncached vertex-input / output state part) is fast.
 		if ( info.MadeOnBuilders && PipelinesOnBuilders && !(UsesLibraries( info ) && ShaderPartsReady( info, layout ) && !LinksOptimisedAtOnce( info )) ) return Defer( info, layout );
 
-		var (pipeline, parts, optimised) = BuildGraphicsPipeline( info, layout, timeLink: true, out _ );
+		var (pipeline, parts, optimised) = BuildGraphicsPipeline( info, layout, partManifest, timeLink: true, out _ );
 
 		var (index, generation) = Pipelines.Add( new PipelineRecord
 		{
@@ -299,7 +299,7 @@ public sealed unsafe partial class Device
 		return handle;
 	}
 
-	(ulong Pipeline, LinkedParts Parts, bool Optimised) BuildGraphicsPipeline( in GraphicsPipelineInfo info, ulong layout, bool timeLink, out long started )
+	(ulong Pipeline, LinkedParts Parts, bool Optimised) BuildGraphicsPipeline( in GraphicsPipelineInfo info, ulong layout, PipelinePartManifest manifest, bool timeLink, out long started )
 	{
 		ulong pipeline;
 		LinkedParts parts = null;
@@ -314,7 +314,7 @@ public sealed unsafe partial class Device
 			}
 			else if ( UsesLibraries( info ) )
 			{
-				parts = AcquireParts( info, layout );
+				parts = AcquireParts( info, layout, manifest );
 				optimised = LinksOptimisedAtOnce( info );
 				try
 				{
@@ -397,15 +397,15 @@ public sealed unsafe partial class Device
 		}
 	}
 
-	LinkedParts AcquireParts( in GraphicsPipelineInfo info, ulong layout )
+	LinkedParts AcquireParts( in GraphicsPipelineInfo info, ulong layout, PipelinePartManifest manifest )
 	{
 		PipelinePart vertexInput = null, preRasterization = null, fragment = null, output = null;
 		try
 		{
-			preRasterization = Part( PipelineParts.PreRasterization, info, layout, use: true );
-			fragment = Part( PipelineParts.FragmentShader, info, layout, use: true );
-			if ( !info.MeshShader.IsValid ) vertexInput = Part( PipelineParts.VertexInput, info, layout, use: true );
-			output = Part( PipelineParts.FragmentOutput, info, layout, use: true );
+			preRasterization = Part( PipelineParts.PreRasterization, info, layout, use: true, manifest: manifest );
+			fragment = Part( PipelineParts.FragmentShader, info, layout, use: true, manifest: manifest );
+			if ( !info.MeshShader.IsValid ) vertexInput = Part( PipelineParts.VertexInput, info, layout, use: true, manifest: manifest );
+			output = Part( PipelineParts.FragmentOutput, info, layout, use: true, manifest: manifest );
 		}
 		catch
 		{
@@ -427,7 +427,7 @@ public sealed unsafe partial class Device
 	/// A part by its key: made here if nobody has it. With <paramref name="use"/>, waited for if another thread is making it
 	/// and counted as used until <see cref="Release"/>; without, returned as it is.
 	/// </summary>
-	PipelinePart Part( PipelineParts kind, in GraphicsPipelineInfo info, ulong layout, bool use, bool guess = false, bool fallback = false )
+	PipelinePart Part( PipelineParts kind, in GraphicsPipelineInfo info, ulong layout, bool use, bool guess = false, bool fallback = false, PipelinePartManifest manifest = null )
 	{
 		PipelinePart part = null;
 		try
@@ -480,9 +480,8 @@ public sealed unsafe partial class Device
 					guessUsed = use && part.Guessed && !part.GuessUsed;
 					if ( guessUsed ) part.GuessUsed = true;
 
-					// Record each linked part once per run for manifest replay.
-					record = use && partManifest is not null && !part.Recorded;
-					if ( record ) part.Recorded = true;
+					record = manifest is not null && manifest == partManifest && part.RecordedRevision != manifestRevision;
+					if ( record ) part.RecordedRevision = manifestRevision;
 				}
 
 				if ( make )
@@ -507,7 +506,7 @@ public sealed unsafe partial class Device
 				}
 			}
 
-			if ( record ) Record( kind, info, shader, recordMultisampling );
+			if ( record ) Record( manifest, kind, info, shader, recordMultisampling );
 			if ( guessUsed )
 			{
 				Interlocked.Increment( ref guessesUsed );
@@ -587,7 +586,7 @@ public sealed unsafe partial class Device
 		}
 	}
 
-	void Record( PipelineParts kind, in GraphicsPipelineInfo info, UInt128 shader, bool fragmentMultisampling )
+	void Record( PipelinePartManifest manifest, PipelineParts kind, in GraphicsPipelineInfo info, UInt128 shader, bool fragmentMultisampling )
 	{
 		// A mesh pipeline's pre-rasterisation part needs its task and mesh modules both: the manifest replays parts of one
 		if ( kind == PipelineParts.PreRasterization && info.MeshShader.IsValid ) return;
@@ -603,7 +602,7 @@ public sealed unsafe partial class Device
 			return;
 		}
 
-		if ( PipelinePartManifest.Write( kind, info, shader, sets, fragmentMultisampling ) is { } line ) partManifest.Use( line, shader );
+		if ( PipelinePartManifest.Write( kind, info, shader, sets, fragmentMultisampling ) is { } line ) manifest.Use( line, shader );
 	}
 
 	PartKey VertexInputKey( in GraphicsPipelineInfo info )
@@ -1053,7 +1052,15 @@ public sealed unsafe partial class Device
 		};
 
 		ulong pipeline;
-		using ( Enter( "vkCreateGraphicsPipelines" ) ) using ( InCall( libraryCount > 0 ? "vkCreateGraphicsPipelines (link libraries)"u8 : "vkCreateGraphicsPipelines"u8, info.Name ) ) Vk.vkCreateGraphicsPipelines( Vk.Device, Volatile.Read( ref pipelineCache ), 1, &create, null, &pipeline ).Check( $"vkCreateGraphicsPipelines ({info.Name ?? "link"}, {DescribeGraphicsStages( info, parts )})" );
+		pipelineCacheUse.EnterReadLock();
+		try
+		{
+			using ( Enter( "vkCreateGraphicsPipelines" ) ) using ( InCall( libraryCount > 0 ? "vkCreateGraphicsPipelines (link libraries)"u8 : "vkCreateGraphicsPipelines"u8, info.Name ) ) Vk.vkCreateGraphicsPipelines( Vk.Device, Volatile.Read( ref pipelineCache ), 1, &create, null, &pipeline ).Check( $"vkCreateGraphicsPipelines ({info.Name ?? "link"}, {DescribeGraphicsStages( info, parts )})" );
+		}
+		finally
+		{
+			pipelineCacheUse.ExitReadLock();
+		}
 		return pipeline;
 	}
 
@@ -1156,7 +1163,12 @@ public sealed unsafe partial class Device
 	void QueueOptimise( PipelineHandle handle, LinkedParts parts, ulong layout )
 	{
 		if ( !OptimisesLinks ) return;
-		lock ( partLock ) Use( parts );
+		lock ( partLock )
+		{
+			// A deferred pipeline can be destroyed between publication and queuing its link.
+			if ( !Pipelines.IsAlive( handle.Index, handle.Generation ) ) return;
+			Use( parts );
+		}
 		lock ( optimiseQueue )
 		{
 			if ( stopOptimising )
@@ -1274,8 +1286,26 @@ public sealed unsafe partial class Device
 	}
 
 	//
-	// Part lifetimes: a part goes once its shader has and no pipeline uses it. Under the parts' lock
+	// Part lifetimes: only destroy a completed part once no pipeline or link uses it. Under the parts' lock
 	//
+
+	void TrimUnusedPipelineParts()
+	{
+		lock ( partLock )
+		{
+			foreach ( var cache in (ReadOnlySpan<Dictionary<PartKey, PipelinePart>>)[vertexInputParts, preRasterizationParts, fragmentParts, outputParts] )
+			{
+				foreach ( var part in cache.Values )
+				{
+					if ( !part.Ready || part.Users != 0 ) continue;
+					cache.Remove( part.Key );
+					part.Dropped = true;
+					DestroyPart( part );
+					partsTrimmed = true;
+				}
+			}
+		}
+	}
 
 	void Use( LinkedParts parts )
 	{
@@ -1321,7 +1351,7 @@ public sealed unsafe partial class Device
 			modulesAlive[hash] = ++alive;
 		}
 
-		if ( alive == 1 ) QueueRecordedParts( shader, hash );
+		if ( alive == 1 ) QueueRecordedParts( partManifest, shader, hash );
 	}
 
 	/// <summary>

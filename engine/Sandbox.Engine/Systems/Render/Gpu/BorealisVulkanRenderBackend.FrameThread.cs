@@ -134,10 +134,21 @@ internal sealed partial class BorealisVulkanRenderBackend
 		public int Offset, Size, At, X, Y, Z, Width, Height, Depth;
 	}
 
+	const int MinimumStagingBytes = 64 << 10;
 	readonly List<StagedWrite> staged = new();
 	byte[] stagedBytes = [];
 	int stagedUsed;
 	bool writingStaged;
+	bool releaseStaging;
+
+	internal static void TrimStagingAfterGameClose()
+	{
+		if ( Default is not BorealisVulkanRenderBackend backend || backend.stagedBytes.Length <= MinimumStagingBytes ) return;
+
+		// A deferred paint can leave later writes pointing into the same array.
+		if ( backend.stagedUsed == 0 ) backend.stagedBytes = [];
+		else backend.releaseStaging = true;
+	}
 
 	/// <summary>Number of main-thread buffer writes staged during rendering.</summary>
 	internal long BufferWritesStaged { get; private set; }
@@ -153,7 +164,7 @@ internal sealed partial class BorealisVulkanRenderBackend
 
 	int Stage( ReadOnlySpan<byte> bytes )
 	{
-		if ( stagedUsed + bytes.Length > stagedBytes.Length ) Array.Resize( ref stagedBytes, Math.Max( stagedBytes.Length * 2, Math.Max( 64 << 10, stagedUsed + bytes.Length ) ) );
+		if ( stagedUsed + bytes.Length > stagedBytes.Length ) Array.Resize( ref stagedBytes, Math.Max( stagedBytes.Length * 2, Math.Max( MinimumStagingBytes, stagedUsed + bytes.Length ) ) );
 		bytes.CopyTo( stagedBytes.AsSpan( stagedUsed ) );
 		var at = stagedUsed;
 		stagedUsed += bytes.Length;
@@ -249,6 +260,11 @@ internal sealed partial class BorealisVulkanRenderBackend
 			{
 				staged.Clear();
 				stagedUsed = 0;
+				if ( releaseStaging )
+				{
+					stagedBytes = [];
+					releaseStaging = false;
+				}
 			}
 			else staged.RemoveRange( 0, done );
 

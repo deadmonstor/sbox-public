@@ -690,14 +690,14 @@ internal sealed class GpuDrivenTables : IDisposable
 	const int VertexIdSemantic = (int)VertexSemantic.TexCoord * 16 + 14, CacheVertexSemantic = (int)VertexSemantic.TexCoord * 16 + 15;
 
 	readonly Dictionary<(int Page, long Offset, VertexLayout Layout, int Count, int FirstVertexId, int FirstCacheVertex), uint> cacheGeometryRecords = new();
-	(int Slot, long Offset, int Count) vertexIds = (-1, 0, 0);
+	readonly List<(int Slot, long Offset, int Count)> vertexIds = [];
 
 	/// <summary>How many vertex ids the widest stream made so far numbers (<see cref="VertexIds"/>); 0 before the first.</summary>
 	internal int VertexIdCount
 	{
 		get
 		{
-			lock ( pagesLock ) return vertexIds.Count;
+			lock ( pagesLock ) return vertexIds.Count == 0 ? 0 : vertexIds[^1].Count;
 		}
 	}
 
@@ -712,12 +712,31 @@ internal sealed class GpuDrivenTables : IDisposable
 	{
 		lock ( pagesLock )
 		{
-			if ( vertexIds.Slot >= 0 && count <= vertexIds.Count ) return vertexIds;
+			if ( vertexIds.Count > 0 && count <= vertexIds[^1].Count ) return vertexIds[^1];
 			var size = (int)Math.Min( Math.Max( System.Numerics.BitOperations.RoundUpToPowerOf2( (uint)Math.Max( count, 1 ) ), BackendDevice.MaxVertexIds ), BackendDevice.VertexIdLimit );
 			var ids = new float[size];
 			for ( int i = 0; i < ids.Length; i++ ) ids[i] = i;
 			var (_, offset, slot) = AddVertexStream( MemoryMarshal.AsBytes( ids.AsSpan() ) );
-			return vertexIds = (slot, offset, size);
+			vertexIds.Add( (slot, offset, size) );
+			return vertexIds[^1];
+		}
+	}
+
+	internal void ReleaseVertexIds()
+	{
+		lock ( pagesLock )
+		{
+			// The record key names the mesh's slot, not the page containing its ID streams.
+			lock ( cacheGeometryRecords )
+			{
+				foreach ( var record in cacheGeometryRecords.Values )
+					positionStreams.TryRemove( record, out _ );
+				cacheGeometryRecords.Clear();
+			}
+
+			foreach ( var ids in vertexIds )
+				ReleaseRange( ids.Slot, ids.Count * sizeof( float ) );
+			vertexIds.Clear();
 		}
 	}
 

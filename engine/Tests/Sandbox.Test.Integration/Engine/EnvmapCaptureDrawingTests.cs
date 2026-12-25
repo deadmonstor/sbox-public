@@ -46,10 +46,11 @@ public class EnvmapCaptureDrawingTests
 	{
 		TestGraphics.Require();
 		var bridge = (SceneBridge)Sandbox.Rendering.SceneRenderer.Borealis;
-		var first = CaptureBothWays( bridge, new Vector3( 300, 60, 0 ), new Vector3( -40, 0, -300 ) );
-		var second = CaptureBothWays( bridge, new Vector3( -200, 250, 40 ), new Vector3( 0, -300, 120 ) );
-		Assert.AreNotSame( first, second );
-		Assert.AreSame( second, bridge.CaptureFacesWorld, "the faces are the new world's" );
+ 		var first = CaptureBothWays( bridge, new Vector3( 300, 60, 0 ), new Vector3( -40, 0, -300 ) );
+ 		Assert.IsNull( bridge.CaptureFacesWorld, "the first world's faces go when the scene is destroyed" );
+ 		var second = CaptureBothWays( bridge, new Vector3( -200, 250, 40 ), new Vector3( 0, -300, 120 ) );
+ 		Assert.AreNotSame( first, second );
+ 		Assert.IsNull( bridge.CaptureFacesWorld, "the second world's faces go too" );
 	}
 
 	/// <summary>

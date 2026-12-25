@@ -65,6 +65,7 @@ public sealed partial class ScriptSystem
 
 		var previous = _registeredAssemblies;
 		_registeredAssemblies = [rebuilt];
+		TrackScriptAssembly( rebuilt );
 		manager.ReplaceScriptAssemblies( _watchedAssemblies, rebuilt );
 		_watchedAssemblies = _registeredAssemblies;
 

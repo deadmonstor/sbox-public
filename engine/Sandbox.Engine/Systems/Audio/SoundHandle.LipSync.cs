@@ -96,6 +96,8 @@ public partial class SoundHandle
 			_owned = false;
 		}
 
+		internal bool Prepare() => _context?.Prepare() ?? true;
+
 		internal void ProcessLipSync( Audio.MixBuffer buffer ) => _context?.Process( buffer );
 	}
 }

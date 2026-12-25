@@ -35,6 +35,7 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 
 		Library = typeLibrary;
 		NetworkSystem = system;
+		NetworkSystem.ClientHandshakeEnded += ReleaseSnapshotMaps;
 
 		AddHandler<ObjectCreateBatchMsg>( OnObjectCreateBatch );
 		AddHandler<ObjectCreateMsg>( OnObjectCreate );
@@ -367,7 +368,7 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 			// The maps sent with LoadSceneBeginMsg can be out of date, because the host's maps were still
 			// loading. Mount the final list before the snapshot creates objects that use files in them.
 			// Mount before releasing the old list, so a VPK in both stays mounted.
-			SetMountedVPKs( await MountMaps( msg.MountedVPKs ) );
+			await MountMaps( msg.MountedVPKs );
 
 			// Sync current map info with the host
 			if ( !IsCurrent() ) return;
@@ -489,7 +490,7 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 		if ( !IsCurrentSceneLoad( load ) ) return;
 
 		if ( load.OwnBar ) LoadProgress.Stage( "mount" );
-		SetMountedVPKs( await MountMaps( msg.Target is { } target ? [target] : [] ) );
+		await MountMaps( msg.Target is { } target ? [target] : [] );
 
 		if ( !IsCurrentSceneLoad( load ) ) return;
 
@@ -572,12 +573,7 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 	/// <summary>
 	/// Mount the VPKs from the provided server response.
 	/// </summary>
-	public override async Task MountVPKs( Connection source, MountedVPKsResponse msg )
-	{
-		// Mount any vpks early because snapshotted or networked objects can use resources within
-		// This removes it's refcount at the end because the MapInstance should take over
-		SetMountedVPKs( await MountMaps( msg.MountedVPKs ) );
-	}
+	public override Task MountVPKs( Connection source, MountedVPKsResponse msg ) => MountMaps( msg.MountedVPKs );
 
 	private static readonly GameObject.SerializeOptions _snapshotSerializeOptions = new() { SceneForNetwork = true, SkipNulls = true };
 	private static readonly GameObject.SerializeOptions _handoffSerializeOptions = new() { SceneForNetwork = true, SkipNulls = true, IncludeLocalObjects = true };
@@ -739,8 +735,8 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 		base.Dispose();
 		PendingClientSceneLoad = null;
 
-		MountedVPKs?.Dispose();
-		MountedVPKs = null;
+		NetworkSystem.ClientHandshakeEnded -= ReleaseSnapshotMaps;
+		ReleaseSnapshotMaps();
 
 		if ( Instance == this )
 			Instance = null;
@@ -769,24 +765,57 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 		Networking.MapName = WorkoutMapName();
 	}
 
-	private IDisposable MountedVPKs { get; set; }
+	private SnapshotMaps MountedVPKs;
+	private int mountRequest;
 
-	/// <summary>
-	/// Keep these mounts, releasing the ones we had. Pass them in once they're mounted, so a VPK in both stays
-	/// mounted - and handlers that overlap each release what the last one kept.
-	/// </summary>
-	private void SetMountedVPKs( IDisposable mounted )
+	private void ReleaseSnapshotMaps()
 	{
-		var previous = MountedVPKs;
-		MountedVPKs = mounted;
-		previous?.Dispose();
+		++mountRequest;
+		MountedVPKs?.Dispose();
+	}
+
+	private sealed class SnapshotMaps( SceneNetworkSystem owner ) : IDisposable
+	{
+		readonly Dictionary<string, AsyncResourceLoader> mounts = new( StringComparer.OrdinalIgnoreCase );
+
+		public void Mount( string vpk, SnapshotMaps previous )
+		{
+			vpk = SceneMap.ResolveVpk( vpk, out _ );
+			if ( mounts.ContainsKey( vpk ) )
+				return;
+
+			// A scene change sends the target before the snapshot's final list. Keep the mount and its in-flight load.
+			if ( previous is not null && previous.mounts.Remove( vpk, out var physics ) )
+			{
+				mounts.Add( vpk, physics );
+				return;
+			}
+
+			if ( NativeEngine.EngineGlue.MountWorldVPK( Path.GetFileNameWithoutExtension( vpk ), vpk ) )
+				mounts.Add( vpk, SceneMap.PrefetchPhysics( vpk ) );
+		}
+
+		public void Dispose()
+		{
+			if ( owner.MountedVPKs == this )
+				owner.MountedVPKs = null;
+
+			foreach ( var (vpk, physics) in mounts )
+			{
+				physics?.Dispose();
+				NativeEngine.EngineGlue.UnmountWorldVPK( Path.GetFileNameWithoutExtension( vpk ) );
+			}
+
+			mounts.Clear();
+		}
 	}
 
 	/// <summary>
 	/// Mount the host's maps. Throws <see cref="DisconnectException"/> for a map we can't get - we can't play without it.
 	/// </summary>
-	private static async Task<IDisposable> MountMaps( List<string> maps )
+	private async Task MountMaps( List<string> maps )
 	{
+		var request = ++mountRequest;
 		// A mount scene's mount has to be mounted before the snapshot uses anything in it
 		foreach ( var map in maps ?? [] )
 		{
@@ -806,19 +835,18 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 				throw new DisconnectException( $"Map not found: {map}" );
 		}
 
-		var vpks = (maps ?? [])
-			.Where( path => MapReference.IsAssetPath( path ) && !path.EndsWith( ".scene", StringComparison.OrdinalIgnoreCase ) )
-			.Select( path => Path.ChangeExtension( path, ".vpk" ) )
-			.ToArray();
+		if ( request != mountRequest ) return;
 
-		foreach ( var vpk in vpks )
-			NativeEngine.EngineGlue.MountWorldVPK( Path.GetFileNameWithoutExtension( vpk ), vpk );
-
-		return new DisposeAction( () =>
+		using var previous = MountedVPKs;
+		MountedVPKs = null;
+		foreach ( var path in maps ?? [] )
 		{
-			foreach ( var vpk in vpks )
-				NativeEngine.EngineGlue.UnmountWorldVPK( Path.GetFileNameWithoutExtension( vpk ) );
-		} );
+			if ( !MapReference.IsAssetPath( path ) || path.EndsWith( ".scene", StringComparison.OrdinalIgnoreCase ) )
+				continue;
+
+			MountedVPKs ??= new SnapshotMaps( this );
+			MountedVPKs.Mount( Path.ChangeExtension( path, ".vpk" ), previous );
+		}
 	}
 
 	private static readonly GameObject.DeserializeOptions networkDeserializeOptionsCreate = new() { ClearAbsentFields = true };
@@ -830,16 +858,113 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 
 	internal override Task LoadInitialSnapshotAsync( SnapshotMsg msg, Func<bool> isCurrent ) => ApplySnapshotAsync( msg, isCurrent );
 
+	private sealed class SnapshotModels : IDisposable
+	{
+		const int MaxModels = 64;
+		readonly HashSet<string> paths = new( StringComparer.OrdinalIgnoreCase );
+		readonly List<AsyncResourceLoader> manifests = [];
+
+		public void Collect( JsonArray objects )
+		{
+			for ( int i = 0; i < objects.Count && paths.Count < MaxModels; i++ )
+			{
+				if ( objects[i] is JsonObject obj )
+					Collect( obj );
+			}
+		}
+
+		public void Collect( JsonObject obj )
+		{
+			if ( paths.Count >= MaxModels ) return;
+
+			if ( obj[GameObject.JsonKeys.Components] is JsonArray components )
+			{
+				for ( int i = 0; i < components.Count && paths.Count < MaxModels; i++ )
+				{
+					if ( components[i] is not JsonObject component || component[nameof( ModelRenderer.Model )] is not { } model
+						|| component[Component.JsonKeys.Type] is not JsonValue type || !type.TryGetValue<string>( out var name )
+						|| name is not ("Sandbox.ModelRenderer" or "Sandbox.SkinnedModelRenderer" or "Sandbox.ModelCollider" or "Sandbox.ModelPhysics") )
+						continue;
+
+					if ( ReadPath( model ) is { } path )
+						paths.Add( path );
+				}
+			}
+
+			if ( obj[GameObject.JsonKeys.Children] is JsonArray children )
+				Collect( children );
+		}
+
+		static string ReadPath( JsonNode model )
+		{
+			try
+			{
+				if ( model is JsonObject reference )
+				{
+					if ( reference.ContainsKey( "$compiler" ) ) return null;
+					if ( reference.TryGetPropertyValue( "Id", out var id ) && (id is not JsonValue guid || !guid.TryGetValue<Guid>( out _ )) )
+						return null;
+
+					model = reference["Path"];
+				}
+
+				if ( model is not JsonValue value || !value.TryGetValue<string>( out var path )
+					|| path.Length > 512 || path.StartsWith( '/' ) || path.Contains( ':' ) || path.Contains( '\\' ) || path.Contains( ".." ) )
+					return null;
+
+				path = Resource.FixPath( path );
+				return path.EndsWith( ".vmdl", StringComparison.Ordinal ) && BaseFileSystem.IsValidPath( path ) ? path : null;
+			}
+			catch ( Exception e ) when ( e is ArgumentException or InvalidOperationException )
+			{
+				// Duplicate keys and invalid Unicode belong to the normal per-property error handling.
+				return null;
+			}
+		}
+
+		public async Task LoadAsync( Func<bool> isCurrent )
+		{
+			foreach ( var path in paths )
+			{
+				if ( Game.Resources.TryGet<Model>( path, out _ ) || !NativeEngine.FullFileSystem.FileExists( path + "_c", "GAME" ) )
+					continue;
+
+				if ( AsyncResourceLoader.Load( path ) is { } manifest )
+					manifests.Add( manifest );
+			}
+
+			foreach ( var manifest in manifests )
+			{
+				while ( manifest.IsLoading )
+				{
+					await FrameStartWaiters.Next();
+					if ( !isCurrent() ) return;
+				}
+			}
+		}
+
+		public void Dispose()
+		{
+			foreach ( var manifest in manifests )
+				manifest.Dispose();
+		}
+	}
+
 	// Only detached message data is read here. Resolve resources, objects and references
 	// later on the main thread, in the same callback batch as a small synchronous load.
-	static (JsonObject Scene, JsonObject[] Objects) ParseSnapshot( SnapshotMsg msg )
+	static (JsonObject Scene, JsonObject[] Objects) ParseSnapshot( SnapshotMsg msg, SnapshotModels models = null )
 	{
 		var scene = string.IsNullOrWhiteSpace( msg.SceneData ) ? null : JsonNode.Parse( msg.SceneData ).AsObject();
+		if ( models is not null && scene?["GameObjects"] is JsonArray roots )
+			models.Collect( roots );
+
 		var objects = new JsonObject[msg.NetworkObjects.Count];
 		for ( int i = 0; i < objects.Length; i++ )
 		{
-			if ( msg.NetworkObjects[i] is ObjectCreateMsg oc )
-				objects[i] = JsonNode.Parse( oc.JsonData ).AsObject();
+			if ( msg.NetworkObjects[i] is not ObjectCreateMsg oc ) continue;
+
+			objects[i] = JsonNode.Parse( oc.JsonData ).AsObject();
+			models?.Collect( objects[i] );
 		}
 		return (scene, objects);
 	}
@@ -851,15 +976,25 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 		if ( !isCurrent() )
 			return;
 
-		var snapshotVPKs = MountedVPKs;
+		// MapInstance yields before taking its own mount and physics handle. Keep both alive through sceneReady.
+		using var snapshotVPKs = MountedVPKs;
 
 		(JsonObject Scene, JsonObject[] Objects) parsed;
-		// Only yield before replacing the scene when the caller can revalidate its load.
-		if ( allowWorker && (msg.SceneData?.Length >= 65536 || msg.NetworkObjects.Count >= 32 ||
-			msg.NetworkObjects.Any( x => x is ObjectCreateMsg { JsonData.Length: >= 65536 } )) )
+		bool useWorker = allowWorker && (msg.SceneData?.Length >= 65536 || msg.NetworkObjects.Count >= 32 ||
+			msg.NetworkObjects.Any( x => x is ObjectCreateMsg { JsonData.Length: >= 65536 } ));
+		// Editor GUIDs can redirect a reference away from its serialized path.
+		using var models = useWorker && !Application.IsEditor ? new SnapshotModels() : null;
+		if ( useWorker )
 		{
-			parsed = await NetworkSystem.SnapshotReaders.StartNew( () => ParseSnapshot( msg ) );
+			parsed = await NetworkSystem.SnapshotReaders.StartNew( () => ParseSnapshot( msg, models ) );
 			if ( !isCurrent() ) return;
+
+			// Native loading needs frame pumps. Don't yield with a partially constructed scene or callback batch.
+			if ( models is not null )
+			{
+				await models.LoadAsync( isCurrent );
+				if ( !isCurrent() ) return;
+			}
 		}
 		else
 		{
@@ -919,13 +1054,6 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 
 		if ( isCurrent() )
 			ReadGameObjectSystems( scene, msg );
-
-		// Deserialization can re-enter networking and supply a new set of preloaded maps.
-		if ( ReferenceEquals( MountedVPKs, snapshotVPKs ) )
-		{
-			MountedVPKs = null;
-			snapshotVPKs?.Dispose();
-		}
 
 		await sceneReady;
 
@@ -1107,6 +1235,7 @@ public partial class SceneNetworkSystem : GameNetworkSystem
 	private void ApplySnapshot( Scene scene, SnapshotMsg msg, bool hostOnlyObjects, Connection previousHost )
 	{
 		ThreadSafe.AssertIsMainThread();
+		using var snapshotVPKs = MountedVPKs;
 		using var snapshotScope = scene.LoadingSnapshotScope();
 
 		Time.Now = (float)msg.Time;

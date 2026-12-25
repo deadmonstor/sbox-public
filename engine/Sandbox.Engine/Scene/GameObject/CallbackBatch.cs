@@ -12,7 +12,9 @@ namespace Sandbox;
 class CallbackBatch : System.IDisposable
 {
 	static CallbackBatch Current { get; set; }
-	static Stack<CallbackBatch> Pool = new();
+	static readonly Stack<CallbackBatch> Pool = new();
+
+	internal static void ClearPool() => Pool.Clear();
 
 	/// <summary>
 	/// Stores either a direct dispatch target (no delegate allocation) or a fallback action for closures.

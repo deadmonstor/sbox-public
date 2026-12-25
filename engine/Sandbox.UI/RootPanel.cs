@@ -88,7 +88,7 @@ public partial class RootPanel : Panel
 	/// Single flat command list used by the flat rendering path.
 	/// All panels record into this one list instead of per-panel lists.
 	/// </summary>
-	internal readonly PaintCommandList PanelCommandList;
+	internal PaintCommandList PanelCommandList { get; private set; }
 
 	/// <summary>
 	/// The UI system this root belongs to. Told to us when we're created and never changes - a root
@@ -118,7 +118,7 @@ public partial class RootPanel : Panel
 		Style.Width = Length.Percent( 100 );
 		Style.Height = Length.Percent( 100 );
 
-		PanelCommandList = UIHost.CreateCommands( $"UI Root: {GetType().Name}" );
+		PanelCommandList = CreateCommandList();
 		_onRenderStarted = RenderStarted;
 		_onRenderCompleted = RenderCompleted;
 
@@ -138,6 +138,7 @@ public partial class RootPanel : Panel
 	{
 		base.OnDeleted();
 		fixedOverlays.Clear();
+ 		styleRuleUpdates.Clear();
 		PanelCommandList.Enabled = false;
 		PanelCommandList.DisposePainter(); // tasks can keep a deleted root alive
 		_recording.Clear();

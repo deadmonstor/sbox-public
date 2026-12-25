@@ -36,6 +36,7 @@ public static class LoadingScreen
 
 			// Each load's downloads are its own
 			_downloads.Clear();
+			ReservedFiles.Clear();
 
 			// And so's its progress - kept while the last one's screen fades out full, gone as the next one's shown
 			if ( value )
@@ -240,13 +241,16 @@ public static class LoadingScreen
 	/// <summary>
 	/// Every package downloaded for the load under way, in the order they became known - for one bar
 	/// across all of them, rather than <see cref="Progress"/>'s one download at a time. Packages known in
-	/// advance (a server's, the game and its map) are added with their sizes before anything starts
-	/// downloading; anything found later is added as it starts. Cleared when the loading screen's shown
+	/// advance (a server's, the game and its map) are added as their sizes become known;
+	/// anything found later is added as it starts. Cleared when the loading screen's shown
 	/// or hidden.
 	/// </summary>
 	public static IReadOnlyList<Menu.LoadingDownload> Downloads => _downloads;
 
 	static readonly List<Menu.LoadingDownload> _downloads = new();
+
+	// A reservation is consumed once, only by an install of the very same manifest during this load.
+	internal static readonly Dictionary<ManifestSchema, Task<Package.FileCheck>> ReservedFiles = new();
 
 	/// <summary>
 	/// The download for a package, added if it isn't there yet. Null while the loading screen's hidden -
@@ -276,16 +280,17 @@ public static class LoadingScreen
 
 	/// <summary>
 	/// Make room for packages about to be downloaded - each looked up and checked against the download
-	/// cache, in parallel, so <see cref="Downloads"/> knows the whole of it before the first byte comes
-	/// down. Ones that aren't packages, or are local, are skipped. With <paramref name="withReferences"/>,
+	/// cache, in parallel with installation. Ones that aren't packages, or are local, are skipped.
+	/// With <paramref name="withReferences"/>,
 	/// everything they reference too, and everything that references - what installing them pulls in
 	/// (the cloud assets a game uses), less anything already installed. Package info
-	/// and manifests only; nothing's downloaded. Waits at most <see cref="ReserveWait"/>.
+	/// and manifests only; nothing's downloaded.
 	/// </summary>
 	internal static async Task ReserveDownloads( IEnumerable<string> idents, System.Threading.CancellationToken token = default, bool withReferences = false )
 	{
 		if ( !IsVisible ) return;
 
+		var screen = Changes;
 		var seen = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 		bool Unseen( string ident ) { lock ( seen ) return seen.Add( ident ); }
 
@@ -296,7 +301,7 @@ public static class LoadingScreen
 			try
 			{
 				var package = await Package.Fetch( ident, false );
-				if ( package is null || token.IsCancellationRequested ) return;
+				if ( package is null || token.IsCancellationRequested || screen != Changes ) return;
 
 				// What it pulls in, sized alongside it rather than after
 				var references = withReferences
@@ -309,7 +314,7 @@ public static class LoadingScreen
 				if ( package.IsRemote )
 				{
 					var size = await package.GetDownloadSizeAsync( token: token );
-					if ( token.IsCancellationRequested ) return;
+					if ( token.IsCancellationRequested || screen != Changes ) return;
 
 					var download = size < 0 ? null : TrackDownload( package.FullIdent, package.Title );
 					if ( download is not null && !download.IsComplete && !download.IsDownloading )
@@ -329,27 +334,10 @@ public static class LoadingScreen
 		}
 
 		// A server can list thousands of packages. Leave room for the installs that share these requests.
-		var sizing = idents.TakeWhile( _ => !token.IsCancellationRequested )
+		await idents.TakeWhile( _ => !token.IsCancellationRequested && screen == Changes )
 			.Where( x => IsPackage( x ) && Unseen( x ) )
 			.ForEachTaskAsync( Reserve, maxRunning: 16 );
-		try
-		{
-			await sizing.WaitAsync( ReserveWait, token );
-		}
-		catch ( TimeoutException )
-		{
-			Log.Info( $"Sizing up the downloads took over {ReserveWait.TotalSeconds:0} s; going on without it" );
-		}
-
-		token.ThrowIfCancellationRequested();
 	}
-
-	/// <summary>
-	/// The longest <see cref="ReserveDownloads"/> holds what waits on it (a join installing the server's packages): the sizes
-	/// only fill the loading bar, and a package lookup the backend never answers would hold the join for the request's whole
-	/// timeout. Lookups that answer later still size the bar, for downloads that haven't started.
-	/// </summary>
-	static readonly TimeSpan ReserveWait = TimeSpan.FromSeconds( 5 );
 
 	/// <summary>
 	/// A URL or filepath to show as the background image.

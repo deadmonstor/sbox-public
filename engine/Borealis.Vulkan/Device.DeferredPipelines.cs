@@ -1,3 +1,4 @@
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,18 +19,21 @@ public readonly record struct DeferredPipelineStats( int Made, int Pending, int 
 public sealed unsafe partial class Device
 {
 	// Pipelines draws asked for, then recorded parts, then guesses.
-	readonly List<(PipelineHandle Handle, GraphicsPipelineInfo Info, ulong Layout, long Requested)> buildQueue = new();
-	readonly PriorityQueue<(GraphicsPipelineInfo Info, PipelineParts Parts, string Line), int> prepareQueue = new();
-	readonly PriorityQueue<(GraphicsPipelineInfo Info, PipelineParts Parts, string Line), int> speculativeQueue = new();
+	readonly record struct DeferredBuild( PipelineHandle Handle, GraphicsPipelineInfo Info, ulong Layout, long Requested, PipelinePartManifest Manifest );
+	readonly record struct Preparation( GraphicsPipelineInfo Info, PipelineParts Parts, string Line, PipelinePartManifest Manifest = null );
+
+	readonly List<DeferredBuild> buildQueue = new();
+	readonly PriorityQueue<Preparation, int> prepareQueue = new();
+	readonly PriorityQueue<Preparation, int> speculativeQueue = new();
 
 	// A spare builder can compile a deferred pipeline's fragment part in parallel.
-	readonly Queue<(GraphicsPipelineInfo Info, PipelineParts Parts, string Line)> urgentQueue = new();
+	readonly Queue<Preparation> urgentQueue = new();
 
 	// Explicit dispatches can run on a recording thread if no builder has started them. Manifest replay stays in prepareQueue.
-	readonly Queue<(GraphicsPipelineInfo Info, PipelineParts Parts, string Line)> computeWarmupQueue = new();
+	readonly Queue<Preparation> computeWarmupQueue = new();
 
 	// Fallbacks can also use the builders reserved from ahead work.
-	readonly Queue<(GraphicsPipelineInfo Info, PipelineParts Parts, string Line)> fallbackQueue = new();
+	readonly Queue<Preparation> fallbackQueue = new();
 	int buildingFallback;
 	bool fallbackTurn;
 	int requestedPartsInFlight;
@@ -94,7 +98,7 @@ public sealed unsafe partial class Device
 		if ( IsReady( pipeline ) ) return true;
 
 		var started = System.Diagnostics.Stopwatch.GetTimestamp();
-		(PipelineHandle Handle, GraphicsPipelineInfo Info, ulong Layout, long Requested) job = default;
+		DeferredBuild job = default;
 		var mine = false;
 		lock ( buildQueue )
 		{
@@ -114,7 +118,7 @@ public sealed unsafe partial class Device
 			var made = false;
 			try
 			{
-				made = MakeDeferred( job.Handle, job.Info, job.Layout, job.Requested );
+				made = MakeDeferred( job.Handle, job.Info, job.Layout, job.Requested, job.Manifest );
 			}
 			catch ( Exception e ) when ( e is GpuException or InvalidOperationException or ArgumentException )
 			{
@@ -233,7 +237,7 @@ public sealed unsafe partial class Device
 		lock ( buildQueue )
 		{
 			if ( stopBuilding ) return;
-			fallbackQueue.Enqueue( (info, parts, null) );
+			fallbackQueue.Enqueue( new( info, parts, null ) );
 			StartBuilders();
 			Monitor.Pulse( buildQueue );
 		}
@@ -264,8 +268,8 @@ public sealed unsafe partial class Device
 		lock ( buildQueue )
 		{
 			// A spare builder can compile the fragment part in parallel unless the pipeline will be built whole.
-			if ( splitParts && UsesLibraries( info ) && info.FragmentShader.IsValid && !MakesWholeAtOnce( info, layout ) ) urgentQueue.Enqueue( (info, PipelineParts.FragmentShader, null) );
-			buildQueue.Add( (handle, info, layout, System.Diagnostics.Stopwatch.GetTimestamp()) );
+			if ( splitParts && UsesLibraries( info ) && info.FragmentShader.IsValid && !MakesWholeAtOnce( info, layout ) ) urgentQueue.Enqueue( new( info, PipelineParts.FragmentShader, null ) );
+			buildQueue.Add( new( handle, info, layout, System.Diagnostics.Stopwatch.GetTimestamp(), partManifest ) );
 			StartBuilders();
 			Monitor.Pulse( buildQueue );
 		}
@@ -280,7 +284,7 @@ public sealed unsafe partial class Device
 	public void QueuePipelineParts( in GraphicsPipelineInfo info, PipelineParts parts = PipelineParts.All, bool speculative = false, int order = int.MaxValue ) => Queue( info, parts, null, speculative, order );
 
 	// The manifest's parts by rank: the order the last run first linked them
-	void Queue( in GraphicsPipelineInfo info, PipelineParts parts, string line, bool speculative, int rank )
+	void Queue( in GraphicsPipelineInfo info, PipelineParts parts, string line, bool speculative, int rank, PipelinePartManifest manifest = null )
 	{
 		if ( !UsesLibraries( info ) ) return;
 
@@ -294,8 +298,8 @@ public sealed unsafe partial class Device
 		lock ( buildQueue )
 		{
 			if ( stopBuilding ) return;
-			if ( speculative ) speculativeQueue.Enqueue( (info, parts, line), rank );
-			else prepareQueue.Enqueue( (info, parts, line), rank );
+			if ( speculative ) speculativeQueue.Enqueue( new( info, parts, line ), rank );
+			else prepareQueue.Enqueue( new( info, parts, line, manifest ), rank );
 			StartBuilders();
 			Monitor.Pulse( buildQueue );
 		}
@@ -305,7 +309,12 @@ public sealed unsafe partial class Device
 	// The part manifest (PipelinePartManifest): parts linked in earlier runs, made on the builder threads as soon as they can be
 	//
 
-	PipelinePartManifest partManifest;
+	volatile PipelinePartManifest partManifest;
+	int manifestRevision;
+	string manifestRoot;
+
+	/// <summary>Directory for the active application's prewarm lists, separate from the shared cache and SPIR-V.</summary>
+	public string PipelineManifestFolder { get; private set; }
 
 	// Binding layouts made for the manifest's parts, by what their slots are, kept until the device goes
 	readonly Dictionary<string, BindingLayoutHandle> manifestLayouts = new();
@@ -334,46 +343,101 @@ public sealed unsafe partial class Device
 
 	void LoadPartManifest( DeviceOptions options )
 	{
-		if ( !pipelineLibraries || !options.PipelinePartManifest || options.PipelineCacheFolder is not { } folder ) return;
-		partManifest = new PipelinePartManifest( System.IO.Path.Combine( folder, "pipeline-parts.txt" ) );
-		if ( partManifest.Problem is { } problem ) CacheUnusable( "pipeline_part_manifest", "PipelinePartManifest", problem );
-		spirvFolder = System.IO.Path.Combine( folder, "spirv" );
-		queueingRecordedParts = options.QueueingRecordedParts;
+		manifestRoot = options.PipelineCacheFolder;
+		if ( manifestRoot is null ) return;
+		if ( pipelineLibraries && options.PipelinePartManifest )
+		{
+			spirvFolder = Path.Combine( manifestRoot, "spirv" );
+			queueingRecordedParts = options.QueueingRecordedParts;
+		}
 
-		// Vertex input and fragment output parts can be built before any shader modules exist.
-		foreach ( var entry in partManifest.TakeUnshaded() ) QueueRecorded( entry, default );
-
-		if ( !options.DeferRecordedShaders ) PrewarmRecordedShaders();
+		SetPipelineManifestScope( options.PipelineManifestScope );
+		if ( !options.DeferRecordedShaders && partManifest is not null ) PrewarmRecordedShaders();
 	}
 
-	/// <summary>Start reading recorded shaders that programs haven't already provided. Runs once per device.</summary>
+	/// <summary>
+	/// Select the history to record and replay. Call before <see cref="PrewarmRecordedShaders"/> when switching applications.
+	/// Returns false if the scope did not change or there is no cache folder.
+	/// </summary>
+	public bool SetPipelineManifestScope( string scope )
+	{
+		if ( manifestRoot is null ) return false;
+		var folder = scope is null ? manifestRoot : Path.Combine( manifestRoot, "manifests", "scope-" + Uri.EscapeDataString( scope ) );
+		lock ( pipelineCacheGate )
+		{
+			if ( folder == PipelineManifestFolder ) return false;
+			PipelineManifestFolder = folder;
+			if ( spirvFolder is null ) return true;
+
+			var next = new PipelinePartManifest( Path.Combine( folder, "pipeline-parts.txt" ) );
+			if ( next.Problem is { } problem ) CacheUnusable( "pipeline_part_manifest", "PipelinePartManifest", problem );
+			var previous = partManifest;
+			lock ( partLock )
+			{
+				manifestRevision++;
+				partManifest = next;
+				replayStarted = partsTrimmed = false;
+			}
+			previous?.Save();
+
+			foreach ( var entry in next.TakeUnshaded() ) QueueRecorded( next, entry, default );
+			return true;
+		}
+	}
+
+	/// <summary>Activate the game cache and prepare recorded shaders on first use or after trimming parts.</summary>
 	public void PrewarmRecordedShaders()
 	{
-		if ( disposed || Interlocked.Exchange( ref replayStarted, 1 ) != 0 ) return;
+		if ( disposed ) return;
 		LoadGamePipelineCache();
-		if ( partManifest is null ) return;
+		lock ( partLock )
+		{
+			var manifest = partManifest;
+			if ( manifest is null || (replayStarted && !partsTrimmed) ) return;
+			var requeue = replayStarted;
+			replayStarted = true;
+			partsTrimmed = false;
+			if ( !requeue && manifest.Loaded == 0 ) return;
 
-		// Shader parts from the SPIR-V kept beside the manifest, in the order the last run first needed them, so a first
-		// frame's parts don't wait for its program to compile or its variant to be made: the program's own module finds them
-		// by SPIR-V. On a worker, so making the device doesn't wait for the files
-		var shaders = partManifest.ShadersByRank();
-		if ( shaders.Count > 0 ) spirvLoad = Task.Run( () => LoadRecordedSpirv( shaders ) );
+			spirvLoad = spirvLoad is { IsCompleted: false } previous
+				? previous.ContinueWith( _ => ReplayGraphicsParts( manifest, requeue ), TaskScheduler.Default )
+				: Task.Run( () => ReplayGraphicsParts( manifest, requeue ) );
+		}
 	}
 
 	// SPIR-V of shaders the manifest has parts of, by hash (spirv/<hash>.spv beside it), and the modules made from it
 	string spirvFolder;
-	int replayStarted;
+	bool replayStarted, partsTrimmed;
 	Task spirvLoad;
 	Action<UInt128> queueingRecordedParts;
 	readonly HashSet<UInt128> spirvKept = new();
 
 	string SpirvPath( UInt128 hash ) => System.IO.Path.Combine( spirvFolder, $"{hash:x32}.spv" );
 
-	void LoadRecordedSpirv( List<UInt128> shaders )
+	void ReplayGraphicsParts( PipelinePartManifest manifest, bool requeue )
 	{
-		foreach ( var hash in shaders )
+		if ( disposed || manifest != partManifest ) return;
+		if ( requeue )
 		{
-			if ( disposed ) return;
+			manifest.RequeueGraphics();
+			foreach ( var entry in manifest.TakeUnshaded() ) QueueRecorded( manifest, entry, default );
+		}
+
+		// A module shared with the menu or another game won't trigger ShaderMade again.
+		foreach ( var (index, generation, record) in Shaders.AllWithHandles() )
+		{
+			if ( disposed || manifest != partManifest ) return;
+			var shader = new ShaderHandle( index, generation );
+			lock ( partLock )
+			{
+				if ( !Shaders.IsAlive( index, generation ) || shadersGoing.Contains( shader ) ) continue;
+			}
+			QueueRecordedParts( manifest, shader, record.Hash );
+		}
+
+		foreach ( var hash in manifest.ShadersByRank() )
+		{
+			if ( disposed || manifest != partManifest ) return;
 			lock ( partLock )
 			{
 				// The program's own module came first
@@ -440,9 +504,17 @@ public sealed unsafe partial class Device
 	void PruneSpirv()
 	{
 		if ( partManifest is null || !System.IO.Directory.Exists( spirvFolder ) ) return;
-		var named = partManifest.Shaders();
 		try
 		{
+			var named = new HashSet<UInt128>();
+			PipelinePartManifest.CollectShaders( manifestRoot, named );
+			var scopes = Path.Combine( manifestRoot, "manifests" );
+			if ( Directory.Exists( scopes ) )
+			{
+				foreach ( var folder in Directory.EnumerateDirectories( scopes, "scope-*" ) )
+					PipelinePartManifest.CollectShaders( folder, named );
+			}
+
 			foreach ( var file in System.IO.Directory.EnumerateFiles( spirvFolder, "*.spv" ) )
 			{
 				var name = System.IO.Path.GetFileNameWithoutExtension( file );
@@ -468,19 +540,20 @@ public sealed unsafe partial class Device
 	}
 
 	/// <summary>The manifest's parts made from a shader with this SPIR-V, queued for the builder threads with this module.</summary>
-	void QueueRecordedParts( ShaderHandle shader, UInt128 hash )
+	void QueueRecordedParts( PipelinePartManifest manifest, ShaderHandle shader, UInt128 hash )
 	{
-		if ( partManifest is null ) return;
+		if ( manifest is null ) return;
 		queueingRecordedParts?.Invoke( hash );
-		if ( partManifest.Take( hash ) is not { } entries ) return;
-		foreach ( var entry in entries ) QueueRecorded( entry, shader );
+		if ( manifest.Take( hash ) is not { } entries ) return;
+		foreach ( var entry in entries ) QueueRecorded( manifest, entry, shader );
 	}
 
-	void QueueRecorded( PipelinePartManifest.Entry entry, ShaderHandle shader )
+	void QueueRecorded( PipelinePartManifest manifest, PipelinePartManifest.Entry entry, ShaderHandle shader )
 	{
+		if ( manifest != partManifest ) return;
 		if ( !PipelinePartManifest.Read( entry.Line, out var kind, out _, out var info, out var slots ) )
 		{
-			partManifest.Drop( entry.Line );
+			manifest.Drop( entry.Line );
 			return;
 		}
 
@@ -488,7 +561,7 @@ public sealed unsafe partial class Device
 		if ( kind == PipelineParts.FragmentShader ) info.FragmentShader = shader;
 		if ( slots is not null ) info.Sets = ManifestSets( slots );
 		info.Name = $"part manifest ({kind})";
-		Queue( info, kind, entry.Line, speculative: false, entry.Rank );
+		Queue( info, kind, entry.Line, speculative: false, entry.Rank, manifest );
 	}
 
 	//
@@ -530,7 +603,7 @@ public sealed unsafe partial class Device
 		{
 			if ( stopBuilding ) return false;
 			computeQueuedPending.Add( line );
-			computeWarmupQueue.Enqueue( (recorded, PipelinePartManifest.Compute, line) );
+			computeWarmupQueue.Enqueue( new( recorded, PipelinePartManifest.Compute, line ) );
 			StartBuilders();
 			Monitor.Pulse( buildQueue );
 		}
@@ -575,7 +648,7 @@ public sealed unsafe partial class Device
 		lock ( buildQueue )
 		{
 			if ( stopBuilding ) return;
-			prepareQueue.Enqueue( (info, WholeAhead, null), int.MinValue );
+			prepareQueue.Enqueue( new( info, WholeAhead, null ), int.MinValue );
 			StartBuilders();
 			Monitor.Pulse( buildQueue );
 		}
@@ -861,8 +934,8 @@ public sealed unsafe partial class Device
 		var worker = Environment.CurrentManagedThreadId;
 		while ( true )
 		{
-			(PipelineHandle Handle, GraphicsPipelineInfo Info, ulong Layout, long Requested) job = default;
-			(GraphicsPipelineInfo Info, PipelineParts Parts, string Line) prepare = default;
+			DeferredBuild job = default;
+			Preparation prepare = default;
 			bool isJob, ahead, fallback, guess = false;
 			lock ( buildQueue )
 			{
@@ -885,6 +958,12 @@ public sealed unsafe partial class Device
 					guess = true;
 				}
 
+				if ( prepare.Manifest is not null && prepare.Manifest != partManifest )
+				{
+					Monitor.PulseAll( buildQueue );
+					continue;
+				}
+
 				var name = isJob ? job.Info.Name : prepare.Info.Name;
 				activeBuilds[worker] = (name, Environment.TickCount64);
 				BuilderTook?.Invoke( isJob, name );
@@ -897,7 +976,7 @@ public sealed unsafe partial class Device
 			var madeDeferred = false;
 			try
 			{
-				if ( isJob ) madeDeferred = MakeDeferred( job.Handle, job.Info, job.Layout, job.Requested );
+				if ( isJob ) madeDeferred = MakeDeferred( job.Handle, job.Info, job.Layout, job.Requested, job.Manifest );
 				else if ( prepare.Parts == PipelinePartManifest.Compute ) MakeComputeAhead( prepare.Info, prepare.Line );
 				else if ( prepare.Parts == WholeAhead ) MakeWholeAhead( prepare.Info );
 				else PrepareParts( prepare.Info, prepare.Parts, guess, fallback );
@@ -908,7 +987,7 @@ public sealed unsafe partial class Device
 				// for it dropped; not when its shader went meanwhile); a pipeline that fails is marked so draws waiting for it stop,
 				// and reported once (each is made once)
 				if ( isJob ) PipelineFailed( job.Handle, job.Info, e );
-				else if ( e is GpuException && prepare.Line is { } line ) partManifest?.Drop( line );
+				else if ( e is GpuException && prepare.Line is { } line ) prepare.Manifest?.Drop( line );
 			}
 			finally
 			{
@@ -934,7 +1013,7 @@ public sealed unsafe partial class Device
 	}
 
 	/// <summary>The pipeline draws asked for first. Caller holds the build queue lock.</summary>
-	bool TakeDeferred( out (PipelineHandle Handle, GraphicsPipelineInfo Info, ulong Layout, long Requested) job )
+	bool TakeDeferred( out DeferredBuild job )
 	{
 		if ( buildQueue.Count == 0 )
 		{
@@ -948,7 +1027,7 @@ public sealed unsafe partial class Device
 	}
 
 	// One a draw asked for (DeferredPipelines): true when it's made, which the caller counts as it stops counting it as building
-	bool MakeDeferred( PipelineHandle handle, in GraphicsPipelineInfo info, ulong layout, long requested )
+	bool MakeDeferred( PipelineHandle handle, in GraphicsPipelineInfo info, ulong layout, long requested, PipelinePartManifest manifest )
 	{
 		if ( !Pipelines.IsAlive( handle.Index, handle.Generation ) )
 			return false;
@@ -959,7 +1038,7 @@ public sealed unsafe partial class Device
 			if ( shader.IsValid && !Shaders.IsAlive( shader.Index, shader.Generation ) ) throw new InvalidOperationException( $"its shader module {shader.Index} was destroyed before the pipeline was made; destroy a pipeline before its shaders" );
 		}
 
-		var (pipeline, parts, optimised) = BuildGraphicsPipeline( info, layout, timeLink: false, out _ );
+		var (pipeline, parts, optimised) = BuildGraphicsPipeline( info, layout, manifest, timeLink: false, out _ );
 
 		bool alive;
 		lock ( partLock )

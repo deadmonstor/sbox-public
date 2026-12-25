@@ -29,6 +29,8 @@ public abstract partial class Connection
 	// so a single shared buffer with grow-to-high-water-mark is safe and zero-GC after warmup.
 	static byte[] _decodeBuffer;
 
+	internal static void ReleaseDecodeBuffer() => _decodeBuffer = null;
+
 	/// <summary>
 	/// Encode into a pooled packet the caller releases. Snapshots can use a longer
 	/// compression window to match repeated data across objects.
@@ -152,7 +154,6 @@ public abstract partial class Connection
 					if ( origLen <= 0 || origLen > MaxDecompressedByteSize )
 						throw new InvalidDataException( $"Compressed origLen {origLen} out of range (1..{MaxDecompressedByteSize})" );
 
-					// Grow to high-water mark; never returned — zero GC after warmup.
 					if ( _decodeBuffer == null || _decodeBuffer.Length < origLen )
 						_decodeBuffer = GC.AllocateUninitializedArray<byte>( origLen );
 

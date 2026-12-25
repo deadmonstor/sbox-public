@@ -364,7 +364,7 @@ public partial class MapInstance : Component, Component.ExecuteInEditor
 			return false;
 		}
 
-		var path = $"{loadedMap.MapFolder}/world_physics.vphys";
+		var path = SceneMap.PhysicsPath( loadedMap.MapFolder );
 		using ( CpuPhysics.Start() ) Physics = PhysicsGroupDescription.Load( path );
 		if ( Physics is null )
 		{
@@ -399,7 +399,7 @@ public partial class MapInstance : Component, Component.ExecuteInEditor
 		{
 			if ( cubemap.IsValid() && cubemap.Mode == EnvmapProbe.EnvmapProbeMode.Realtime )
 			{
-				cubemap.Dirty = true;
+				cubemap.InvalidateCapture();
 			}
 		}
 	}

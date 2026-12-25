@@ -9,12 +9,30 @@ internal sealed partial class BorealisVulkanRenderBackend
 
 	internal Texture SheetCacheTexture => sheetCache;
 
+	internal static void SetGameActiveForSheets( bool active )
+	{
+		if ( Default is BorealisVulkanRenderBackend backend ) backend.Sheets.SetGameActive( active );
+	}
+
+	internal static void ReleaseGameSheets()
+	{
+		if ( Default is not BorealisVulkanRenderBackend backend || backend.sheetCache is null ) return;
+		JoinRenderThread();
+		if ( backend.list is not null || backend.lendNext is not null || !backend.Sheets.TryClearGameRows() ) return;
+		backend.ReleaseSheetTexture();
+	}
+
 	void ReleaseSheets()
+	{
+		Sheets.Clear();
+		ReleaseSheetTexture();
+	}
+
+	void ReleaseSheetTexture()
 	{
 		services.SheetCache = null;
 		sheetCache?.Dispose();
 		sheetCache = null;
-		Sheets.Clear();
 	}
 
 	/// <summary>

@@ -62,6 +62,7 @@ internal static class GpuFontText
 		using var perfScope = Performance.Scope( "GpuFontText.Build" );
 		var b = new Builder
 		{
+			Atlas = GpuFontGlyphCache.Current,
 			Instances = instances,
 			Options = options,
 			Origin = origin,
@@ -75,6 +76,7 @@ internal static class GpuFontText
 
 	ref struct Builder
 	{
+		public GpuFontGlyphCache Atlas;
 		public List<GPUBoxInstance> Instances;
 		public Options Options;
 		public Vector2 Origin;
@@ -189,7 +191,7 @@ internal static class GpuFontText
 			var glyphs = run.Glyphs.AsSpan();
 			if ( glyphs.IsEmpty ) return;
 
-			var cache = GpuFontGlyphCache.ForTypeface( run.Typeface );
+			var cache = Atlas.ForTypeface( run.Typeface );
 			var positions = run.GlyphPositions.AsSpan();
 
 			for ( int i = 0; i < glyphs.Length; i++ )
@@ -199,7 +201,7 @@ internal static class GpuFontText
 
 				if ( layers == null )
 				{
-					AddGlyph( cache.Get( glyphs[i] ), pos, fontSize, dilate, sigma, color, flags );
+					AddGlyph( cache.Get( Atlas, glyphs[i] ), pos, fontSize, dilate, sigma, color, flags );
 					continue;
 				}
 
@@ -212,7 +214,7 @@ internal static class GpuFontText
 						glyphColor.a *= color.a;
 					}
 
-					AddGlyph( cache.Get( layer ), pos, fontSize, dilate, sigma, glyphColor, flags & ~FlagGradient );
+					AddGlyph( cache.Get( Atlas, layer ), pos, fontSize, dilate, sigma, glyphColor, flags & ~FlagGradient );
 				}
 			}
 		}
@@ -307,7 +309,7 @@ internal static class GpuFontText
 			if ( style.StrokeInkSkip && run.Glyphs.Length != 0 )
 			{
 				float fontSize = style.FontSize;
-				var cache = GpuFontGlyphCache.ForTypeface( run.Typeface );
+				var cache = Atlas.ForTypeface( run.Typeface );
 				var glyphs = run.Glyphs.AsSpan();
 				var positions = run.GlyphPositions.AsSpan();
 				var spans = _gapSpans ??= new List<Vector2>();
@@ -317,12 +319,12 @@ internal static class GpuFontText
 				{
 					// Gaps go around the ink where AddGlyphs draws it, which is a whole pixel pen when aliased
 					var pen = GlyphPen( positions[i], origin ) - origin;
-					var glyph = cache.Get( glyphs[i] );
+					var glyph = cache.Get( Atlas, glyphs[i] );
 					if ( glyph.IsEmpty ) continue;
 
 					float baseline = pen.y;
 					int start = spans.Count;
-					GpuFontGlyphCache.Intercepts( glyph, (y - t / 2 - baseline) / fontSize, (y + t - baseline) / fontSize, spans );
+					Atlas.GetIntercepts( glyph, (y - t / 2 - baseline) / fontSize, (y + t - baseline) / fontSize, spans );
 					for ( int s = start; s < spans.Count; s++ )
 						spans[s] = spans[s] * fontSize + pen.x;
 				}
@@ -421,6 +423,21 @@ internal static class GpuFontText
 	static ComputeShader _shader;
 	static readonly List<GPUBoxInstance> _instances = new();
 
+	/// <summary>Between frames after the render thread has joined. No placement from the old atlas can still be pending.</summary>
+	internal static void TrimAfterGameClose()
+	{
+		ThreadSafe.AssertIsMainThread();
+		lock ( _lock )
+		{
+			GpuFontGlyphCache.StartNewAtlas();
+			_shader?.Attributes.Clear();
+			_instances.Clear();
+			_instances.TrimExcess();
+			for ( int i = 0; i < _slots.Length; i++ )
+				_slots[i] = new FrameSlot();
+		}
+	}
+
 	/// <summary>Creating a ComputeShader asserts the main thread, so text drawn from the render thread needs it made here first.</summary>
 	internal static void PreloadShader()
 	{
@@ -497,7 +514,7 @@ internal static class GpuFontText
 				GpuFontGlyphCache.Append( ref slot.InstanceBuffer, slot.Instances, slot.InstancesUploaded, 256 );
 				GpuFontGlyphCache.Append( ref slot.TileBuffer, slot.Tiles, slot.TilesUploaded, 256 );
 
-				GpuFontGlyphCache.Bind( attributes );
+				GpuFontGlyphCache.Current.Bind( attributes );
 				attributes.Set( "TextInstances", slot.InstanceBuffer );
 				attributes.Set( "TextTiles", slot.TileBuffer );
 				return;

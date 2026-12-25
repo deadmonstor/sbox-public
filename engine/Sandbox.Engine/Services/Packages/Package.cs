@@ -497,19 +497,11 @@ public partial class Package
 	/// <summary>
 	/// Returns true if the org and ident of the passed in ident matches this package
 	/// </summary>
-	internal bool IsNamed( string ident )
-	{
-		if ( !Package.TryParseIdentParts( ident, out var parsed ) )
-			return false;
+	internal bool IsNamed( string ident ) => TryParseIdentParts( ident, out var parsed ) && IsNamed( parsed.org, parsed.package );
 
-		if ( !string.Equals( Org.Ident, parsed.org, System.StringComparison.OrdinalIgnoreCase ) )
-			return false;
-
-		if ( !string.Equals( Ident, parsed.package, System.StringComparison.OrdinalIgnoreCase ) )
-			return false;
-
-		return true;
-	}
+	internal bool IsNamed( string org, string package ) =>
+		string.Equals( Org.Ident, org, System.StringComparison.OrdinalIgnoreCase ) &&
+		string.Equals( Ident, package, System.StringComparison.OrdinalIgnoreCase );
 
 	/// <summary>
 	/// Describes the authenticated user's interactions with this package. This is only available

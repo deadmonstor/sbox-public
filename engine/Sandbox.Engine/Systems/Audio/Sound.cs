@@ -36,6 +36,8 @@ public static partial class Sound
 
 	internal static void Clear()
 	{
+		Speech.Synthesizer.Reset();
+		LipSyncContext.Clear();
 		Game.Music.ClearDucks();
 	}
 

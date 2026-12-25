@@ -284,6 +284,7 @@ internal sealed class PanelRecording
 		public void Dispose()
 		{
 			if ( Recording is null ) return;
+			Recording._previousKeys.Clear();
 			_current = Previous;
 			Recording = null;
 		}

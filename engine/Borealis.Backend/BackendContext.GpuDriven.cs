@@ -1487,7 +1487,7 @@ internal sealed partial class BackendContext
 			cullAttributes.Clear();
 			cullAttributes.SetById( CullAttribute.Frame, frameBuffer );
 			if ( CountsOnDevice( cull ) ) cullAttributes.SetById( CullAttribute.Stats, device.CullStats.Buffer );
-			if ( lods is not null ) cullAttributes.SetById( CullAttribute.Levels, lods.State );
+			if ( lods?.State is { IsValid: true } levels ) cullAttributes.SetById( CullAttribute.Levels, levels );
 			if ( fades.States.IsValid ) cullAttributes.SetById( CullAttribute.LodFade, fades.States );
 			if ( visibility is not null )
 			{

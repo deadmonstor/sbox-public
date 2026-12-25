@@ -14,9 +14,17 @@ public sealed partial class CommandList
 		drawAttributeAccess ??= new( this, () => drawAttributes );
 		static void Execute( ref Entry entry, CommandList list )
 		{
-			var draw = list.drawAttributes ??= RenderAttributes.CreateManaged();
-			draw.Clear( false );
-			Graphics.Attributes.MergeTo( draw );
+			// Playback owns this scratch set under _playLock. Recording never writes it, so it needs no handover copy.
+			if ( list.drawAttributes is null )
+			{
+				list.drawAttributes = RenderAttributes.CreateManaged();
+				list.drawAttributes.Managed.BetweenFrames = true;
+			}
+			else
+			{
+				list.drawAttributes.Clear( false );
+			}
+			Graphics.Attributes.MergeTo( list.drawAttributes );
 		}
 		AddEntry( &Execute, default, StageInputs.None );
 		return drawAttributeAccess;

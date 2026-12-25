@@ -27,9 +27,11 @@ class AsyncResourceLoader : IResourceLoader
 		}
 	}
 
+	internal bool IsLoading => HasLiveManifest && !NativeEngine.g_pResourceSystem.IsShuttingDown() && !NativeEngine.g_pResourceSystem.IsManifestLoaded( manifest );
+
 	public async Task WaitForLoad( CancellationToken token = default )
 	{
-		while ( HasLiveManifest && !NativeEngine.g_pResourceSystem.IsShuttingDown() && !NativeEngine.g_pResourceSystem.IsManifestLoaded( manifest ) )
+		while ( IsLoading )
 		{
 			await Task.Yield();
 			token.ThrowIfCancellationRequested();
