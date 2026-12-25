@@ -480,6 +480,7 @@ internal partial class GameInstanceDll
 				}
 				NetworkCompileGroup = group;
 				group = null;
+				CodeArchiveTable.CacheDownloads();
 				CodeArchiveTable.OnChangeOrAdd = OnCodeArchiveChanged;
 				CodeArchiveTable.PostNetworkUpdate = OnCodeArchivesUpdated;
 				break;

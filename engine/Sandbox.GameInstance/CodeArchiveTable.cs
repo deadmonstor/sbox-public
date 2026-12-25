@@ -13,6 +13,7 @@ internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 	sealed class AdvertisedArchive( ulong checksum ) : Entry
 	{
 		internal readonly ulong Checksum = checksum;
+		internal (string Path, byte[] Bytes) Download;
 	}
 
 	protected override void WriteSnapshotEntry( Entry entry, ref ByteStream bs ) => bs.Write( Crc64.FromBytes( entry.Data ) );
@@ -35,17 +36,38 @@ internal sealed class CodeArchiveTable() : StringTable( "CodeArchive", true )
 			var bytes = loaded.FirstOrDefault( a => a.Name == entry.Name )?.CodeArchiveBytes;
 			if ( bytes is null || Crc64.FromBytes( bytes ) != entry.Checksum )
 			{
-				bytes = await host.SendRequest( new RequestCodeArchive( entry.Name, entry.Checksum ), token ) as byte[];
-
-				// A live update or removal takes precedence over an outstanding request.
+				var path = CodeArchiveCache.GetPath( host, entry.Checksum );
+				bytes = path is null ? null : await CodeArchiveCache.ReadAsync( path, entry.Checksum, token );
+				token.ThrowIfCancellationRequested();
 				if ( !IsPending( entry ) ) continue;
-				if ( bytes is not { Length: > 0 } || Crc64.FromBytes( bytes ) != entry.Checksum ) return false;
+
+				if ( bytes is null )
+				{
+					bytes = await host.SendRequest( new RequestCodeArchive( entry.Name, entry.Checksum ), token ) as byte[];
+					if ( !IsPending( entry ) ) continue;
+					if ( bytes is not { Length: > 0 } || Crc64.FromBytes( bytes ) != entry.Checksum ) return false;
+					if ( path is not null ) entry.Download = (path, bytes);
+				}
 			}
 
 			entry.Data = bytes;
 		}
 
 		return true;
+	}
+
+	internal void CacheDownloads()
+	{
+		List<(string Path, byte[] Bytes)> downloads = null;
+		foreach ( var value in Entries.Values )
+		{
+			if ( value is not AdvertisedArchive entry || entry.Download.Bytes is null ) continue;
+			if ( entry.Data == entry.Download.Bytes )
+				(downloads ??= []).Add( entry.Download );
+			entry.Download = default;
+		}
+
+		if ( downloads is not null ) CodeArchiveCache.Store( downloads );
 	}
 
 	/// <summary>
