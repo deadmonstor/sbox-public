@@ -13,7 +13,9 @@ public static class Protocol
 	/// <summary>
 	/// The protocol we host on and require from joining clients.
 	/// </summary>
-	public static int Network => Sha256Archives;
+	public static int Network => AssetBlocks;
+
+	internal const int AssetBlocks = 1139;
 
 	internal const int Sha256Archives = 1138;
 
@@ -29,7 +31,7 @@ public static class Protocol
 	/// </summary>
 	internal const int RelayLimits = 1135;
 
-	internal static bool CanJoin( int protocol ) => protocol == Network || protocol is EarlySteamAuth or JoinTableManifests or 1135 or 1134 or LegacyNetwork;
+	internal static bool CanJoin( int protocol ) => protocol == Network || protocol is Sha256Archives or EarlySteamAuth or JoinTableManifests or 1135 or 1134 or LegacyNetwork;
 }
 
 // Api Versions
@@ -57,6 +59,7 @@ public static class Protocol
 
 
 // Network Versions
+// 1139. 25 December 2026 - Request missing blocks of versioned network assets
 // 1138. 25 December 2026 - Code archive manifests and requests use SHA-256
 // 1137. 25 December 2026 - Steam socket clients send their ticket before loading the game package
 // 1136. 25 December 2026 - Joining clients advertise cached script and file hashes; table snapshots can reference them

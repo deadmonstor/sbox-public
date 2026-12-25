@@ -126,6 +126,32 @@ internal sealed class NetworkAssetMount( string key, long version ) : IAsyncDisp
 	}
 
 	readonly HashSet<Task> reads = new();
+	Task<NetworkAssetBlocks> blocks;
+
+	internal Task<NetworkAssetBlocks> GetBlocks( NetworkAssetManifest manifest )
+	{
+		return blocks ??= RunRead( () => NetworkAssetBlocks.Build( manifest, files, lifetime.Token ) );
+	}
+
+	internal Task<T> RunRead<T>( Func<T> read )
+	{
+		lifetime.Token.ThrowIfCancellationRequested();
+		return TrackRead( Task.Run( read, lifetime.Token ) );
+	}
+
+	internal async Task<T> RunRead<T>( Func<CancellationToken, Task<T>> read, CancellationToken token )
+	{
+		using var linked = CancellationTokenSource.CreateLinkedTokenSource( lifetime.Token, token );
+		return await TrackRead( Task.Run( () => read( linked.Token ), linked.Token ) );
+	}
+
+	async Task<T> TrackRead<T>( Task<T> task )
+	{
+		reads.Add( task );
+		try { return await task; }
+		finally { reads.Remove( task ); }
+	}
+
 	internal Task PendingReads => Task.WhenAll( reads );
 
 	// Capture the advertised redirect before leaving the game thread. Reset can restore it while we read.
@@ -135,15 +161,11 @@ internal sealed class NetworkAssetMount( string key, long version ) : IAsyncDisp
 		var target = files.GetTarget( "/" + name );
 		if ( target is null ) return [];
 
-		var task = Task.Run( () =>
+		return await RunRead( () =>
 		{
 			using var stream = File.OpenRead( target );
 			return read( stream );
-		}, lifetime.Token );
-
-		reads.Add( task );
-		try { return await task; }
-		finally { reads.Remove( task ); }
+		} );
 	}
 
 	// Native lookups keep the first symlink. Replace it in the item itself so per-item
@@ -158,6 +180,7 @@ internal sealed class NetworkAssetMount( string key, long version ) : IAsyncDisp
 			files.RemoveRedirect( name );
 			if ( target is not null ) files.AddAbsFile( name, target );
 		}
+		blocks = null;
 		session = (revision, Task.FromResult( host ));
 	}
 
@@ -170,6 +193,7 @@ internal sealed class NetworkAssetMount( string key, long version ) : IAsyncDisp
 			if ( path is not null ) files.AddAbsFile( name, path );
 		}
 		originals.Clear();
+		if ( session is not null ) blocks = null;
 		session = null;
 	}
 

@@ -423,7 +423,9 @@ internal partial class LargeNetworkFiles
 			}
 
 			if ( plan.Pending.Count == 0 ) break;
-			await DownloadBatch( plan.Pending.Values, owner );
+			if ( owner.Host.System.ServerProtocol >= Engine.Protocol.AssetBlocks )
+				await DownloadBlocks( plan, owner );
+			if ( plan.Pending.Count > 0 ) await DownloadBatch( plan.Pending.Values, owner );
 			plan.Pending.Clear();
 		}
 
@@ -509,8 +511,7 @@ internal partial class LargeNetworkFiles
 	{
 		owner.Check();
 		var info = download.Info;
-		bool StillNeeded( string path ) => StringTable.Entries.TryGetValue( path, out var entry )
-			&& entry.Read<LargeFileInfo>() == info && !owner.Files.FileExists( path.NormalizeFilename( true ) );
+		bool StillNeeded( string path ) => NeedsFile( path, info, owner );
 
 		// Prefer a pinned revision. A live entry can be replaced during the transfer.
 		var (name, source) = download.Targets.FirstOrDefault( t => t.Patch is not null );
@@ -531,15 +532,7 @@ internal partial class LargeNetworkFiles
 			owner.Check();
 			if ( path is null ) continue;
 
-			foreach ( var (target, patch) in download.Targets )
-			{
-				if ( patch is not null ) patch.Changes[target] = path;
-				else if ( StillNeeded( target ) )
-				{
-					owner.Files.AddAbsFile( target, path );
-					downloadQueue.Remove( target );
-				}
-			}
+			InstallDownload( download, path, owner );
 			return;
 		}
 
@@ -548,12 +541,30 @@ internal partial class LargeNetworkFiles
 		Log.Warning( $"Failed to download file {name}!" );
 	}
 
-	internal void NetworkInitialize( GameNetworkSystem instance )
+	bool NeedsFile( string path, LargeFileInfo info, Join owner ) => StringTable.Entries.TryGetValue( path, out var entry )
+		&& entry.Read<LargeFileInfo>() == info && !owner.Files.FileExists( path.NormalizeFilename( true ) );
+
+	void InstallDownload( Download download, string path, Join owner )
 	{
-		instance.AddHandler<RequestFile>( OnRequestNetworkFile );
+		foreach ( var (target, patch) in download.Targets )
+		{
+			if ( patch is not null ) patch.Changes[target] = path;
+			else if ( NeedsFile( target, download.Info, owner ) )
+			{
+				owner.Files.AddAbsFile( target, path );
+				downloadQueue.Remove( target );
+			}
+		}
 	}
 
-	async Task OnRequestNetworkFile( RequestFile request, Connection client, Guid id )
+	internal void NetworkInitialize( GameNetworkSystem instance )
+	{
+		instance.AddHandler<RequestFile>( ( request, client, id ) => OnRequestNetworkFile( request, client, id ) );
+		instance.AddHandler<RequestAssetBlocks>( ( request, client, id ) =>
+			OnRequestNetworkFile( new( null, request.Source, request.Version ), client, id, request.Indices ?? [] ) );
+	}
+
+	async Task OnRequestNetworkFile( RequestFile request, Connection client, Guid id, int[] blocks = null )
 	{
 		if ( client.System?.IsHost != true )
 		{
@@ -574,17 +585,18 @@ internal partial class LargeNetworkFiles
 		byte[] response = [];
 		try
 		{
-			response = await ReadRequest( request, client );
+			response = await ReadRequest( request, client, blocks );
 		}
 		catch ( Exception e )
 		{
 			Log.Warning( e, $"Could not serve network file {request.Name}" );
 		}
 
-		if ( Files == destination && client.HandshakeId == handshake ) await client.SendFileResponse( id, response );
+		if ( Files == destination && client.HandshakeId == handshake )
+			await client.SendFileResponse( id, response, useZstd: blocks is { Length: > 0 } );
 	}
 
-	async Task<byte[]> ReadRequest( RequestFile request, Connection client )
+	async Task<byte[]> ReadRequest( RequestFile request, Connection client, int[] blocks )
 	{
 		// Resolve only advertised names. Never open a path supplied directly by a peer.
 		NetworkAssetMount mount = null;
@@ -594,7 +606,7 @@ internal partial class LargeNetworkFiles
 		LargeFileInfo info;
 		if ( request.Source is null )
 		{
-			if ( !AssetDownloadCache.IsLegalDownload( request.Name )
+			if ( blocks is not null || !AssetDownloadCache.IsLegalDownload( request.Name )
 				|| !StringTable.Entries.TryGetValue( NormalizeFileName( request.Name ), out var entry ) ) return [];
 			name = entry.Name;
 			info = entry.Read<LargeFileInfo>();
@@ -605,6 +617,17 @@ internal partial class LargeNetworkFiles
 			mount = Sources().FirstOrDefault( x => x.Mount.Key == request.Source && x.Version == request.Version ).Mount;
 			if ( mount is null || mount.Version != request.Version ) return [];
 			var index = await mount.GetIndex();
+			if ( blocks is not null )
+			{
+				if ( blocks.Length > NetworkAssetBlocks.MaxBatch || !StillMounted() ) return [];
+				var sourceBlocks = await mount.GetBlocks( index );
+				if ( sourceBlocks is null || !StillMounted() ) return [];
+				var size = sourceBlocks.ResponseSize( blocks );
+				if ( size == 0 || !await client.WaitForFileUpload( size ) || !StillMounted() ) return [];
+				if ( blocks.Length == 0 ) return sourceBlocks.Bytes;
+				var data = await mount.RunRead( () => sourceBlocks.Read( blocks, size ) );
+				return StillMounted() ? data : [];
+			}
 			if ( request.Name is null )
 			{
 				var reply = index.Reply( request.Fingerprint );

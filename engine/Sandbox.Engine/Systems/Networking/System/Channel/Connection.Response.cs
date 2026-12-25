@@ -93,7 +93,7 @@ public abstract partial class Connection
 		return false;
 	}
 
-	internal async Task SendFileResponse( Guid requestId, byte[] data )
+	internal async Task SendFileResponse( Guid requestId, byte[] data, bool useZstd = false )
 	{
 		if ( sendsClosed ) return;
 		var handshake = HandshakeId;
@@ -109,7 +109,7 @@ public abstract partial class Connection
 				{
 					WriteResponseHeader( ref stream, requestId );
 					serializer.SerializeTo( ref stream, data );
-					packet = EncodePacket( stream );
+					packet = useZstd ? EncodePacket( stream.ToSpan(), true, FlagZstd, null ) : EncodePacket( stream );
 					if ( packet.Length > MaxChunkSize ) chunks = CreatePackets( packet.Span, NetFlags.Reliable );
 				}
 				finally
